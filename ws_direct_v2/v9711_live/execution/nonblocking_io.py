@@ -235,6 +235,12 @@ class NetworkIO(EntryCancelPacing):
     def check_entry(self, symbol: str, cid: str, bar_ms: int) -> bool:
         gate = self._entry_gate
         now = time.time()
+        if gate.get('dual_contract'):
+            from .dual_gate import check_dual_gate
+            if self._closed:
+                raise EntrySendGateRejection('entry_worker_closed')
+            check_dual_gate(gate, symbol, cid, bar_ms, now=now)
+            return False
         if not self._closed and follow_send_allowed(gate, symbol, cid, bar_ms, now=now):
             return True
         # Match the owner's final-pre-exit-bar admission at the actual send

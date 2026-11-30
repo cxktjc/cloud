@@ -1,5 +1,5 @@
 [Unit]
-Description=v9711 WS-direct v2 50/30/20 signal
+Description=v9711 WS-direct v2 dual NEW/BASE signal
 After=network-online.target
 Wants=network-online.target
 
@@ -8,7 +8,7 @@ Type=simple
 User=ubuntu
 WorkingDirectory=/opt/v9711-live/cloud/ws_direct_v2
 EnvironmentFile=/opt/v9711-live/cloud/ws_direct_v2/.env
-ExecStart=/opt/v9711-live/cloud/.venv/bin/python -B -u -m v9711_live.run_signal
+ExecStart=/opt/v9711-live/cloud/.venv/bin/python -B -u -m v9711_live.run_signal --strategy dual_final --warmup-file config/dual_warmup.json --entry-reference previous_close
 Restart=on-failure
 RestartSec=3
 

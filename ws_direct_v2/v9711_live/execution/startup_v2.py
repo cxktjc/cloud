@@ -68,7 +68,7 @@ def prepare_live_state(destination, candidates, leases):
     _initialize(destination)
     pair = _read_pair(destination)
     state = json.loads(pair['execution_ledger.json'])['state']
-    if state.get('strategy_version') != cfg.VERSION:
+    if state.get('strategy_version') not in (cfg.VERSION, cfg.DUAL_VERSION):
         raise RuntimeError('not a v2 execution ledger; preserved without migration')
     try:
         balance = float(state['realized_balance'])

@@ -1,4 +1,10 @@
-# v9711 WS-DIRECT v2：按实际持仓数使用 50% / 30% / 20% 资金
+# v9711 WS-DIRECT v2：dual_final 双挂单
+
+2026-11-30 起，Signal / Trade 默认选择 `dual_final`。迁移来源、规则、warmup 参数、
+跨月更新与执行边界见 [DUAL_FINAL.md](DUAL_FINAL.md)，检查记录见
+[VALIDATION_DUAL_FINAL.md](VALIDATION_DUAL_FINAL.md)。本地修改不代表已部署实盘。
+
+下面的 v26 及更早记录描述 `--strategy legacy` 的历史行为；新的双腿模式以以上文档为准。
 
 本版本对应 2026-11-16 原对话的 v2 任务。以相邻 `ws_direct_v1` 为工程基础，
 参考 `baseline_503020_stop25_20261116` 的三仓资金比例，独立保存所有新版本输出。

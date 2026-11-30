@@ -1285,6 +1285,7 @@ class LiveTrade(ManualCloseMixin, ForcedCloseMixin, PendingRotationMixin, CloseL
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--once', action='store_true')
+    parser.add_argument('--strategy', choices=('dual_final', 'legacy'), default=cfg.STRATEGY_MODE)
     parser.add_argument('--paper', action='store_true', help='Use isolated var/paper_state; paths do not read .env.')
     parser.add_argument('--enable-live', action='store_true',
                         help='Allow the exchange adapter to connect and submit exact orders.')
@@ -1314,7 +1315,9 @@ def main() -> int:
         return 0  # Deliberately do NOT instantiate an exchange client or start trade.
     if args.check_inputs:
         from .ws_direct import check_inputs
-        print(json.dumps(check_inputs(), indent=2, ensure_ascii=False))
+        diagnostics = check_inputs()
+        diagnostics.update(strategy=args.strategy, dual_warmup_file=str(cfg.DUAL_WARMUP_FILE))
+        print(json.dumps(diagnostics, indent=2, ensure_ascii=False))
         return 0
     if not (args.enable_live and args.no_dry_run) and not cfg.PAPER_MODE:
         parser.error('v2 simulation requires --paper; do not write paper history into live state')
@@ -1346,9 +1349,16 @@ def main() -> int:
                 if receipt.get('backup'):
                     LOG.warning('prior simulated/empty execution files backed up at %s; signal ledger unchanged',
                                 receipt['backup'])
-            from .ws_direct import DirectTrade
-            return DirectTrade(once=args.once, enabled=enabled,
-                               dry_run=dry_run).run()
+            if args.strategy == 'dual_final':
+                from .dual_trade import DualTrade
+                executor = DualTrade
+            else:
+                current = read_json(cfg.EXECUTION_LEDGER_FILE) or {}
+                if (current.get('state') or {}).get('strategy_version') == cfg.DUAL_VERSION:
+                    raise RuntimeError('dual ledger cannot run legacy executor; keep dual_final to manage existing identities')
+                from .ws_direct import DirectTrade
+                executor = DirectTrade
+            return executor(once=args.once, enabled=enabled, dry_run=dry_run).run()
     except RuntimeError as exc:
         LOG.error('WS-direct startup/runtime failed; check state/price locks and configuration: %s', exc)
         return 1

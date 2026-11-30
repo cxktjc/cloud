@@ -45,7 +45,7 @@ class MysqlSettingsTests(unittest.TestCase):
              patch.object(sys,"argv",["signal","--mysql-password","test-cli","--once"]), \
              patch.object(run_signal.logging,"FileHandler",return_value=logging.NullHandler()), \
              patch("v9711_live.storage.SingleWriter"), \
-             patch.object(run_signal,"LiveSignal") as signal:
+             patch('v9711_live.dual_signal.DualSignal') as signal:
             signal.return_value.run.return_value=0
             def build(**kwargs):
                 self.assertEqual(cfg.MYSQL_PASSWORD,"test-cli")

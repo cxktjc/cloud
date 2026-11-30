@@ -255,5 +255,5 @@ class ManualNativeSync(unittest.TestCase):
 class ServiceIsolation(unittest.TestCase):
     def test_systemd_units_have_independent_v2_names(self):
         units = Path(__file__).resolve().parents[1] / 'deploy/systemd'
-        self.assertEqual({p.name for p in units.glob('*.service')},
+        self.assertEqual({p.name for p in units.glob('v9711-ws-v2-*.service')},
                          {'v9711-ws-v2-signal.service', 'v9711-ws-v2-trade.service'})

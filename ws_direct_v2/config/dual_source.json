@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "reference_directory": "D:\\0606\\deliverables\\v20106_independent_long_short_20261028\\e802_config_c_mysql_20261112\\dual_final_code_only_20261130",
+  "reference_hashes": {
+    "lib/config_c_exit_dual_final.py": "bfa530d9b9bd6479e237bcdc21562a75a4659776ea45f518ccb5212cde71f0ce",
+    "lib/config_c_maxret.py": "835b3119556f2bdde57b2ce46ad546181a23c0d49034175da1c7b2195ee133a1",
+    "lib/config_c_hard_stop_v11.py": "e0ace290dc79f7ec3102320e7b231f8a74968f103079c43e1f1a5953e6e23a11",
+    "compare_engines.py": "2afccd8f2b9c8adb3bb92dd9b52167181d0bab2e3e904387848830f8dc285ace",
+    "results_engine_compare/registration.json": "709d745a6035423befcdbad5d3ece6aaa1067cbc39c443f70d46c38541c227e6"
+  },
+  "strategy": "dual_final",
+  "variant": "dual_empty",
+  "default_entry_reference": "previous_close",
+  "reference_pool_entry_reference": "bar_open",
+  "deployed": false
+}

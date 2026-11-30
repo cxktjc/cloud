@@ -41,6 +41,13 @@ def env_int(name: str, default: int) -> int:
 
 # Frozen v9711 strategy constants. These are an engineering port, not a new study.
 VERSION = 'v9711_ws_direct_v2_503020'
+# The legacy classes remain available for state recovery and regression checks.
+# Dual launchers use their own explicit contract and per-leg accounting.
+DUAL_VERSION = 'v9711_ws_direct_v2_dual_final'
+DUAL_WARMUP_FILE = ROOT / 'config' / 'dual_warmup.json'
+STRATEGY_MODE = os.environ.get('V9711_LIVE_STRATEGY', 'dual_final')
+if STRATEGY_MODE not in ('dual_final', 'legacy'):
+    raise ValueError('V9711_LIVE_STRATEGY must be dual_final or legacy')
 SLOT_WEIGHTS = (0.5, 0.3, 0.2)
 SIZING_POLICY = 'actual_position_count_503020_v2'
 D = 0.025

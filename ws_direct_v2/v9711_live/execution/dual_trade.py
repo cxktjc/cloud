@@ -1,0 +1,642 @@
+"""Single-owner dual execution with independent exact NEW/BASE identities.
+
+The existing v2 WS, account reader, journal, transport lanes and startup locks
+are reused. Legacy exposure drains under its original rules before the dual
+book activates. A paired REST request never implies atomic acceptance/fills.
+"""
+from __future__ import annotations
+
+import hashlib
+import logging
+import math
+import time
+
+from .. import config as cfg
+from ..contracts import atomic_write_json
+from ..dual_model import update_floor, MAX_LEGS, GROSS_CAP, STOP, TP
+from ..dual_signal import EXECUTION_MODE
+from ..dual_view import DualView
+from ..local_poll import CachedJsonFile
+from .dual_book import DualBook
+from .entry_quotes import qualify_quote, QUOTE_FIELDS
+from .order_identity import matches_order_identity
+from .stream import StreamUnavailable
+from .submit_errors import (submit_error_is_ambiguous, EntryQuoteUnavailable,
+                            EntrySendGateRejection, ConfirmedSubmitRejection)
+from .ws_direct import DirectTrade
+
+LOG = logging.getLogger('v9711.dual.trade')
+TERMINAL = {'FILLED', 'CANCELED', 'CANCELLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED'}
+
+
+class DualTrade(DirectTrade):
+    def __init__(self, **kwargs):
+        self._dual_active = False
+        self._dual_last_feedback = 0.
+        self._dual_risk = CachedJsonFile(cfg.STATE_DIR/'dual_risk_bars.json')
+        self._dual_risk_revision = -1
+        self._dual_templates = {}
+        self._dual_last_signal_revision = -1
+        self._dual_error = ''
+        self._dual_external_barriers = {}
+        super().__init__(**kwargs)
+        self._runtime_source['build'] = '20261130-dual-final-legs-v1'
+        self._runtime_source['strategy'] = cfg.DUAL_VERSION
+        if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
+                or not self.tracked and not self.positions and not self.ledger.state.get('forced_close_cleanup')):
+            self._activate_dual()
+
+    def _activate_dual(self):
+        self.dual_book = DualBook(self.ledger)
+        self._dual_active = True
+        self.ledger.state.setdefault('dual_entry_outcomes', {})
+        self.ledger.state.setdefault('dual_close_history', {})
+        self.ledger.state.setdefault('dual_retired_closes', {})
+        self.ledger.state.setdefault('dual_external_history', {})
+        self.ledger.state.setdefault('dual_external_flat_seen', {})
+        if self._background_terminal is not None:
+            self._background_terminal.view = DualView('TRADE')
+        else:
+            self.view = DualView('TRADE')
+        self._publish_entry_gate()
+
+    def enable_nonblocking_io(self):
+        super().enable_nonblocking_io()
+        if self._dual_active and self._background_terminal is not None:
+            self._background_terminal.view = DualView('TRADE')
+
+    def _next_exit_wake_delay(self, *, now):
+        if not self._dual_active:
+            return super()._next_exit_wake_delay(now=now)
+        times = []
+        for key, pos in self.positions.items():
+            if pos.get('close_client_order_id'):
+                continue
+            if key in self.tracked and pos.get('exit_reason'):
+                times.append(now+.25)
+            else:
+                times.append(max(now if pos.get('exit_reason') else pos['exit_due_epoch'],
+                                 float(pos.get('close_retry_after') or 0)))
+        return max(0., min(times, default=float('inf'))-now)
+
+    def _load_dual_signal(self, now):
+        payload = self._desired_reader.read()
+        status = 'invalid_dual_signal'
+        if (isinstance(payload, dict) and payload.get('execution_mode') == EXECUTION_MODE
+                and payload.get('contract_version') == 3
+                and isinstance(payload.get('candidate_templates'), list)
+                and 0 <= now-float(payload.get('generated_at_epoch') or 0) <= cfg.DESIRED_TTL_SECONDS
+                and now <= float(payload.get('expires_at_epoch') or 0)):
+            status = 'valid'
+        else:
+            payload = {}
+        self._io_signal = payload, status
+        if self._desired_reader.revision != self._dual_last_signal_revision:
+            groups = {}
+            for row in payload.get('candidate_templates', ()):
+                if row.get('strategy_leg') not in ('NEW', 'BASE') or not row.get('symbol'):
+                    continue
+                groups.setdefault(row['symbol'], {})[row['strategy_leg']] = dict(row)
+            self._dual_templates = groups
+            self._dual_last_signal_revision = self._desired_reader.revision
+            self._templates = {symbol: max(rows.values(), key=lambda r: r['limit_price'])
+                               for symbol, rows in groups.items()}
+        if status != 'valid' or not payload.get('signal_ready'):
+            self._dual_templates = {}
+            self._templates = {}
+            self._dual_last_signal_revision = -1  # Revalidate same bytes after a transient gate.
+        self.market.events.set_policy(self._templates,
+            {r['symbol'] for r in (*self.tracked.values(), *self.positions.values())})
+        return payload, status
+
+    def _dual_prices(self):
+        symbols = {r['symbol'] for r in (*self.tracked.values(), *self.positions.values())}
+        return self.market.entry_prices(symbols)
+
+    def _risk_prices(self):
+        return {symbol: quote['selected'] for symbol in {p['symbol'] for p in self.positions.values()}
+                for quote in (self.market.send_quote(symbol),) if quote.get('selected') is not None}
+
+    def _plan_retained(self, row):
+        plan = self._dual_templates.get(row['symbol'], {}).get(row['strategy_leg'])
+        return (plan is not None and plan.get('plan_key') == row.get('plan_key')
+                and plan.get('order_bar_open_ms') == row.get('order_bar_open_ms')
+                and plan.get('limit_price') == row.get('limit_price'))
+
+    def _publish_entry_gate(self):
+        if not self._dual_active:
+            return super()._publish_entry_gate()
+        payload, status = self._io_signal
+        rows = self.tracked
+        prices = self._dual_prices()
+        equity = self.dual_book.equity(prices)
+        capacity_ok = (equity > 0
+            and all(row['symbol'] in prices for row in self.dual_book.occupied().values())
+            and self.dual_book.exposure(prices) <= GROSS_CAP*equity+1e-10)
+        allowed = frozenset(cid for cid, row in rows.items()
+                            if not row.get('cancel_requested') and self._plan_retained(row))
+        gate = dict(dual_contract=True, ready=status == 'valid' and bool(payload.get('signal_ready')),
+            signal_status=status, expires=float(payload.get('expires_at_epoch') or 0),
+            account_deadline=self._account_deadline, capacity_ok=capacity_ok,
+            reserved_legs=self.dual_book.reserved_slots(), allowed=allowed,
+            dual_entries={cid: dict(symbol=r['symbol'], bar_ms=r['order_bar_open_ms'],
+                qty=r['prepared_qty_text'], price=r['prepared_price_text']) for cid, r in rows.items()},
+            admitted_entry_quotes={cid: dict(symbol=r['symbol'], signal_follow=False,
+                signal_limit_price=r['limit_price'], **{k: r[k] for k in QUOTE_FIELDS if k in r}) for cid, r in rows.items()},
+            entry_gap_limits={cid: r.get('entry_gap_ceiling', .0185) for cid, r in rows.items()})
+        gate['dual_close_allowed'] = frozenset(p['close_client_order_id'] for p in self.positions.values()
+            if p.get('close_client_order_id') and p['symbol'] not in self.ledger.state['dual_external_flat_seen'])
+        self.client.entry_gate = gate
+        if self._network_io is not None:
+            self._network_io.set_entry_gate(gate)
+
+    def _drain_network(self):
+        if not self._dual_active:
+            return super()._drain_network()
+        if self._network_io is None:
+            return 0
+        with self.ledger.batch_saves():
+            completed = self._network_io.drain()
+        if self._network_io._query_keys:
+            valid = set()
+            for row, field, oid_field in [(r, 'client_order_id', 'order_id') for r in self.tracked.values()] + [
+                    (p, 'close_client_order_id', 'close_order_id') for p in self.positions.values()]:
+                cid = row.get(field)
+                if cid:
+                    valid.add(('query', 'get_order_by_client_order_id', row['symbol'], cid))
+                if row.get(oid_field):
+                    valid.add(('query', 'get_order', row['symbol'], str(row[oid_field])))
+            for cid, row in self.ledger.state['dual_retired_closes'].items():
+                valid.add(('query', 'get_order_by_client_order_id', row['symbol'], cid))
+                valid.add(('query', 'get_open_orders', row['symbol']))
+                if row.get('order_id'):
+                    valid.add(('query', 'get_order', row['symbol'], str(row['order_id'])))
+            self._network_io.prune_queries(valid)
+        return completed
+
+    @staticmethod
+    def _fee(result, notional):
+        if not math.isfinite(notional):
+            raise RuntimeError('non-finite exact fill notional')
+        fills = result.get('_user_fills')
+        complete = fills and math.isclose(sum(float(r.get('qty') or 0) for r in fills),
+            float(result.get('executedQty') or 0), rel_tol=1e-9, abs_tol=1e-12)
+        if complete and all(str(r.get('commissionAsset') or r.get('commission_asset') or '') == 'USDT'
+                         and r.get('commission') is not None for r in fills):
+            fee = sum(float(r['commission']) for r in fills)
+            if not math.isfinite(fee):
+                raise RuntimeError('non-finite exact fill fee')
+            return fee
+        return notional*cfg.TRADE_FEE_RATE
+
+    def _remember_oid(self, symbol, cid, oid):
+        if oid not in (None, '', 0, '0'):
+            intent = self.ledger.intents.get('c:'+cid)
+            if intent:
+                intent['order_id'] = str(oid)
+                self.ledger.intents[f'o:{symbol}:{oid}'] = intent
+
+    def _entry_result(self, cid, result):
+        row = self.tracked.get(cid)
+        if row is None:
+            return
+        if not matches_order_identity(result, symbol=row['symbol'], client_order_id=cid, order_id=row.get('order_id')):
+            raise RuntimeError('dual entry evidence identity conflict; reservation retained')
+        status = str(result.get('status') or '').upper()
+        qty = float(result.get('executedQty') or 0.)
+        avg = float(result.get('avgPrice') or 0.)
+        accounted = float(row.get('accounted_entry_qty') or 0.)
+        if not math.isfinite(qty) or qty < accounted-1e-10 or qty > row['qty']+1e-8:
+            raise RuntimeError('dual entry cumulative quantity conflict; reservation retained')
+        if qty > 0:
+            if not math.isfinite(avg) or avg <= 0:
+                raise RuntimeError('dual fill lacks exact average price; reservation retained')
+            notional = qty*avg
+            fee = self._fee(result, notional)
+            delta = qty-accounted
+            delta_cost = notional-float(row.get('accounted_entry_notional') or 0.)
+            delta_fee = fee-float(row.get('accounted_entry_fees') or 0.)
+            pos = self.positions.get(cid)
+            if pos is None:
+                pos = self.positions[cid] = dict(row, entry_client_order_id=cid,
+                    entry_bar_open_ms=row['order_bar_open_ms'], entry_price=avg, quantity=0.,
+                    entry_notional=0., entry_fees=0., mark_price=avg, floor=0.,
+                    peak_high=avg, peak_close=avg, entry_epoch=time.time())
+            pos['quantity'] += delta
+            pos['entry_notional'] += delta_cost
+            pos['entry_fees'] += delta_fee
+            pos['entry_price'] = pos['entry_notional']/max(qty, 1e-30)
+            pos['stop'] = pos['entry_price']*(1-STOP)
+            pos['target'] = pos['entry_price']*(1+TP) if row['strategy_leg'] == 'NEW' else 0.
+            self.ledger.state['realized_balance'] -= delta_fee
+            row.update(accounted_entry_qty=qty, accounted_entry_notional=notional, accounted_entry_fees=fee)
+        if status == 'FILLED' and qty <= 0:
+            raise RuntimeError('dual FILLED evidence has no positive quantity')
+        row.update(last_status=status, fate_unknown=False)
+        if result.get('orderId'):
+            row['order_id'] = str(result['orderId'])
+            self._remember_oid(row['symbol'], cid, row['order_id'])
+        if status in TERMINAL:
+            self.tracked.pop(cid)
+            self.ledger.state['dual_entry_outcomes'][row['plan_key']] = dict(cid=cid, status=status, retry=False)
+            # An entry CID remains owned while its filled leg exists.
+            if cid not in self.positions:
+                self.ledger.forget(symbol=row['symbol'], client_order_id=cid, order_id=row.get('order_id'))
+        self.ledger.save()
+
+    def _entry_complete(self, cid, value, error):
+        row = self.tracked.get(cid)
+        if row is None:
+            return
+        if error is None:
+            self._entry_result(cid, value)
+            return
+        ambiguous = submit_error_is_ambiguous(error) or cid in self.positions
+        row.update(fate_unknown=ambiguous, last_status='UNKNOWN' if ambiguous else 'REJECTED',
+                   submit_error=str(error), submit_failed_at_epoch=time.time())
+        if not ambiguous:
+            self.tracked.pop(cid)
+            retry = isinstance(error, (EntryQuoteUnavailable, EntrySendGateRejection))
+            self.ledger.state['dual_entry_outcomes'][row['plan_key']] = dict(
+                cid=cid, status='REJECTED', retry=retry, retry_after=time.time()+.25)
+            self.ledger.forget(symbol=row['symbol'], client_order_id=cid, order_id=row.get('order_id'))
+        self.ledger.save()
+        LOG.warning('dual entry leg=%s cid=%s unknown=%s error=%s', row['strategy_leg'], cid, ambiguous, error)
+
+    def _cancel_entry(self, cid, reason):
+        row = self.tracked.get(cid)
+        if row is None:
+            return
+        key = ('cancel', row['symbol'], cid)
+        if self._network_io is not None and self._network_io.contains(key):
+            return
+        if time.time() < float(row.get('cancel_retry_after') or 0):
+            return
+        row.update(cancel_requested=True, cancel_reason=reason, cancel_retry_after=time.time()+5.)
+        self.ledger.save()
+        def complete(value, error):
+            if error is None and isinstance(value, dict):
+                self._entry_result(cid, value)
+            elif error:
+                LOG.warning('dual exact cancel pending cid=%s error=%s', cid, error)
+        self._run_network(key, lambda: self.client.cancel(symbol=row['symbol'],
+            order_id=row.get('order_id'), client_order_id=cid), complete, priority=0)
+
+    def _close_result(self, key, result):
+        pos = self.positions.get(key)
+        if pos is None:
+            return
+        cid, symbol = pos['close_client_order_id'], pos['symbol']
+        if not matches_order_identity(result, symbol=symbol, client_order_id=cid, order_id=pos.get('close_order_id')):
+            raise RuntimeError('dual close identity conflict; original close retained')
+        qty, avg = float(result.get('executedQty') or 0.), float(result.get('avgPrice') or 0.)
+        accounted = float(pos.get('close_accounted_qty') or 0.)
+        if not math.isfinite(qty) or qty < accounted-1e-10 or qty > pos['close_quantity']+1e-8:
+            raise RuntimeError('dual close cumulative quantity conflict')
+        if qty > 0:
+            if not math.isfinite(avg) or avg <= 0:
+                raise RuntimeError('dual close fill lacks average price')
+            notional = qty*avg
+            fee = self._fee(result, notional)
+            delta, delta_cost = qty-accounted, notional-float(pos.get('close_accounted_notional') or 0.)
+            delta_fee = fee-float(pos.get('close_accounted_fees') or 0.)
+            self.ledger.state['realized_balance'] += delta_cost-delta*pos['entry_price']-delta_fee
+            pos['quantity'] = max(0., pos['quantity']-delta)
+            pos.update(close_accounted_qty=qty, close_accounted_notional=notional, close_accounted_fees=fee)
+        status = str(result.get('status') or '').upper()
+        pos['close_status'] = status
+        if result.get('orderId'):
+            pos['close_order_id'] = str(result['orderId'])
+            self._remember_oid(symbol, cid, pos['close_order_id'])
+        if status in TERMINAL:
+            if status == 'FILLED' and qty <= 0:
+                raise RuntimeError('dual close FILLED has no quantity')
+            self.ledger.state['dual_close_history'][cid] = dict(symbol=symbol, strategy_leg=pos['strategy_leg'],
+                entry_client_order_id=key, quantity=qty, average_price=avg,
+                reason=pos.get('exit_reason'), terminal_status=status, terminal_epoch=time.time())
+            self.ledger.forget(symbol=symbol, client_order_id=cid, order_id=pos.get('close_order_id'))
+            if pos['quantity'] <= 1e-10:
+                if pos.get('exit_reason') not in ('base_next_bar', 'new_max_6_bars'):
+                    until = (int(time.time()*1000)//cfg.BAR_MS+1)*cfg.BAR_MS/1000
+                    self.ledger.state.setdefault('dual_slot_locks', {})[key] = until
+                    self.ledger.state.setdefault('dual_entry_block_until', {})[symbol] = until
+                self.positions.pop(key)
+                intent = self.ledger.intents.get('c:'+key) or {}
+                self.ledger.forget(symbol=symbol, client_order_id=key, order_id=intent.get('order_id'))
+            else:
+                for field in ('close_client_order_id', 'close_order_id', 'close_status'):
+                    pos.pop(field, None)
+                pos['close_retry_after'] = time.time()+.25
+        self.ledger.save()
+
+    def _request_exit(self, key, reason):
+        pos = self.positions.get(key)
+        if pos is None:
+            return
+        pos.setdefault('exit_reason', reason)
+        if key in self.tracked:
+            self._cancel_entry(key, 'close_partial_entry_first')
+            return
+        if pos.get('close_client_order_id') or time.time() < float(pos.get('close_retry_after') or 0):
+            return
+        sequence = int(self.ledger.state.get('dual_close_sequence') or 0)+1
+        self.ledger.state['dual_close_sequence'] = sequence
+        digest = hashlib.sha1(f'{key}:{sequence}'.encode()).hexdigest()[:20]
+        cid = cfg.ORDER_CLIENT_PREFIX+'_close_'+digest
+        symbol, quantity = pos['symbol'], float(pos['quantity'])
+        pos.update(close_client_order_id=cid, close_order_id='', close_quantity=quantity,
+            close_status='SUBMITTING', close_requested_epoch=time.time(), close_phase='MARKET',
+            close_accounted_qty=0., close_accounted_notional=0., close_accounted_fees=0.)
+        self.ledger.register(symbol=symbol, client_order_id=cid, kind='close', qty=quantity)
+        self.ledger.save()
+        def complete(value, error):
+            current = self.positions.get(key)
+            if current is None or current.get('close_client_order_id') != cid:
+                return
+            if error is None:
+                self._close_result(key, value)
+            elif submit_error_is_ambiguous(error):
+                current.update(close_status='UNKNOWN', close_submit_failed_at_epoch=time.time(), close_error=str(error))
+                self.ledger.save()
+            else:
+                self.ledger.forget(symbol=symbol, client_order_id=cid)
+                current.pop('close_client_order_id', None)
+                current['close_retry_after'] = time.time()+5.
+                current['close_error'] = str(error)
+                self.ledger.save()
+        def guard():
+            if cid not in self.client.entry_gate.get('dual_close_allowed', ()):
+                raise ConfirmedSubmitRejection('dual close no longer owned/allowed; request never sent')
+        self._run_network(('close', symbol, cid),
+            lambda: self.client.place_market_close(symbol=symbol, qty=quantity, client_order_id=cid, before_send=guard),
+            complete, priority=0)
+
+    def _external_flats(self, now):
+        if not self.client.enabled or self.client.dry_run:
+            return
+        stream = self.client.stream
+        for symbol in sorted({p['symbol'] for p in self.positions.values()}):
+            rows = [(key, p) for key, p in self.positions.items() if p['symbol'] == symbol]
+            quantity = sum(float(p['quantity']) for _, p in rows)
+            since = max(int(float(p.get('placed_at_epoch') or p.get('entry_epoch') or 0)*1000) for _, p in rows)
+            closes = tuple(p['close_client_order_id'] for _, p in rows if p.get('close_client_order_id'))
+            try:
+                evidence = stream.forced_flat_evidence(symbol=symbol, since_ms=since, owned_qty=quantity)
+                reason = 'confirmed_forced_flat'
+                if not isinstance(evidence, dict):
+                    evidence = stream.manual_flat_evidence(symbol=symbol, since_ms=since,
+                        owned_qty=quantity, excluded_client_ids=closes)
+                    reason = 'confirmed_manual_flat'
+                if (not isinstance(evidence, dict)
+                        or not math.isfinite(float(evidence.get('average_price') or 0))
+                        or not float(evidence.get('average_price') or 0) > 0):
+                    continue
+                self.ledger.state['dual_external_flat_seen'][symbol] = reason
+                self._publish_entry_gate()  # Queued close guards revoke before send.
+                if any(r['symbol'] == symbol for r in self.tracked.values()):
+                    for cid, row in list(self.tracked.items()):
+                        if row['symbol'] == symbol:
+                            self._cancel_entry(cid, 'external_flat_pending_entry')
+                    continue
+                if self._network_io is not None and any(self._network_io.contains(('close', symbol, cid)) for cid in closes):
+                    continue
+                barrier = self._dual_external_barriers.setdefault(symbol, time.perf_counter_ns())
+                changed = False
+                for key, p in rows:
+                    cid = p.get('close_client_order_id')
+                    if not cid:
+                        continue
+                    after = getattr(type(stream), 'lookup_order_after', None)
+                    lookup = (stream.lookup_order_after(after_ns=barrier, symbol=symbol,
+                        order_id=p.get('close_order_id'), client_order_id=cid) if callable(after) else
+                        stream.lookup_order(symbol=symbol, order_id=p.get('close_order_id'), client_order_id=cid))
+                    if lookup and float(lookup.get('executedQty') or 0) > float(p.get('close_accounted_qty') or 0):
+                        self._close_result(key, lookup)
+                        changed = True
+                if changed:
+                    self._dual_external_barriers.pop(symbol, None)
+                    continue  # Recompute remaining owned quantity/evidence after exact own fills.
+                price = float(evidence['average_price'])
+                for key, p in rows:
+                    cid = p.get('close_client_order_id')
+                    if cid:
+                        self.ledger.state['dual_retired_closes'][cid] = dict(symbol=symbol,
+                            client_order_id=cid, order_id=p.get('close_order_id'), reason=reason)
+                    qty = float(p['quantity'])
+                    pnl = qty*(price-p['entry_price'])-qty*price*cfg.TRADE_FEE_RATE
+                    self.ledger.state['realized_balance'] += pnl
+                    self.ledger.state['dual_external_history'][key] = dict(p, evidence=evidence,
+                        resolution=reason, booked_exit_pnl=pnl, resolved_epoch=now)
+                    self.positions.pop(key)
+                    intent = self.ledger.intents.get('c:'+key) or {}
+                    self.ledger.forget(symbol=symbol, client_order_id=key, order_id=intent.get('order_id'))
+                    self.ledger.state['reopen_until_epoch'][symbol] = max(now+60., p['exit_due_epoch'],
+                        self.ledger.state['reopen_until_epoch'].get(symbol, 0))
+                self.ledger.state['dual_external_flat_seen'].pop(symbol, None)
+                self._dual_external_barriers.pop(symbol, None)
+                self.ledger.save()
+            except StreamUnavailable:
+                continue
+
+    def _cleanup_dual_retired(self, now):
+        cleanup = self.ledger.state['dual_retired_closes']
+        for cid, row in list(cleanup.items()):
+            if now < row.get('next_query_epoch', 0):
+                continue
+            row['next_query_epoch'] = now+5.
+            result, known = self.client.query_exact_order(self.ledger, symbol=row['symbol'],
+                order_id=row.get('order_id'), client_order_id=cid, now=now)
+            if not known:
+                continue
+            if result and (result.get('_retired_close_inactive') or result.get('status') in TERMINAL):
+                cleanup.pop(cid)
+                self.ledger.forget(symbol=row['symbol'], client_order_id=cid, order_id=row.get('order_id'))
+                self.ledger.state['dual_close_history'][cid] = dict(row, resolution='external_orphan_inactive', resolved_epoch=now)
+                self.ledger.save()
+            elif result:
+                def complete(value, error):
+                    if error:
+                        LOG.warning('dual retired exact close cancel uncertain: %s', error)
+                self._run_network(('forced-close-cancel', row['symbol'], cid),
+                    lambda row=dict(row): self.client.cancel(symbol=row['symbol'], order_id=row.get('order_id'),
+                        client_order_id=row['client_order_id']), complete, priority=0)
+
+    def _update_risk(self):
+        data = self._dual_risk.read()
+        if not isinstance(data, dict) or self._dual_risk.revision == self._dual_risk_revision:
+            return
+        through = int(data.get('through_ms') or 0)
+        # Do not arm a floor from an unfinished/future candle.
+        if through+cfg.BAR_MS > time.time()*1000:
+            return
+        for pos in self.positions.values():
+            for bar in (data.get('bars') or {}).get(pos['symbol'], ()):
+                stamp = int(bar['open_time_ms'])
+                if stamp+cfg.BAR_MS > time.time()*1000:
+                    continue
+                if stamp <= int(pos.get('last_risk_bar_ms') or 0):
+                    continue
+                update_floor(pos, stamp, float(bar['high']), float(bar['close']))
+                pos['last_risk_bar_ms'] = stamp
+        self._dual_risk_revision = self._dual_risk.revision
+        self.ledger.save()
+
+    def _check_exits(self, prices, now):
+        for key, pos in list(self.positions.items()):
+            reason = pos.get('exit_reason')
+            price = prices.get(pos['symbol'])
+            entry_bar = int(pos['entry_bar_open_ms'])
+            if price is not None and price <= pos.get('stop', 0):
+                reason = 'hard_stop_25'
+            elif now >= float(pos['exit_due_epoch']):
+                reason = reason or ('base_next_bar' if pos['strategy_leg'] == 'BASE' else 'new_max_6_bars')
+            elif (price is not None and now*1000 >= int(pos.get('floor_active_from_ms') or 0)
+                  and pos.get('floor', 0) > 0 and price <= pos['floor']):
+                reason = reason or 'previous_bar_high_trailing_6'
+            elif (price is not None and now*1000 >= entry_bar+cfg.BAR_MS
+                  and pos.get('target', 0) > 0 and price >= pos['target']):
+                reason = reason or 'new_take_profit_4'
+            if reason:
+                self._request_exit(key, reason)
+
+    def _reconcile_dual(self, now):
+        for cid, row in list(self.tracked.items()):
+            result, known = self.client.query_exact_order(self.ledger, symbol=row['symbol'],
+                order_id=row.get('order_id'), client_order_id=cid, now=now)
+            if known and result:
+                self._entry_result(cid, result)
+            elif known and result == {}:
+                self._entry_complete(cid, None, EntrySendGateRejection('confirmed_absent_before_retry'))
+        for key, pos in list(self.positions.items()):
+            cid = pos.get('close_client_order_id')
+            if cid:
+                result, known = self.client.query_exact_order(self.ledger, symbol=pos['symbol'],
+                    order_id=pos.get('close_order_id'), client_order_id=cid, now=now)
+                if known and result:
+                    self._close_result(key, result)
+
+    def _admit_symbol(self, symbol, tick, now):
+        payload, status = self._io_signal
+        if (status != 'valid' or not payload.get('signal_ready') or not self._account_send_allowed()
+                or not self._precision_ready or not self._dual_templates.get(symbol)):
+            return False
+        quote = self.market.admission_quote(symbol, event=tick)
+        price = quote.get('selected')
+        plans = self._dual_templates[symbol]
+        anchor = plans.get('NEW') or plans.get('BASE')
+        if price is None or (price-anchor['limit_price'])/anchor['limit_price'] > .0185+1e-12:
+            return False
+        prices = self._dual_prices()
+        prices[symbol] = price
+        if any(row['symbol'] not in prices for row in self.dual_book.occupied().values()):
+            return False  # No new risk while an existing leg cannot be valued.
+        entries = []
+        with self.ledger.dispatch_group():
+            for leg in ('NEW', 'BASE'):
+                candidate = plans.get(leg)
+                if not candidate or not candidate['order_bar_open_ms'] <= now*1000 < candidate['order_bar_open_ms']+cfg.BAR_MS:
+                    continue
+                past = self.ledger.state['dual_entry_outcomes'].get(candidate['plan_key'])
+                if past and (not past.get('retry') or now < past.get('retry_after', 0)):
+                    continue
+                row = self.dual_book.reserve(candidate, prices=prices, prepare=self.client.prepare_limit)
+                if row is None:
+                    continue
+                # Paired BASE uses the same NEW-anchor selection envelope;
+                # each request still carries and rechecks its own fixed limit.
+                ceiling = (anchor['limit_price']*(1+.0185)-row['limit_price'])/row['limit_price']
+                row.update(qualify_quote(quote, row['limit_price'], ceiling), entry_quote_policy='tiered_admission')
+                context = dict(quote.get('timing') or {})
+                context.update(decision_epoch_ms=now*1000, _decision_ns=time.monotonic_ns(),
+                    event_received_epoch_ms=tick.received_epoch_ms, _event_received_ns=tick.received_ns,
+                    dequeued_epoch_ms=now*1000, _dequeued_ns=time.monotonic_ns(),
+                    trigger_source=tick.source, trigger_symbol=symbol,
+                    trigger_price=float(tick.price), trigger_exchange_time_ms=tick.exchange_ms,
+                    admission_price=price, evaluation_source='ws_event')
+                self.session_entries.timings.register(symbol, row['client_order_id'],
+                    dict(row, _entry_timing_context=context), session_id=payload.get('signal_session_id', ''))
+                self.session_entries.timings.mark(row['client_order_id'], 'registered')
+                entries.append(row)
+                self.ledger.save()
+            fields = ('symbol', 'client_order_id', 'limit_price', 'notional', 'order_bar_open_ms')
+            if len(entries) == 2:
+                requests = [dict({k: r[k] for k in fields}, strategy_leg=r['strategy_leg']) for r in entries]
+                aliases = tuple(('entry', r['symbol'], r['client_order_id']) for r in entries)
+                def complete(values, error):
+                    for r in entries:
+                        cid = r['client_order_id']
+                        value, failure = ((None, error) if error else values.get(cid,
+                            (None, RuntimeError('dual batch member result missing; exact fate unknown'))))
+                        self._entry_complete(cid, value, failure)
+                self._run_network(('entry_batch', aliases),
+                    lambda: self.client.place_dual_limit_pair(requests), complete, priority=1, aliases=aliases)
+            elif entries:
+                row = entries[0]
+                cid = row['client_order_id']
+                request = {k: row[k] for k in fields}
+                self._run_network(('entry', symbol, cid), lambda: self.client.place_limit_for_bar(**request),
+                    lambda value, error: self._entry_complete(cid, value, error), priority=1)
+        if entries and self._network_io is not None:
+            time.sleep(0)
+        return bool(entries)
+
+    def on_tick(self, tick):
+        if not self._dual_active:
+            return super().on_tick(tick)
+        now = time.time()
+        with self.ledger.batch_saves():
+            self._drain_network()
+            self._load_dual_signal(now)
+            prices = self._risk_prices()
+            self._check_exits(prices, now)
+            return bool(tick.valid and self._admit_symbol(tick.symbol, tick, now))
+
+    def step(self, *, now=None):
+        if not self._dual_active:
+            result = super().step(now=now)
+            if not self.tracked and not self.positions and not self.ledger.state.get('forced_close_cleanup'):
+                self._activate_dual()
+            return result
+        now = time.time() if now is None else now
+        with self.ledger.batch_saves():
+            self._drain_network()
+            health = self._stream_health()
+            self._account_deadline = (now+cfg.ACCOUNT_STREAM_MAX_AGE_SECONDS-float(health.get('age_seconds', 0))
+                                      if health.get('fresh') else 0.)
+            self._refresh_precision_readiness()
+            payload, status = self._load_dual_signal(now)
+            self._reconcile_dual(now)
+            self._external_flats(now)
+            self._cleanup_dual_retired(now)
+            self._update_risk()
+            for cid, row in list(self.tracked.items()):
+                if (now*1000 >= row['order_bar_open_ms']+cfg.BAR_MS
+                        or status != 'valid' or not payload.get('signal_ready')
+                        or not self._plan_retained(row)):
+                    self._cancel_entry(cid, 'bar_expired_or_signal_withdrawn')
+            self._check_exits(self._risk_prices(), now)
+            self._publish_entry_gate()
+        if now-self._dual_last_feedback >= 3 or self.once:
+            # Terminal history is diagnostic; unresolved orders/retired closes
+            # are never pruned. Bound snapshots and restart JSON over time.
+            for name, keep in (('dual_entry_outcomes', 8192), ('dual_close_history', 512),
+                               ('dual_external_history', 512)):
+                history = self.ledger.state[name]
+                for key in list(history)[:-keep]:
+                    history.pop(key)
+            feedback = dict(schema_version=1, strategy_version=cfg.DUAL_VERSION,
+                runtime=self._runtime_source, updated_at_epoch=now, readiness=status,
+                realized_balance=self.ledger.state['realized_balance'],
+                equity=self.dual_book.equity(self._dual_prices()),
+                positions=self.positions, open_orders=self.tracked,
+                close_history=self.ledger.state['dual_close_history'],
+                reserved_legs=self.dual_book.reserved_slots(), max_position_legs=MAX_LEGS,
+                gross_reserved=self.dual_book.exposure(self._dual_prices()), gross_cap=GROSS_CAP,
+                entry_latency=self.session_entries.timings.summary(),
+                signal_portfolio=payload.get('portfolio') or {},
+                external_flat_pending=dict(self.ledger.state['dual_external_flat_seen']),
+                ws_direct=self.market.metrics(),
+                network_io=self._network_io.health() if self._network_io else dict(enabled=False))
+            self._write_feedback_payload(feedback)
+            self.view.render(force=self.once, **feedback)
+            self._dual_last_feedback = now

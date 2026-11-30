@@ -146,7 +146,7 @@ class StartupStateTests(unittest.TestCase):
                 self.assertEqual(json.loads((self.dest/FILES[1]).read_bytes())['state']['owned_positions'], {})
                 self.assertEqual(self.signal.read_bytes(),self.before)
                 return Mock(run=Mock(return_value=0))
-            stack.enter_context(patch.object(ws_direct,'DirectTrade',side_effect=construct))
+            stack.enter_context(patch('v9711_live.execution.dual_trade.DualTrade',side_effect=construct))
             self.assertEqual(runner.main(),0)
 
     def simulated_pair(self, directory):

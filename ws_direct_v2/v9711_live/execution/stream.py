@@ -425,6 +425,7 @@ class AccountStreamView:
                 'clientOrderId': row.get('client_order_id'), 'price': price,
                 'qty': quantity, 'quoteQty': price * quantity,
                 'commission': _finite(row.get('commission')), 'tradeId': row.get('trade_id'),
+                'commissionAsset': _text(row.get('commission_asset')),
                 'side': _text(row.get('order_side')).upper(),
                 'time': int(_finite(transaction_ms, _finite(row.get('updated_at_ms')))),
                 '_account_stream': True,

@@ -43,6 +43,17 @@ ORDER_ABSENCE_MAX_AGE_SECONDS = 86400.0
 BROKER_RATE_LIMIT_COOLDOWN_SECONDS = 60.0
 
 
+def exact_slot(ledger, section, symbol, cid, field):
+    rows = ledger.state[section]
+    direct = rows.get(symbol.upper()) or {}
+    if direct.get(field) == cid:
+        return direct
+    if ledger.state.get('strategy_version') == cfg.DUAL_VERSION:
+        return next((row for row in rows.values()
+                     if row.get('symbol') == symbol.upper() and row.get(field) == cid), {})
+    return direct
+
+
 
 class DisabledExchange(RuntimeError):
     """No exchange client is configured or live trading is not enabled."""
@@ -89,13 +100,18 @@ class OwnershipLedger:
         # occupied slot without its intent (including after a terminal forget).
         # Recover ONLY its existing exact CID for reconciliation, never create
         # a new order or infer ownership from an aggregate account position.
-        if self.state.get('strategy_version') != cfg.VERSION:
+        version = self.state.get('strategy_version')
+        if version not in (cfg.VERSION, cfg.DUAL_VERSION):
             return
+        dual = version == cfg.DUAL_VERSION
         for section, field, kind in (('tracked_orders', 'client_order_id', 'entry'),
                                      ('owned_positions', 'close_client_order_id', 'close')):
-            for symbol, row in self.state.get(section, {}).items():
+            for slot_key, row in self.state.get(section, {}).items():
                 if not isinstance(row, Mapping):
                     continue
+                symbol = str(row.get('symbol') or '') if dual else slot_key
+                if dual and (not symbol or row.get('book_key') != slot_key):
+                    raise RuntimeError('conflicting dual exact-order slot identity; retained for inspection')
                 cid = str(row.get(field) or '')
                 if not cid.startswith(cfg.ORDER_CLIENT_PREFIX+'_') or 'c:'+cid in self.intents:
                     continue
@@ -212,7 +228,9 @@ class OwnershipLedger:
         reservations = set()
         for name, field, kind in (('tracked_orders', 'client_order_id', 'entry'),
                                   ('owned_positions', 'close_client_order_id', 'close')):
-            for symbol, row in self.state.get(name, {}).items():
+            for slot_key, row in self.state.get(name, {}).items():
+                symbol = (str(row.get('symbol') or '') if self.state.get('strategy_version') == cfg.DUAL_VERSION
+                          else slot_key)
                 cid = str(row.get(field) or '')
                 intent = self.intents.get('c:'+cid) or {}
                 if cid and intent.get('symbol') == symbol and intent.get('kind') == kind and intent.get('client_order_id') == cid:
@@ -689,6 +707,7 @@ class ExchangeClient(BatchEntryMixin):
         prepared = self.prepare_limit(symbol, limit_price, notional)
         if not prepared['ok']:
             raise ValueError(f'{symbol}: {prepared["reason"]}')
+        self._check_dual_prepared(symbol.upper(), client_order_id, prepared)
         qty_text = prepared['qty']
         price_text = prepared['price']
         if self.dry_run or not self.enabled:
@@ -703,6 +722,9 @@ class ExchangeClient(BatchEntryMixin):
             if self.network_io is not None:
                 following = self.network_io.check_entry(symbol, client_order_id, int(order_bar_open_ms or 0))
             else:
+                from .dual_gate import check_dual_gate
+                check_dual_gate(getattr(self, 'entry_gate', {}), symbol, client_order_id,
+                                order_bar_open_ms, now=time.time())
                 following = follow_send_allowed(getattr(self, 'entry_gate', {}), symbol, client_order_id,
                                                 int(order_bar_open_ms or 0), now=time.time())
             detail = self._checked_entry_quote(symbol.upper(), client_order_id, limit_price)
@@ -757,7 +779,7 @@ class ExchangeClient(BatchEntryMixin):
             client_order_id=client_order_id, ws_only=True)
 
     def place_market_close(self, *, symbol: str, qty: float,
-                           client_order_id: str) -> dict[str, Any]:
+                           client_order_id: str, before_send=None) -> dict[str, Any]:
         market_step = self._symbol_meta(symbol)['step']
         qty = self._align_down(qty, market_step) if market_step > 0.0 else qty
         qty_text = self._decimal_text(qty)
@@ -770,7 +792,7 @@ class ExchangeClient(BatchEntryMixin):
         return self._broker_call(
             'place_order', symbol.upper(), 'SELL', qty_text, price=None,
             reduce_only=False, position_side='LONG',
-            client_order_id=client_order_id, ws_only=True)
+            client_order_id=client_order_id, ws_only=True, before_send=before_send)
 
     @staticmethod
     def _can_confirm_unacknowledged_absence(
@@ -785,7 +807,7 @@ class ExchangeClient(BatchEntryMixin):
         if order_id not in (None, '', 0, '0') or not client_order_id:
             return False
         intent = ledger.intents.get(f'c:{client_order_id}') or {}
-        row = ledger.state['tracked_orders'].get(symbol.upper()) or {}
+        row = exact_slot(ledger, 'tracked_orders', symbol, client_order_id, 'client_order_id')
         registered = _finite(intent.get('registered_at_epoch'))
         if (intent.get('kind') != 'entry'
                 or _text(intent.get('symbol')).upper() != symbol.upper()
@@ -797,7 +819,9 @@ class ExchangeClient(BatchEntryMixin):
                 or not registered > 0.0
                 or not 0.0 <= now - registered < ORDER_ABSENCE_MAX_AGE_SECONDS):
             return False
-        if symbol.upper() in ledger.state['owned_positions']:
+        if (exact_slot(ledger, 'owned_positions', symbol, client_order_id, 'entry_client_order_id')
+                if ledger.state.get('strategy_version') == cfg.DUAL_VERSION
+                else symbol.upper() in ledger.state['owned_positions']):
             return False
         return all(field not in row or _finite(row.get(field), float('nan')) == 0.0
                    for field in ('accounted_entry_qty', 'confirmed_filled_qty', 'executedQty'))
@@ -810,7 +834,7 @@ class ExchangeClient(BatchEntryMixin):
         if intent.get('kind') == 'entry' and self._can_confirm_unacknowledged_absence(
                 ledger, symbol=symbol, client_order_id=client_order_id,
                 order_id=order_id, now=now):
-            row = ledger.state['tracked_orders'].get(symbol.upper()) or {}
+            row = exact_slot(ledger, 'tracked_orders', symbol, client_order_id, 'client_order_id')
             bar_ms = _finite(row.get('order_bar_open_ms'))
             failed = _finite(row.get('submit_failed_at_epoch'),
                              _finite(intent.get('registered_at_epoch')))
@@ -820,7 +844,7 @@ class ExchangeClient(BatchEntryMixin):
         elif (intent.get('kind') == 'close'
               and order_id in (None, '', 0, '0')
               and intent.get('order_id') in (None, '', 0, '0')):
-            pos = ledger.state['owned_positions'].get(symbol.upper()) or {}
+            pos = exact_slot(ledger, 'owned_positions', symbol, client_order_id, 'close_client_order_id')
             failed = _finite(pos.get('close_submit_failed_at_epoch'),
                              _finite(pos.get('close_requested_epoch')))
             if (pos.get('close_client_order_id') == client_order_id
@@ -835,7 +859,7 @@ class ExchangeClient(BatchEntryMixin):
                                client_order_id: str, now: float) -> float | None:
         """After QUEUE timeout/cancel, stale NEW must not mask terminal fills."""
         intent = ledger.intents.get(f'c:{client_order_id}') or {}
-        pos = ledger.state['owned_positions'].get(symbol.upper()) or {}
+        pos = exact_slot(ledger, 'owned_positions', symbol, client_order_id, 'close_client_order_id')
         if (intent.get('kind') != 'close' or pos.get('close_phase') != 'LIMIT_QUEUE'
                 or pos.get('close_client_order_id') != client_order_id):
             return None
@@ -847,12 +871,14 @@ class ExchangeClient(BatchEntryMixin):
     def _retired_close_candidate(ledger, symbol, client_order_id):
         """An externally settled position's orphan CLOSE, never an active close."""
         cleanup = ledger.state.get('forced_close_cleanup', {}).get(symbol) or {}
+        if cleanup.get('client_order_id') != client_order_id:
+            cleanup = ledger.state.get('dual_retired_closes', {}).get(client_order_id) or {}
         intent = ledger.intents.get('c:' + client_order_id) or {}
         return (cleanup.get('client_order_id') == client_order_id
                 and cleanup.get('reason') in ('confirmed_manual_flat', 'confirmed_forced_flat')
                 and intent.get('kind') == 'close' and intent.get('symbol') == symbol
-                and symbol not in ledger.state['owned_positions']
-                and symbol not in ledger.state['tracked_orders'])
+                and not any(row.get('symbol', key) == symbol for key, row in ledger.state['owned_positions'].items())
+                and not any(row.get('symbol', key) == symbol for key, row in ledger.state['tracked_orders'].items()))
 
     def _verify_retired_close_inactive(self, ledger, *, symbol, client_order_id, order_id, state, now):
         """Confirm inactivity, not a fill: repeated -2013 + open orders + fresh local barrier."""
@@ -922,7 +948,7 @@ class ExchangeClient(BatchEntryMixin):
         except StreamUnavailable:
             pass
         intent = ledger.intents.get(f'c:{client_order_id}') or {}
-        tracked = ledger.state['tracked_orders'].get(symbol.upper()) or {}
+        tracked = exact_slot(ledger, 'tracked_orders', symbol, client_order_id, 'client_order_id')
         def valid_evidence(result):
             if not matches_order_identity(result, symbol=symbol,
                                           client_order_id=client_order_id, order_id=order_id):

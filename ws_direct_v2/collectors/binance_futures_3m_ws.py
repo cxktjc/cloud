@@ -232,6 +232,8 @@ def parse_args() -> argparse.Namespace:
         help="Existing klines_3m column that stores kline open time, if it uses a custom name.",
     )
     parser.add_argument("--table", default=env("KLINE_TABLE", TABLE_NAME))
+    parser.add_argument('--open-snapshot-file', default='',
+                        help='Optional current-bar open JSON mirror for dual bar_open mode; no open-bar MySQL writes.')
     parser.add_argument("--retention-hours", type=float,
                         default=float(env("KLINE_RETENTION_HOURS", "24")),
                         help="Delete persisted 3m rows older than this many hours; default 24.")
@@ -785,6 +787,9 @@ async def stream_worker(
                     if row is None:
                         _flush_batch_logs(name, batch_logs, writer.duplicate_policy, len(symbols))
                         continue
+                    open_snapshot = getattr(writer, 'open_snapshot', None)
+                    if open_snapshot is not None:
+                        open_snapshot.observe(row)
                     if row.is_closed or write_open_klines:
                         affected = await writer.write(row)
                         _record_batch_update(batch_logs, row, affected, time.monotonic(), time.time())
@@ -930,6 +935,11 @@ async def main_async() -> None:
         LOG.info("3m complete-batch status file=%s", args.status_file or "disabled")
 
         writer = KlineWriter(pool, args.table, columns, args.duplicate_policy, args.time_column, args.retention_hours)
+        open_task = None
+        if args.open_snapshot_file:
+            from .kline_open_snapshot import OpenSnapshot
+            writer.open_snapshot = OpenSnapshot(args.open_snapshot_file)
+            open_task = asyncio.create_task(writer.open_snapshot.run(shutdown.event))
         state = {"symbols": symbols}
         restart_event = asyncio.Event()
         refresh_task = asyncio.create_task(
@@ -962,6 +972,9 @@ async def main_async() -> None:
         finally:
             refresh_task.cancel()
             await asyncio.gather(refresh_task, return_exceptions=True)
+            if open_task is not None:
+                open_task.cancel()
+                await asyncio.gather(open_task, return_exceptions=True)
     finally:
         pool.close()
         await pool.wait_closed()

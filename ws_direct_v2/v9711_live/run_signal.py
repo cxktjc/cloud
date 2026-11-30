@@ -468,6 +468,10 @@ def main() -> int:
     parser.add_argument('--check-inputs', action='store_true',
                         help='Show read-only input paths and validity; do not connect MySQL or change state.')
     parser.add_argument('--once', action='store_true')
+    parser.add_argument('--strategy', choices=('dual_final', 'legacy'), default=cfg.STRATEGY_MODE)
+    parser.add_argument('--warmup-file', type=Path, default=cfg.DUAL_WARMUP_FILE,
+                        help='Dual monthly touch-pool warmup prepared locally; remote MySQL history remains bounded.')
+    parser.add_argument('--entry-reference', choices=('previous_close', 'bar_open'), default='previous_close')
     parser.add_argument('--paper', action='store_true', help='Use isolated var/paper_state; paths do not read .env.')
     parser.add_argument('--log-level', default='INFO')
     args = parser.parse_args()
@@ -483,7 +487,10 @@ def main() -> int:
         cfg.PRICE_FILE = args.price_file.expanduser().resolve()
     if args.check_inputs:
         from .input_diagnostics import check_inputs
-        print(__import__('json').dumps(check_inputs(), ensure_ascii=False, indent=2))
+        diagnostics = check_inputs()
+        diagnostics.update(strategy=args.strategy, entry_reference=args.entry_reference,
+                           dual_warmup_file=str(args.warmup_file.resolve()))
+        print(__import__('json').dumps(diagnostics, ensure_ascii=False, indent=2))
         return 0
     cfg.STATE_DIR.mkdir(parents=True, exist_ok=True)
     file_handler = logging.FileHandler(cfg.LOG_FILE, encoding='utf-8')
@@ -499,6 +506,10 @@ def main() -> int:
     # Reuse the collector's standard-library, OS-released single-writer lock.
     from .storage import SingleWriter
     with SingleWriter(cfg.STATE_DIR / 'signal.lock'):
+        if args.strategy == 'dual_final':
+            from .dual_signal import DualSignal
+            return DualSignal(once=args.once, warmup_file=args.warmup_file,
+                              price_reference=args.entry_reference).run()
         return LiveSignal(once=args.once).run()
 
 

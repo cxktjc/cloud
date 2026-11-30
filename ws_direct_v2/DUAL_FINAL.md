@@ -1,0 +1,70 @@
+# dual_final 迁移说明
+
+来源：`deliverables/v20106_independent_long_short_20261028/e802_config_c_mysql_20261112/dual_final_code_only_20261130`。
+退出和资金以 `lib/config_c_exit_dual_final.py` 的实际函数为准；该文件部分旧注释仍写三仓，实际 `dual_empty` 分支为四腿。
+源码摘要保存在 `config/dual_source.json`。这是指定策略的工程迁移，没有重新优化参数。
+
+## 策略规则
+
+| 项目 | NEW | BASE |
+| --- | --- | --- |
+| 成交额过滤 | 前20个3m格子的 quote volume 均值 ≤ 历史 NEW touch pool 的 q08 | 同指标 ≤ 历史 BASE touch pool 的 q20 |
+| 买入偏移 | 基准价下方2.5% | 基准价下方3% |
+| 退出 | 入场bar不止盈；后续4%止盈、6%跟踪，最长6根3m | 入场后的下一根3m开始退出 |
+| 硬止损 | 相对实际入场价25%，入场bar立即有效 | 同左 |
+
+双方都要求过去20格 `(open-low)/open` 均值 ≤1.5%。缺少单币格子按0处理；缺少整个市场的格子会拦截新开仓，并每5秒以内重读一次有界历史进行修复。
+特征只使用目标bar以前的数据。历史分位数使用之前完整月份的触价样本，至少3个月；这不是每根bar横截面的q08/q20。
+
+同币可保留同一入场bar的一条NEW和一条BASE，不能跨bar给已有同币腿补仓。总计最多4腿，入场总敞口不得超过已知权益的1.6倍。
+NEW在没有同币腿时请求50%权益；同bar NEW对应的BASE也请求50%。其他BASE按已有腿数和剩余腿的最小持有年龄使用50%/30%/20%规则，超过完整请求额度就放弃，不缩量塞入。
+实盘将未完成挂单和撤单中订单也占用这4个名额；部分成交订单和对应持仓只算一腿，但保留整张入场单的资金预留。
+最低5U、币对最低金额/数量及步长向上补量后，仍必须满足1.6倍敞口；不放大平仓量。
+止损和盘中止盈/跟踪退出释放的槽位锁到下一根bar；同bar不能反复复用这些槽位，新开仓已开始退出的同币腿也不能配对补挂。
+
+跟踪线使用已完成bar的high，忽略入场bar的high，从年龄1开始更新，下一根bar生效。实盘根据当时可用报价触发MARKET，时间退出无需行情触发；盈亏只按自己确切的成交回报核算。
+Signal模型按参考回测的OHLC规则记账，用于模型展示，不当作实盘成交凭证。
+
+## 发送和状态恢复
+
+同币两档均可准入时，先将两条独立CID及资金预留持久化，再一次batch发送。名额不足或其中一档发送前被拦截时，可只发剩余一档。
+batch不是原子成交：每一档独立处理接受、拒绝、部分成交和未知结果；未知结果核对原CID，不重发整组。
+发送前重查订单身份、当前bar、信号、账户、容量及预留数量/价格。精度更新改变实际数量时撤回未发送请求，重新评估。
+
+默认保留现有的上一根完成close作为入场基准，CLI可切换 `--entry-reference bar_open`。历史touch pool始终来自参考代码的bar open。
+NEW的准入距离仍为1.85%，同批BASE使用相同NEW基准的选单范围并检查自己的固定限价；只有BASE时按BASE自己的1.85%准入。
+双腿模式只在原入场bar挂单，到期、计划撤回时撤单；不使用旧版8挂单轮换、15秒最短保留和跨bar signal-follow补挂。
+参考回测以随机种子排列触价候选，实盘保留WS事件到达顺序竞争名额。因此价格基准、预留名额、候选顺序及真实成交都会造成与参考回测不同的结果；本次不承诺收益或逐tick复现。
+
+旧版实盘持仓、挂单或强平清理尚未结束时，先用旧规则管理原身份和到期时间，全部结束后才激活双腿账本。
+旧Signal账本保留原始字节备份 `.pre_dual_final.bak`；其旧持仓按原到期时间退出后再开新策略仓位。新执行账本不能直接交给 `--strategy legacy`。
+手动/强制平仓须同时具备账户平仓证据与足量真实成交，先核对迟到的自身平仓成交。未知平仓单继续保留、核对或精确撤销。
+重复负查询、完整挂单列表及新的账户读取共同证明旧平仓单不活动后才释放身份，不凭负查询伪造成交。
+
+## 本地warmup与远端需求
+
+远端仍只读现有96根已完成3m，以及一个约7KB的分位数JSON。没有新增长历史MySQL扫描，不增加K线保留时间；numpy仅用于本地导出。
+当前交付 `config/dual_warmup.json` 支持 **202611**，训练月份为202506至202610共17个月：NEW q08=13524.1141581，BASE q20=61087.9677693。
+
+Windows本地导出示例，在 `ws_direct_v2` 内运行：
+
+```powershell
+$referenceRoot = 'D:/0606/deliverables/v20106_independent_long_short_20261028/e802_config_c_mysql_20261112/dual_final_code_only_20261130'
+& D:\program\python.exe -B -m scripts.build_dual_warmup --pool-dir "$referenceRoot/pool_cache" --pool-registration "$referenceRoot/results_engine_compare/registration.json" --start-month 202506 --through-month 202610 --out config/dual_warmup.json
+```
+
+每个UTC月结束后，先用参考的数据流程重新生成完整的刚结束月份touch pool及其登记JSON，再将 `--through-month` 改为该月份，导出供下个月使用的JSON并同步到服务器。
+当前参考登记的数据只到2026-11-30 07:33 UTC，不足以支持202612 warmup；日历跨月也不能直接把这份部分11月缓存当作完整样本。
+导出检查 `end_exclusive_utc`、月份截止、数组和哈希，并拒绝数据覆盖不足或尚未结束的月份。登记文件必须来自对应的新样本构建，不能只改日期。
+缺少当月warmup时暂停新开仓，保留持仓与退出管理；不会自动沿用上月阈值。远端不自动生成月度池。
+
+远端启动参数（执行前仍须完成原有账户、行情及部署流程）：
+
+```bash
+/opt/v9711-live/cloud/.venv/bin/python -B -u -m v9711_live.run_signal --strategy dual_final --warmup-file config/dual_warmup.json --entry-reference previous_close
+/opt/v9711-live/cloud/.venv/bin/python -B -u -m v9711_live.execution.runner --strategy dual_final --enable-live --no-dry-run
+```
+
+以上参数已写入本地systemd模板，尚未在服务器启用。`--check-inputs` 只读路径，不连MySQL也不启动交易。
+如选 `bar_open`，用本版本3m采集器的 `--open-snapshot-file ../var/klines_3m_open.json` 发布当前bar的open，并使其数据库/status参数与原采集器相同；替换原进程，不能同时运行两份写入者。
+该镜像只保存当前bar，后台最多每200ms写一次，不向数据库写未完成K线。缺少某币当bar open时不为该币生成候选。

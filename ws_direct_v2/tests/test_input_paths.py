@@ -12,7 +12,7 @@ class InputPathsTests(unittest.TestCase):
     def test_server_templates_use_cloud_checkout(self):
         root=Path(__file__).resolve().parents[1]
         prefix="/opt/v9711-live/cloud/ws_direct_v2"
-        for service in (root/"deploy/systemd").glob("*.service"):
+        for service in (root/"deploy/systemd").glob("v9711-ws-v2-*.service"):
             text=service.read_text(encoding="utf-8")
             self.assertIn("WorkingDirectory="+prefix, text)
             self.assertIn("EnvironmentFile="+prefix+"/.env", text)

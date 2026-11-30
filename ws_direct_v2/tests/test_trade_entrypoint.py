@@ -25,7 +25,7 @@ class TradeEntrypointTests(unittest.TestCase):
              patch.object(sys, 'argv', ['trade', '--enable-live', '--no-dry-run', '--once']), \
              patch.object(runner.logging, 'FileHandler', return_value=logging.NullHandler()), \
              patch('v9711_live.storage.SingleWriter') as lock, \
-             patch.object(ws_direct, 'DirectTrade') as trade, \
+             patch('v9711_live.execution.dual_trade.DualTrade') as trade, \
              patch('v9711_live.execution.startup_v2.prepare_live_state', return_value={'mode': 'test'}) as prepare:
             trade.return_value.run.return_value = 0
             self.assertEqual(runner.main(), 0)
@@ -42,7 +42,7 @@ class TradeEntrypointTests(unittest.TestCase):
              patch.object(sys, 'argv', ['trade', '--once', '--paper']), \
              patch.object(runner.logging, 'FileHandler', return_value=logging.NullHandler()), \
              patch('v9711_live.storage.SingleWriter') as lock, \
-             patch.object(ws_direct, 'DirectTrade') as trade:
+             patch('v9711_live.execution.dual_trade.DualTrade') as trade:
             lock.return_value.__enter__.side_effect = RuntimeError('locked')
             self.assertEqual(runner.main(), 1)
             trade.assert_not_called()
