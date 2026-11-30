@@ -140,18 +140,20 @@ class TerminalView:
              f'本bar挂撤计划: candidates={stats["candidates"]} near_place={stats["near_place_candidates"]} '
             f'place={stats["place"]} keep={stats["keep"]} cancel={stats["cancel"]} '
             f'below_limit={stats["touched_limit"]} stale_price={stats["stale_price_symbols"]}'),
-            ('Signal按有效tick镜像筛选应挂单，同bar有效计划保留；Trade独立按实时WS、4槽和敞口检查发单，成交以Trade回报为准。' if dual else
+            ('Signal按有效tick镜像筛选应挂单，同bar有效计划保留；Trade按实时WS、4仓/8笔普通挂单/3笔独立补挂及敞口检查发单，成交以Trade回报为准。' if dual else
              f'本bar订单归因: entry_confirmed={stats.get("entry_confirmed", 0)} '
             f'expire={stats.get("expire", 0)} withdraw={stats.get("withdraw", 0)} '
             f'pending_confirmation={stats.get("pending_confirmation", 0)}'),
             f'本bar信号入/退出: entry={stats.get("signal_entries", 0)} exit={stats.get("signal_exits", 0)}  '
-            f'累计信号入/退出: {book["total_entries"]}/{book["total_exits"]}  pending_limit=unlimited  signal_position_cap={cap}  trade_position_cap={cap}',
+            f'累计信号入/退出: {book["total_entries"]}/{book["total_exits"]}  '+
+            ('candidate_limit=unlimited  trade普通挂单=8笔  trade独立补挂=3张  ' if dual else 'pending_limit=unlimited  ')+
+            f'signal_position_cap={cap}  trade_position_cap={cap}',
             (f'累计挂撤计划: 新增={f["total_place"]} 撤回={f["total_cancel"]} bars={f["total_bars"]}' if dual else
              f'累计挂撤计划: place={f["total_place"]} cancel={f["total_cancel"]} '
             f'entry_confirmed={f.get("total_entry_confirmed", 0)} expire={f.get("total_expire", 0)} '
             f'withdraw={f.get("total_withdraw", 0)} bars={f["total_bars"]} '
             f'price_updates={f["total_price_updates"]} evaluations={f["total_evaluations"]}'),
-            ('挂单策略: NEW偏移2.5% / BASE偏移3%；同币双腿batch、独立CID；4槽包含挂单和撤单预留；NEW准入1.85%，配对BASE沿用同一范围。' if dual else
+            ('挂单策略: NEW偏移2.5% / BASE偏移3%；同币同bar NEW+BASE普通挂单算1笔（共8笔），独立CID、batch；补挂独立3笔不占普通名额；成交按独立腿计4仓；NEW准入1.85%，配对BASE沿用同一范围。' if dual else
              f'挂单策略: signal发布≤{100 * cfg.SIGNAL_DISCOVERY_GAP:g}%候选；trade不足5单准入≤{100 * cfg.BOOTSTRAP_PLACE_GAP:g}%，'
             f'第6～8单准入≤{100 * cfg.FILL_PLACE_GAP:g}%；trade任意单数更近≥{100 * cfg.SWITCH_TOLERANCE:g}个百分点优先换旧；'
             f'≥5单更近≥{100 * cfg.CROWDED_SWITCH_TOLERANCE:g}个百分点；替换不受分档限制；'

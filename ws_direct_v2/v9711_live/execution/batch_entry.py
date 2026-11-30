@@ -85,8 +85,9 @@ class BatchEntryMixin:
             following = self.network_io.check_entry(symbol, cid, bar)
         else:
             gate = getattr(self, 'entry_gate', {})
-            check_dual_gate(gate, symbol, cid, bar, now=time.time())
-            following = follow_send_allowed(gate, symbol, cid, bar, now=time.time())
+            following = check_dual_gate(gate, symbol, cid, bar, now=time.time())
+            if not gate.get('dual_contract'):
+                following = follow_send_allowed(gate, symbol, cid, bar, now=time.time())
         detail = self._checked_entry_quote(symbol, cid, float(row['limit_price'])) if check_quotes else {}
         from .. import config as cfg
         if not following and not bar <= time.time() * 1000 < bar + cfg.BAR_MS:

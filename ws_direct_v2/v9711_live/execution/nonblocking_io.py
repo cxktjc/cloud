@@ -239,8 +239,7 @@ class NetworkIO(EntryCancelPacing):
             from .dual_gate import check_dual_gate
             if self._closed:
                 raise EntrySendGateRejection('entry_worker_closed')
-            check_dual_gate(gate, symbol, cid, bar_ms, now=now)
-            return False
+            return check_dual_gate(gate, symbol, cid, bar_ms, now=now)
         if not self._closed and follow_send_allowed(gate, symbol, cid, bar_ms, now=now):
             return True
         # Match the owner's final-pre-exit-bar admission at the actual send

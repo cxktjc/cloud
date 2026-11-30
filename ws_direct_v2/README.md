@@ -4,6 +4,8 @@
 跨月更新与执行边界见 [DUAL_FINAL.md](DUAL_FINAL.md)，检查记录见
 [VALIDATION_DUAL_FINAL.md](VALIDATION_DUAL_FINAL.md)。本地修改不代表已部署实盘。
 
+2026-11-30容量修正：4条实际持仓腿、8笔普通挂单、另外3张补挂分别计数。同币同入场bar的NEW+BASE普通挂单算1笔，补挂不占普通名额；全部委托金额仍逐张计入3倍敞口。运行标识 `20261130-dual-4positions-8paired-orders-v5`。
+
 下面的 v26 及更早记录描述 `--strategy legacy` 的历史行为；新的双腿模式以以上文档为准。
 
 本版本对应 2026-11-16 原对话的 v2 任务。以相邻 `ws_direct_v1` 为工程基础，

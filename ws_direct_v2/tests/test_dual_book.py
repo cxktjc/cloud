@@ -104,3 +104,69 @@ class DualBookTests(unittest.TestCase):
         self.assertIsNone(self.reserve('NEW'))
         self.ledger.state['dual_slot_locks'] = {str(i): time.time()-1 for i in range(4)}
         self.assertIsNotNone(self.reserve('NEW'))
+
+    def tiny_order(self, leg, symbol, *, follow=False):
+        candidate = dict(self.row(leg,symbol),signal_follow=follow)
+        return self.book.reserve(candidate,prices={},
+            prepare=lambda *a:dict(ok=True,price=str(a[1]),qty='.01'))
+
+    def test_user_snapshot_is_three_pending_groups_and_zero_position_slots(self):
+        for symbol,leg in (('XTZ','NEW'),('XTZ','BASE'),('CAP','BASE'),('HANA','NEW')):
+            self.assertIsNotNone(self.tiny_order(leg,symbol))
+        self.assertEqual(len(self.book.pending_groups()),3)
+        self.assertEqual(len(self.book.orders),4)
+        self.assertEqual(self.book.reserved_slots(),0)
+        self.assertIsNotNone(self.tiny_order('BASE','HANA'))
+        self.assertEqual(len(self.book.pending_groups()),3)
+
+    def test_eight_pairs_and_three_individual_follows_have_separate_caps(self):
+        for i in range(8):
+            self.assertIsNotNone(self.tiny_order('NEW',str(i)))
+        for i in range(8):
+            self.assertIsNotNone(self.tiny_order('BASE',str(i)))
+        self.assertEqual(len(self.book.orders),16)
+        self.assertIsNone(self.tiny_order('NEW','ninth'))
+        self.assertEqual(self.book.last_entry_check['reason'],'pending_groups_full')
+        for i in range(3):
+            self.assertIsNotNone(self.tiny_order('NEW','follow'+str(i),follow=True))
+        self.assertIsNone(self.tiny_order('BASE','follow0',follow=True))
+        self.assertEqual(self.book.last_entry_check['reason'],'follow_orders_full')
+        self.assertEqual((len(self.book.pending_groups()),self.book.follow_count()),(8,3))
+        self.assertEqual(self.book.reserved_slots(),0)
+        self.assertEqual(len(self.book.orders),19)
+        self.assertAlmostEqual(self.book.exposure({}),18.485)
+
+    def test_cancel_unknown_partial_and_different_bars_keep_the_correct_reservations(self):
+        new = self.tiny_order('NEW','X')
+        base = self.tiny_order('BASE','X')
+        new.update(cancel_requested=True,fate_unknown=True)
+        self.book.positions[new['book_key']] = dict(new,entry_bar_open_ms=self.bar,
+            quantity=.005,entry_price=97.5)
+        self.assertEqual((len(self.book.pending_groups()),self.book.reserved_slots()),(1,1))
+        self.book.orders.pop(base['book_key'])
+        self.assertEqual(len(self.book.pending_groups()),1)
+        self.bar += cfg.BAR_MS
+        self.assertIsNone(self.tiny_order('BASE','X'))
+        self.assertEqual(self.book.last_entry_check['reason'],'cross_bar_same_symbol')
+        self.book.orders.pop(new['book_key'])
+        self.assertEqual((len(self.book.pending_groups()),self.book.reserved_slots()),(0,1))
+
+    def test_follow_count_does_not_reduce_normal_capacity_or_bypass_gross_limit(self):
+        for i in range(3):
+            self.assertIsNotNone(self.tiny_order('NEW',str(i),follow=True))
+        for i in range(8):
+            self.assertIsNotNone(self.tiny_order('BASE','normal'+str(i)))
+        self.assertEqual((len(self.book.pending_groups()),self.book.follow_count()),(8,3))
+        self.ledger.state['realized_balance'] = .1
+        check = self.book.check_entry(dict(self.row('BASE','0'),signal_follow=True),prices={},
+            prepare=lambda *a:dict(ok=True,price='97',qty='1'))
+        self.assertEqual(check['reason'],'follow_orders_full')
+        self.book.orders.pop(next(k for k,r in self.book.orders.items() if r.get('signal_follow')))
+        check = self.book.check_entry(dict(self.row('NEW','extra'),signal_follow=True),prices={},
+            prepare=lambda *a:dict(ok=True,price='97.5',qty='1'))
+        self.assertEqual(check['reason'],'gross_cap_exceeded')
+
+    def test_pending_entries_do_not_advance_the_actual_position_sizing_ladder(self):
+        first = self.reserve('BASE','X')
+        second = self.reserve('BASE','Y')
+        self.assertEqual((first['sizing_weight'],second['sizing_weight']),(.5,.5))

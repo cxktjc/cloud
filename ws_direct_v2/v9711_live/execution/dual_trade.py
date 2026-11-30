@@ -18,7 +18,8 @@ from ..contracts import atomic_write_json
 from ..dual_model import update_floor, MAX_LEGS, GROSS_CAP, STOP, TP
 from ..dual_signal import EXECUTION_MODE
 from ..local_poll import CachedJsonFile
-from .dual_book import DualBook
+from .dual_book import DualBook, MAX_PENDING_GROUPS, MAX_FOLLOW_ORDERS
+from .dual_follow import DualFollowMixin
 from .dual_diagnostics import pair_diagnostics
 from .entry_quotes import qualify_quote, QUOTE_FIELDS
 from .order_identity import matches_order_identity
@@ -33,18 +34,19 @@ LOG = logging.getLogger('v9711.dual.trade')
 TERMINAL = {'FILLED', 'CANCELED', 'CANCELLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED'}
 
 
-class DualTrade(DirectTrade):
+class DualTrade(DualFollowMixin, DirectTrade):
     def __init__(self, **kwargs):
         self._dual_active = False
         self._dual_last_feedback = 0.
         self._dual_risk = CachedJsonFile(cfg.STATE_DIR/'dual_risk_bars.json')
         self._dual_risk_revision = -1
         self._dual_templates = {}
+        self._dual_follow_targets = {}
         self._dual_last_signal_revision = -1
         self._dual_error = ''
         self._dual_external_barriers = {}
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261130-dual-gross3-reservation-evidence-v4'
+        self._runtime_source['build'] = '20261130-dual-4positions-8paired-orders-v5'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -90,6 +92,7 @@ class DualTrade(DirectTrade):
         else:
             payload = {}
         self._io_signal = payload, status
+        self._refresh_dual_follow_targets(payload, status, now)
         if self._desired_reader.revision != self._dual_last_signal_revision:
             groups = {}
             for row in payload.get('candidate_templates', ()):
@@ -104,7 +107,8 @@ class DualTrade(DirectTrade):
             self._dual_templates = {}
             self._templates = {}
             self._dual_last_signal_revision = -1  # Revalidate same bytes after a transient gate.
-        self.market.events.set_policy(self._templates,
+        follow_templates = {r['symbol']: r for r in self._dual_follow_targets.values()}
+        self.market.events.set_policy(dict(follow_templates, **self._templates),
             {r['symbol'] for r in (*self.tracked.values(), *self.positions.values())})
         return payload, status
 
@@ -133,14 +137,18 @@ class DualTrade(DirectTrade):
             and all(row['symbol'] in prices for row in self.dual_book.occupied().values())
             and self.dual_book.exposure(prices) <= GROSS_CAP*equity+1e-10)
         allowed = frozenset(cid for cid, row in rows.items()
-                            if not row.get('cancel_requested') and self._plan_retained(row))
+                            if not row.get('cancel_requested') and
+                            (self._follow_plan_retained(row) if row.get('signal_follow') else self._plan_retained(row)))
         gate = dict(dual_contract=True, ready=status == 'valid' and bool(payload.get('signal_ready')),
             signal_status=status, expires=float(payload.get('expires_at_epoch') or 0),
             account_deadline=self._account_deadline, capacity_ok=capacity_ok,
             reserved_legs=self.dual_book.reserved_slots(), allowed=allowed,
+            pending_group_count=len(self.dual_book.pending_groups()),
+            follow_order_count=self.dual_book.follow_count(),
             dual_entries={cid: dict(symbol=r['symbol'], bar_ms=r['order_bar_open_ms'],
-                qty=r['prepared_qty_text'], price=r['prepared_price_text']) for cid, r in rows.items()},
-            admitted_entry_quotes={cid: dict(symbol=r['symbol'], signal_follow=False,
+                qty=r['prepared_qty_text'], price=r['prepared_price_text'],
+                signal_follow=bool(r.get('signal_follow')), exit_due_epoch=r['exit_due_epoch']) for cid, r in rows.items()},
+            admitted_entry_quotes={cid: dict(symbol=r['symbol'], signal_follow=bool(r.get('signal_follow')),
                 signal_limit_price=r['limit_price'], **{k: r[k] for k in QUOTE_FIELDS if k in r}) for cid, r in rows.items()},
             entry_gap_limits={cid: r.get('entry_gap_ceiling', .0185) for cid, r in rows.items()})
         gate['dual_close_allowed'] = frozenset(p['close_client_order_id'] for p in self.positions.values()
@@ -235,11 +243,18 @@ class DualTrade(DirectTrade):
             self._remember_oid(row['symbol'], cid, row['order_id'])
         if status in TERMINAL:
             self.tracked.pop(cid)
-            self.ledger.state['dual_entry_outcomes'][row['plan_key']] = dict(cid=cid, status=status, retry=False)
+            following = bool(row.get('signal_follow'))
+            self.ledger.state['dual_entry_outcomes'][row['plan_key']] = dict(cid=cid, status=status,
+                executed_qty=qty,signal_follow=following,
+                retry=following and qty <= 0 and status in ('CANCELED','CANCELLED','EXPIRED','EXPIRED_IN_MATCH'),
+                retry_after=time.time()+5.)
             # An entry CID remains owned while its filled leg exists.
             if cid not in self.positions:
                 self.ledger.forget(symbol=row['symbol'], client_order_id=cid, order_id=row.get('order_id'))
         self.ledger.save()
+        # Publish promptly after exact fills so queued workers see the filled
+        # position cap, without confusing resting orders with positions.
+        self._publish_entry_gate()
 
     def _entry_complete(self, cid, value, error):
         row = self.tracked.get(cid)
@@ -258,7 +273,8 @@ class DualTrade(DirectTrade):
             self.tracked.pop(cid)
             retry = isinstance(error, (EntryQuoteUnavailable, EntrySendGateRejection))
             self.ledger.state['dual_entry_outcomes'][row['plan_key']] = dict(
-                cid=cid, status='REJECTED', retry=retry, retry_after=time.time()+.25,error=str(error))
+                cid=cid, status='REJECTED', retry=retry, retry_after=time.time()+.25,error=str(error),
+                signal_follow=bool(row.get('signal_follow')))
             self.ledger.forget(symbol=row['symbol'], client_order_id=cid, order_id=row.get('order_id'))
         self.ledger.save()
         LOG.warning('dual entry leg=%s cid=%s unknown=%s error=%s', row['strategy_leg'], cid, ambiguous, error)
@@ -282,6 +298,16 @@ class DualTrade(DirectTrade):
                 LOG.warning('dual exact cancel pending cid=%s error=%s', cid, error)
         self._run_network(key, lambda: self.client.cancel(symbol=row['symbol'],
             order_id=row.get('order_id'), client_order_id=cid), complete, priority=0)
+
+    def _enforce_position_cap(self):
+        if self.dual_book.reserved_slots() < MAX_LEGS:
+            return
+        self._publish_entry_gate()
+        # Actual fills/exit locks, rather than unfilled reservations, stop
+        # entry work. Reconcile every racing fill normally; never discard it
+        # or initiate an unsolicited liquidation.
+        for cid in list(self.tracked):
+            self._cancel_entry(cid, 'position_cap_reached')
 
     def _close_result(self, key, result):
         pos = self.positions.get(key)
@@ -511,6 +537,10 @@ class DualTrade(DirectTrade):
         quote = self.market.admission_quote(symbol, event=tick)
         price = quote.get('selected')
         plans = self._dual_templates[symbol]
+        plan_bar = next(iter(plans.values()))['order_bar_open_ms']
+        if any(t['symbol'] == symbol and t['entry_bar_open_ms'] != plan_bar
+               for t in self._dual_follow_targets.values()):
+            return False  # Active Signal legs follow their original entry, not a newer bar.
         anchor = plans.get('NEW') or plans.get('BASE')
         if price is None or (price-anchor['limit_price'])/anchor['limit_price'] > .0185+1e-12:
             return False
@@ -534,13 +564,7 @@ class DualTrade(DirectTrade):
                     if any(r.get('plan_key') == candidate['plan_key']
                            for r in (*self.tracked.values(),*self.positions.values())):
                         continue
-                    evidence = self.session_entries.timings.skipped(
-                        symbol,candidate,payload.get('signal_session_id',''),
-                        'dual_reservation_unavailable:'+self.dual_book.last_entry_check['reason'],
-                        details_factory=lambda:self.dual_book.rejection_snapshot(candidate,prices=prices))
-                    if evidence is not None:
-                        LOG.info('dual reservation rejected snapshot=%s',
-                                 json.dumps(evidence,ensure_ascii=False,separators=(',',':'),allow_nan=False))
+                    self._record_dual_reservation_failure(candidate, prices)
                     continue
                 # Paired BASE uses the same NEW-anchor selection envelope;
                 # each request still carries and rechecks its own fixed limit.
@@ -580,6 +604,15 @@ class DualTrade(DirectTrade):
             time.sleep(0)
         return bool(entries)
 
+    def _record_dual_reservation_failure(self, candidate, prices):
+        evidence = self.session_entries.timings.skipped(
+            candidate['symbol'],candidate,self._io_signal[0].get('signal_session_id',''),
+            'dual_reservation_unavailable:'+self.dual_book.last_entry_check['reason'],
+            details_factory=lambda:self.dual_book.rejection_snapshot(candidate,prices=prices))
+        if evidence is not None:
+            LOG.info('dual reservation rejected snapshot=%s',
+                     json.dumps(evidence,ensure_ascii=False,separators=(',',':'),allow_nan=False))
+
     def on_tick(self, tick):
         if not self._dual_active:
             return super().on_tick(tick)
@@ -589,6 +622,7 @@ class DualTrade(DirectTrade):
             with self.ledger.batch_saves():
                 self._drain_network()
                 self._load_dual_signal(now)
+                self._enforce_position_cap()
                 prices = self._risk_prices()
                 self._check_exits(prices, now)
                 return bool(tick.valid and self._admit_symbol(tick.symbol, tick, now))
@@ -621,7 +655,11 @@ class DualTrade(DirectTrade):
             self._reconcile_dual(now)
             self._external_flats(now)
             self._update_risk()
+            self._enforce_position_cap()
+            self._maintain_dual_follows(now)
             for cid, row in list(self.tracked.items()):
+                if row.get('signal_follow'):
+                    continue  # Active exact Signal targets govern follow lifetime.
                 if (now*1000 >= row['order_bar_open_ms']+cfg.BAR_MS
                         or status != 'valid' or not payload.get('signal_ready')
                         or not self._plan_retained(row)):
@@ -650,7 +688,23 @@ class DualTrade(DirectTrade):
                 signal_portfolio=payload.get('portfolio') or {},target_positions=payload.get('target_positions') or [],
                 price_map=prices,realized_balance=self.ledger.state['realized_balance'],
                 equity0=self._book_initial_equity(),signal_desired_count=len(templates),priced_desired_count=priced,
-                near_place_count=near,max_pending_orders=4,max_positions=4,leg_aware=True)
+                near_place_count=near,max_pending_orders=MAX_PENDING_GROUPS,max_positions=MAX_LEGS,leg_aware=True)
+            ordinary = [r for r in self.tracked.values() if not r.get('signal_follow')]
+            groups = self.dual_book.pending_groups()
+            cancel_groups = {g for g in groups if all(r.get('cancel_requested') for r in ordinary
+                if (r['symbol'],r['order_bar_open_ms']) == g)}
+            pending_counts = dict(total_pending_order_count=len(groups),
+                pending_order_count=len(groups)-len(cancel_groups),
+                cancel_pending_order_count=len(cancel_groups),
+                signal_follow_order_count=self.dual_book.follow_count())
+            comparison['actual'].update(pending_counts)
+            comparison['capacity'].update(pending_counts, pending_group_count=len(groups),
+                pending_order_leg_count=len(ordinary),
+                pending_cancel_leg_count=sum(bool(r.get('cancel_requested')) for r in ordinary),
+                signal_follow_max_pending_orders=MAX_FOLLOW_ORDERS,signal_follow_position_stop=MAX_LEGS,
+                signal_follow_cancel_order_count=sum(bool(r.get('signal_follow') and r.get('cancel_requested'))
+                                                    for r in self.tracked.values()),
+                pending_cap_unit='symbol_entry_bar',total_entry_order_leg_count=len(self.tracked))
             ws = self.market.metrics()
             ws.update(runtime=self._runtime_source,entry_latency=self.session_entries.timings.summary(),
                 owner_work=self._owner_work.snapshot(),
@@ -690,6 +744,8 @@ class DualTrade(DirectTrade):
                 positions=self.positions, open_orders=orders,
                 close_history=self.ledger.state['dual_close_history'],
                 reserved_legs=self.dual_book.reserved_slots(), max_position_legs=MAX_LEGS,
+                pending_group_count=len(self.dual_book.pending_groups()),max_pending_groups=MAX_PENDING_GROUPS,
+                follow_order_count=self.dual_book.follow_count(),max_follow_orders=MAX_FOLLOW_ORDERS,
                 gross_reserved=self.dual_book.exposure(self._dual_prices()), gross_cap=GROSS_CAP,
                 entry_latency=self.session_entries.timings.summary(),
                 signal_portfolio=payload.get('portfolio') or {},

@@ -723,10 +723,12 @@ class ExchangeClient(BatchEntryMixin):
                 following = self.network_io.check_entry(symbol, client_order_id, int(order_bar_open_ms or 0))
             else:
                 from .dual_gate import check_dual_gate
-                check_dual_gate(getattr(self, 'entry_gate', {}), symbol, client_order_id,
-                                order_bar_open_ms, now=time.time())
-                following = follow_send_allowed(getattr(self, 'entry_gate', {}), symbol, client_order_id,
-                                                int(order_bar_open_ms or 0), now=time.time())
+                gate = getattr(self, 'entry_gate', {})
+                following = check_dual_gate(gate, symbol, client_order_id,
+                                            order_bar_open_ms, now=time.time())
+                if not gate.get('dual_contract'):
+                    following = follow_send_allowed(gate, symbol, client_order_id,
+                                                    int(order_bar_open_ms or 0), now=time.time())
             detail = self._checked_entry_quote(symbol.upper(), client_order_id, limit_price)
             if not following and order_bar_open_ms is not None and not (
                     order_bar_open_ms > 0

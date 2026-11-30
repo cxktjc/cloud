@@ -33,6 +33,8 @@ ENTRY_END_REASONS = {'order_bar_expired': '入场bar结束', 'entry_gap_too_far'
                      'position_capacity_full_cancel_all': '持仓容量已满', 'order_plan_changed': 'Signal计划变化',
                      'already_held': '同币已有持仓', 'pending_order_overflow': '普通挂单超额',
                      'position_count_sizing_changed': '持仓数变化，资金档位调整',
+                     'position_cap_reached': '实际持仓或退出锁达到4仓限制',
+                     'signal_follow_ended_or_due': 'Signal该腿已结束、到期或补挂名额超额',
                      'signal_follow_ended': 'signal持仓结束'}
 
 
@@ -251,9 +253,13 @@ class TradeTerminalView:
             f'区别部分收益: signal-only浮动={parts["signal_only_unrealized_pnl"]:+.6f}  '
             f'trade-only浮动={parts["trade_only_unrealized_pnl"]:+.6f}  '
             f'匹配仓浮动差={parts["matched_unrealized_difference_signal_minus_trade"]:+.6f}',
-            (f'双腿4槽/{f.get("gross_cap", 3):g}x限制: signal目标={capacity["signal_target_count"]} '
-             f'trade持仓腿={capacity["actual_position_count"]} 挂单={capacity["total_pending_order_count"]} '
-             f'待撤={capacity["cancel_pending_order_count"]} 预留槽位={f.get("reserved_legs", 0)}/4 '
+            (f'4仓/8笔普通挂单/3笔补挂/{f.get("gross_cap", 3):g}x限制: signal目标={capacity["signal_target_count"]} '
+             f'trade持仓腿={capacity["actual_position_count"]}/4 '
+             f'普通挂单={capacity.get("pending_group_count", 0)}/8 '
+             f'（委托{capacity.get("pending_order_leg_count", 0)}张，待撤{capacity.get("pending_cancel_leg_count", 0)}张） '
+             f'补挂单={capacity.get("signal_follow_order_count", 0)}/3 '
+             f'（含待撤{capacity.get("signal_follow_cancel_order_count", 0)}张） '
+             f'持仓及退出锁={f.get("reserved_legs", 0)}/4 '
              f'预留敞口={f.get("gross_reserved", 0):.6f} 候选={capacity["signal_desired_count"]} '
              f'有价={capacity["priced_desired_count"]} 近阈值={capacity["near_place_count"]}' if dual else
              f'8有效挂单/3仓限制: signal目标={capacity["signal_target_count"]} '
@@ -264,7 +270,8 @@ class TradeTerminalView:
             f'signal应挂单={capacity["signal_desired_count"]} '
             f'有价可评估={capacity["priced_desired_count"]} '
             f'近阈值={capacity["near_place_count"]}'),
-            ('双挂规则: 同bar NEW+BASE独立身份；挂单/撤单/部分成交完整预留；无跨bar补挂或旧版轮换。' if dual else
+            ('双挂规则: 同币同bar NEW+BASE算1笔普通挂单，BASE单挂算1笔；待撤保留名额；成交后逐腿计仓。'
+             '补挂独立3笔不占普通8笔，沿用Signal原入场限价，挂出后固定数量；全部金额计入3倍敞口。' if dual else
              f'补挂规则: signal原入场限价，挂出后固定数量，不随仓数变化撤改；最多额外{cfg.SIGNAL_FOLLOW_MAX_PENDING_ORDERS}单；'
             f'trade持仓≥{cfg.SIGNAL_FOLLOW_POSITION_STOP}时撤补挂单；普通挂单数不含补挂单。'),
             (f'持仓缺口: 未实际持有signal目标腿={capacity["signal_targets_not_held"]} '
@@ -552,7 +559,10 @@ class TradeTerminalView:
                     detail = attempts.get('last_skip_detail')
                     if detail:
                         block.append(f'      该原因首次拦截快照={iso_ms(detail["checked_at_epoch"]*1000)} '
-                                     f'槽位={detail["reserved_slots"]}/{detail["slot_cap"]} '
+                                     f'{"持仓及退出锁" if "position_legs" in detail else "历史合并槽位"}={detail["reserved_slots"]}/{detail["slot_cap"]} '
+                                     f'普通挂单={detail.get("pending_groups", "历史未记录")}/{detail.get("pending_group_cap", 8)} '
+                                     f'委托张数={detail.get("pending_order_legs", "历史未记录")} '
+                                     f'补挂单={detail.get("follow_orders", "历史未记录")}/{detail.get("follow_order_cap", 3)} '
                                      f'权益={detail["equity"]}U 占用敞口={detail["gross_reserved"]}U '
                                      f'敞口上限={detail["gross_cap"]}U 可用={detail["available_gross"]}U '
                                      f'本次需预留={detail["requested_gross"] if detail["requested_gross"] is not None else ("数量准备未通过" if detail["quantity_preparation_attempted"] else "未进行数量准备")}')
@@ -562,6 +572,8 @@ class TradeTerminalView:
                         for occupied in detail['occupied_legs']:
                             state = ('部分成交且保留挂单' if occupied['pending'] and occupied['position'] else
                                      '挂单/待撤' if occupied['pending'] else '持仓')
+                            if occupied.get('signal_follow') and occupied['pending']:
+                                state = '补挂'+state
                             block.append(f'        占用: {occupied["symbol"]}[{occupied["strategy_leg"]}] '
                                          f'{state} 入场bar={iso(occupied["entry_bar_open_ms"])} '
                                          f'数量={occupied["quantity"]} CID={occupied["client_order_id"]}')
@@ -573,7 +585,8 @@ class TradeTerminalView:
                         if detail.get('check_detail',{}).get('detail'):
                             block.append('        数量准备失败: '+str(detail['check_detail']['detail']))
                     if 'ordinary' in attempts:
-                        stages = ((row.get('strategy_leg', '双腿')+'档', 'ordinary'),) if dual else (('普通单', 'ordinary'), ('补挂单', 'follow'))
+                        stages = ((row.get('strategy_leg', '双腿')+'档普通单', 'ordinary'),
+                                  (row.get('strategy_leg', '双腿')+'档补挂单', 'follow')) if dual else (('普通单', 'ordinary'), ('补挂单', 'follow'))
                         for kind, stage in stages:
                             group = attempts.get(stage) or {}
                             if not group.get('registered'):

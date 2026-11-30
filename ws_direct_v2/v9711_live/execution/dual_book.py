@@ -8,6 +8,16 @@ import time
 from .. import config as cfg
 from ..dual_model import MAX_LEGS, GROSS_CAP, entry_weight
 
+MAX_PENDING_GROUPS = 8
+MAX_FOLLOW_ORDERS = 3
+
+
+def pending_group_key(row):
+    """Only NEW/BASE of the same symbol and entry bar share an order slot."""
+    if row.get('strategy_leg') in ('NEW', 'BASE'):
+        return row['symbol'], int(row['order_bar_open_ms'])
+    return row['symbol'], row.get('client_order_id')
+
 
 class DualBook:
     def __init__(self, ledger):
@@ -76,7 +86,15 @@ class DualBook:
         for key, due in list(locks.items()):
             if due <= time.time():
                 locks.pop(key)
-        return len(self.occupied())+len(locks)
+        return len(self.positions)+len(locks)
+
+    def pending_groups(self):
+        # Cancel-requested and fate-unknown orders retain their group until
+        # exact terminal evidence arrives. A partial fill also holds a position.
+        return {pending_group_key(row) for row in self.orders.values() if not row.get('signal_follow')}
+
+    def follow_count(self):
+        return sum(bool(row.get('signal_follow')) for row in self.orders.values())
 
     def equity(self, prices):
         return float(self.ledger.state['realized_balance']) + math.fsum(
@@ -93,28 +111,35 @@ class DualBook:
             return dict(ok=False,reason='reopen_cooldown')
         occupied = self.occupied()
         # Do not prune locks from this read-only check.
-        slots = len(occupied)+sum(due > time.time() for due in state.get('dual_slot_locks', {}).values())
+        slots = len(self.positions)+sum(due > time.time() for due in state.get('dual_slot_locks', {}).values())
         if slots >= MAX_LEGS:
-            return dict(ok=False,reason='four_slots_reserved')
+            return dict(ok=False,reason='position_slots_full')
+        groups = self.pending_groups()
+        if candidate.get('signal_follow') and self.follow_count() >= MAX_FOLLOW_ORDERS:
+            return dict(ok=False,reason='follow_orders_full')
+        if (not candidate.get('signal_follow') and pending_group_key(candidate) not in groups
+                and len(groups) >= MAX_PENDING_GROUPS):
+            return dict(ok=False,reason='pending_groups_full')
         if time.time() < state.get('dual_entry_block_until', {}).get(symbol, 0):
             return dict(ok=False,reason='same_bar_exit_lock')
         if any(r['symbol'] == symbol and r.get('exit_reason') for r in occupied.values()):
             return dict(ok=False,reason='same_symbol_exiting')
         if any(row['strategy_leg'] == 'LEGACY' for row in occupied.values()):
             return dict(ok=False,reason='legacy_exposure')
-        weight = entry_weight(occupied.values(), symbol=symbol, leg=leg, bar_ms=bar_ms)
+        # Pending entries do not consume filled-position slots or the BASE
+        # sizing ladder. Still reject duplicate/cross-bar legs in either book.
+        held = [r for r in occupied.values() if r['symbol'] == symbol]
+        if len(held) >= 2:
+            return dict(ok=False,reason='same_symbol_two_legs')
+        if any(r['entry_bar_open_ms'] != bar_ms for r in held):
+            return dict(ok=False,reason='cross_bar_same_symbol')
+        if any(r['strategy_leg'] == leg for r in held):
+            return dict(ok=False,reason='same_leg_already_occupied')
+        weight = (.5 if leg == 'BASE' and any(r['strategy_leg'] == 'NEW' for r in held)
+                  else entry_weight(self.positions.values(), symbol=symbol, leg=leg, bar_ms=bar_ms))
         equity = self.equity(prices)
         if not weight:
-            held = [r for r in occupied.values() if r['symbol'] == symbol]
-            if len(held) >= 2:
-                reason = 'same_symbol_two_legs'
-            elif any(r['entry_bar_open_ms'] != bar_ms for r in held):
-                reason = 'cross_bar_same_symbol'
-            elif any(r['strategy_leg'] == leg for r in held):
-                reason = 'same_leg_already_occupied'
-            else:
-                reason = 'position_weight_zero'
-            return dict(ok=False,reason=reason)
+            return dict(ok=False,reason='position_weight_zero')
         if not math.isfinite(equity) or equity <= 0:
             return dict(ok=False,reason='equity_invalid')
         prepared = prepare(symbol, float(candidate['limit_price']), equity*weight)
@@ -150,6 +175,7 @@ class DualBook:
             rows.append(dict(symbol=row['symbol'],strategy_leg=row['strategy_leg'],
                 entry_bar_open_ms=row['entry_bar_open_ms'],client_order_id=key,
                 pending=key in self.orders,position=key in self.positions,
+                signal_follow=bool(row.get('signal_follow')),
                 cancel_requested=bool(row.get('cancel_requested')),exit_reason=row.get('exit_reason'),
                 quantity=number(row.get('qty') if key in self.orders else row.get('quantity')),
                 entry_price=number(row.get('entry_price')),limit_price=number(row.get('limit_price')),
@@ -159,7 +185,11 @@ class DualBook:
             order_bar_open_ms=candidate['order_bar_open_ms'],plan_key=candidate['plan_key'],
             limit_price=candidate['limit_price'],reason=check['reason'],
             check_detail={k:v for k,v in check.items() if k not in ('ok','prepared')},
-            reserved_slots=len(occupied)+len(locks),slot_cap=MAX_LEGS,
+            reserved_slots=len(self.positions)+len(locks),slot_cap=MAX_LEGS,
+            position_legs=len(self.positions),pending_groups=len(self.pending_groups()),
+            pending_group_cap=MAX_PENDING_GROUPS,
+            pending_order_legs=sum(not r.get('signal_follow') for r in self.orders.values()),
+            follow_orders=self.follow_count(),follow_order_cap=MAX_FOLLOW_ORDERS,
             occupied_legs=rows,slot_locks=locks,
             realized_balance=number(self.ledger.state['realized_balance']),
             equity=number(equity),gross_reserved=number(gross),gross_cap=number(GROSS_CAP*equity),

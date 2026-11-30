@@ -104,7 +104,7 @@ class DualTradeTests(unittest.TestCase):
         self.assertEqual({r['strategy_leg'] for r in self.trade.tracked.values()}, {'NEW', 'BASE'})
         self.assertEqual(len({r['client_order_id'] for r in self.trade.tracked.values()}), 2)
 
-    def test_three_x_cap_allows_two_full_pairs_but_preserves_four_slots_and_send_recheck(self):
+    def test_three_x_cap_counts_all_order_amounts_and_send_recheck(self):
         from v9711_live.execution.dual_gate import check_dual_gate
         from v9711_live.execution.submit_errors import EntrySendGateRejection
         self.publish(symbols=('N0USDT','N1USDT','N2USDT'))
@@ -118,8 +118,16 @@ class DualTradeTests(unittest.TestCase):
         self.trade._publish_entry_gate()
         cid,row = next(iter(self.trade.tracked.items()))
         check_dual_gate(self.trade.client.entry_gate,row['symbol'],cid,self.case.bar,now=self.case.now)
+        def single(method, *args, **kw):
+            kw['before_send']()
+            return dict(symbol=args[0],clientOrderId=kw['client_order_id'],orderId='single-third',
+                        status='NEW',executedQty='0',avgPrice='0')
+        self.trade.client._broker_call = Mock(side_effect=single)
         self.event('N2USDT')
-        self.assertEqual(len(self.batches),2)  # The fifth slot is still forbidden.
+        self.assertEqual(len(self.batches),2)  # The third pair cannot fit full 3x reservations.
+        self.assertEqual(len(self.trade.tracked),5)  # Its NEW alone still fits.
+        self.assertEqual(self.trade.dual_book.reserved_slots(),0)
+        self.assertEqual(len(self.trade.dual_book.pending_groups()),3)
         self.event('N0USDT',price=2.)
         self.event('N1USDT',price=2.)
         self.trade._publish_entry_gate()

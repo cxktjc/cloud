@@ -34,7 +34,7 @@ class DualReservationEvidenceTests(unittest.TestCase):
             self.assertEqual(log.call_count,2)  # One per NEW/BASE, never per tick.
             attempts = self.attempts()
             first = attempts['last_skip_detail']
-            self.assertEqual(first['reason'],'four_slots_reserved')
+            self.assertEqual(first['reason'],'position_slots_full')
             self.assertEqual(first['reserved_slots'],4)
             self.assertEqual(first['equity'],100.)
             self.assertEqual(first['slot_locks'],locks)
@@ -67,9 +67,11 @@ class DualReservationEvidenceTests(unittest.TestCase):
             entry_available_ms=self.h.case.bar+180000,signal_active=False,
             unfilled_reason='local_not_sent',order_attempts=self.attempts())]
         text = TradeTerminalView()._format(feedback)
-        self.assertIn('4槽已被持仓、挂单或退出锁占满',text)
+        self.assertIn('4个持仓名额已被实际持仓或退出锁占满',text)
         self.assertIn('该原因首次拦截快照=',text)
-        self.assertIn('槽位=4/4',text)
+        self.assertIn('持仓及退出锁=4/4',text)
+        self.assertIn('普通挂单=0/8',text)
+        self.assertIn('补挂单=0/3',text)
         self.assertIn('退出槽位锁',text)
         self.assertEqual(detail['checked_at_epoch'],first['checked_at_epoch'])
 
@@ -123,4 +125,4 @@ class DualReservationEvidenceTests(unittest.TestCase):
         data['last_skip_detail']['slot_locks'].clear()
         data['reservation_rejections'][0]['reason'] = 'corrupted consumer'
         self.assertEqual(len(self.attempts()['last_skip_detail']['slot_locks']),4)
-        self.assertEqual(self.attempts()['reservation_rejections'][0]['reason'],'four_slots_reserved')
+        self.assertEqual(self.attempts()['reservation_rejections'][0]['reason'],'position_slots_full')

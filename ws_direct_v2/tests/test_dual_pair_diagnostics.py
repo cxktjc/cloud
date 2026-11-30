@@ -79,7 +79,7 @@ class DualPairDiagnosticTests(unittest.TestCase):
         self.trade.ledger.state['dual_slot_locks'] = {str(i):self.h.case.now+30 for i in range(4)}
         before = deepcopy(self.trade.ledger.state)
         data = pair_diagnostics(self.trade,payload,status,now=self.h.case.now,prices=prices)
-        self.assertIn('4槽',data['rows'][0]['legs']['BASE']['reason'])
+        self.assertIn('4个持仓名额',data['rows'][0]['legs']['BASE']['reason'])
         self.assertEqual(self.trade.ledger.state,before)
         self.trade.ledger.state['dual_slot_locks'] = {}
         # Minimum quantity uplift can make a seemingly empty account fail 3x.
