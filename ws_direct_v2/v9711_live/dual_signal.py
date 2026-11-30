@@ -14,20 +14,22 @@ from .local_poll import CachedJsonFile, LocalChangePoller, probe_sleep
 from .market_data import BarStore, StatusReader, PriceReader
 from .terminal_view import TerminalView
 from .dual_presentation import signal_fields, model_trade_rows
+from .dual_signal_logic import fresh_prices, select_dual_orders, update_intent_counts
 
 LOG = logging.getLogger('v9711.dual.signal')
 EXECUTION_MODE = 'ws_direct_dual_final_v1'
 
 
-def build_dual_candidates(bars, symbols, bar_ms, thresholds, *, price_reference, opens=None):
+def build_dual_candidates(bars, symbols, bar_ms, thresholds, *, price_reference, opens=None, diagnostics=None):
     features = completed_features(bars, symbols, bar_ms)
     if features is None or thresholds is None:
+        if diagnostics is not None:
+            reason = 'completed_features_unavailable' if features is None else 'warmup_unavailable'
+            diagnostics.update({s:dict(blocked={'NEW':[reason],'BASE':[reason]}) for s in symbols})
         return [], 'warmup_or_completed_features_unavailable'
     rows = []
     for symbol in sorted(symbols):
         f = features[symbol]
-        if not 0 < f['qv20'] or f['dvol20'] > DVOL_CAP:
-            continue
         previous = next((b for b in reversed(bars.get(symbol, ()))
                          if b.open_time_ms == bar_ms-cfg.BAR_MS), None)
         if price_reference == 'previous_close':
@@ -36,10 +38,19 @@ def build_dual_candidates(bars, symbols, bar_ms, thresholds, *, price_reference,
             reference = (opens or {}).get(symbol)
         else:
             raise ValueError('entry reference must be previous_close or bar_open')
-        if reference is None or not reference > 0:
-            continue
+        blocked = {}
         for leg, threshold in (('NEW', thresholds.new), ('BASE', thresholds.base)):
+            reasons = []
+            if not 0 < f['qv20']:
+                reasons.append('qv_nonpositive')
             if f['qv20'] > threshold:
+                reasons.append('qv_above_threshold')
+            if f['dvol20'] > DVOL_CAP:
+                reasons.append('dvol_above_cap')
+            if reference is None or not reference > 0:
+                reasons.append('reference_unavailable')
+            blocked[leg] = reasons
+            if reasons:
                 continue
             due_ms = bar_ms+(6 if leg == 'NEW' else 1)*cfg.BAR_MS
             rows.append(dict(symbol=symbol, strategy_leg=leg,
@@ -48,6 +59,9 @@ def build_dual_candidates(bars, symbols, bar_ms, thresholds, *, price_reference,
                 price_reference=price_reference, limit_price=reference*(1-OFFSETS[leg]),
                 qv20=f['qv20'], qv_threshold=threshold, dvol20=f['dvol20'],
                 exit_due_ms=due_ms, exit_due_epoch=due_ms/1000))
+        if diagnostics is not None:
+            diagnostics[symbol] = dict(**f,reference_price=reference,blocked=blocked,
+                thresholds={'NEW':thresholds.new,'BASE':thresholds.base})
     return rows, 'ready'
 
 
@@ -72,8 +86,8 @@ class DualSignal:
         self.view = TerminalView()
         self._display_prices = PriceReader(cfg.PRICE_FILE)
         self._next_display = 0.
-        self._display_plans = set()
-        self._display_totals = {}
+        self._intent_plans = set()
+        self._intent_totals = {}
 
     def _open_prices(self, bar_ms):
         data = self.opens.read()
@@ -92,6 +106,7 @@ class DualSignal:
 
     def step(self):
         now, templates, reason = time.time(), [], 'completed_status_unavailable'
+        eligibility = {}
         status = self.status_reader.read()
         bar_ms = 0
         ready = False
@@ -128,7 +143,7 @@ class DualSignal:
                 threshold = self.warmup.for_bar(bar_ms)
                 templates, reason = build_dual_candidates(self.store.bars, self.symbols, bar_ms,
                     threshold, price_reference=self.price_reference,
-                    opens=self._open_prices(bar_ms))
+                    opens=self._open_prices(bar_ms),diagnostics=eligibility)
                 self._repair_needed = completed_features(self.store.bars, self.symbols, bar_ms) is None
                 if self.price_reference == 'bar_open' and not self._open_prices(bar_ms):
                     reason = 'waiting_current_3m_open_snapshot'
@@ -149,21 +164,27 @@ class DualSignal:
             expires_at_epoch=now+cfg.DESIRED_TTL_SECONDS, bar_open_ms=bar_ms,
             signal_session_id=portfolio['session_id'], signal_revision=portfolio['revision'],
             candidate_templates=templates if ready else [], desired=[],
+            entry_eligibility=eligibility,
             target_positions=list(portfolio['positions'].values()), portfolio=portfolio,
             actual_position_cap=4, gross_cap=1.6,
             parameters=dict(d_new=.025, d_base=.03, qv_new=.08, qv_base=.20,
                 dvol20_cap=.015, stop_loss=.25, new_tp=.04, new_trail=.06,
                 new_max_bars=6, base_exit_bars=1))
+        snapshot = self._display_prices.read()
+        quotes = fresh_prices(snapshot if self._display_prices.last_read_healthy else None, now=now)
+        payload['desired'], payload['intent_stats'] = select_dual_orders(
+            payload['candidate_templates'], quotes, now=now, incumbents=self._intent_plans,
+            held_positions=payload['target_positions'])
+        plans = {r['plan_key'] for r in payload['desired']}
+        payload['intent_counts'] = update_intent_counts(self._intent_totals,
+            bar_ms=bar_ms, plans=plans, previous=self._intent_plans)
+        self._intent_plans = plans
         atomic_write_json(cfg.DESIRED_FILE, payload)
         if self.once or now >= self._next_display:
-            snapshot = self._display_prices.read()
-            prices = ({s:r.price for s,r in snapshot.prices.items()}
-                      if snapshot is not None and self._display_prices.last_read_healthy else {})
+            prices = {s:r.price for s,r in quotes.items()}
             fields = signal_fields(payload,self.book.state,prices,
-                price_sequence=snapshot.sequence if snapshot is not None else -1,
-                previous_plans=self._display_plans,totals=self._display_totals)
+                price_sequence=snapshot.sequence if snapshot is not None else -1)
             self.view.render(force=self.once,**fields)
-            self._display_plans = {r['plan_key'] for r in payload['candidate_templates']}
             self._next_display = now+cfg.SignalViewConfig().min_refresh_seconds
         return payload
 

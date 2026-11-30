@@ -83,32 +83,52 @@ class DualBook:
             float(p['quantity'])*(float(prices.get(p['symbol']) or p['entry_price'])-float(p['entry_price']))
             for p in self.positions.values())
 
-    def reserve(self, candidate, *, prices, prepare):
-        """Full preflight quantity and minimum uplift must fit before any send."""
+    def check_entry(self, candidate, *, prices, prepare):
+        """Read-only sizing/risk assessment shared by reservation and diagnostics."""
         symbol, leg, bar_ms = candidate['symbol'], candidate['strategy_leg'], int(candidate['order_bar_open_ms'])
         state = self.ledger.state
-        if (symbol in state.get('dual_external_flat_seen', {})
-                or time.time() < float(state.get('reopen_until_epoch', {}).get(symbol) or 0)):
-            return None
+        if symbol in state.get('dual_external_flat_seen', {}):
+            return dict(ok=False,reason='external_flat_unconfirmed')
+        if time.time() < float(state.get('reopen_until_epoch', {}).get(symbol) or 0):
+            return dict(ok=False,reason='reopen_cooldown')
         occupied = self.occupied()
-        if (self.reserved_slots() >= MAX_LEGS
-                or time.time() < state.get('dual_entry_block_until', {}).get(symbol, 0)
-                or any(r['symbol'] == symbol and r.get('exit_reason') for r in occupied.values())):
-            return None
+        # Do not prune locks from this read-only check.
+        slots = len(occupied)+sum(due > time.time() for due in state.get('dual_slot_locks', {}).values())
+        if slots >= MAX_LEGS:
+            return dict(ok=False,reason='four_slots_reserved')
+        if time.time() < state.get('dual_entry_block_until', {}).get(symbol, 0):
+            return dict(ok=False,reason='same_bar_exit_lock')
+        if any(r['symbol'] == symbol and r.get('exit_reason') for r in occupied.values()):
+            return dict(ok=False,reason='same_symbol_exiting')
         if any(row['strategy_leg'] == 'LEGACY' for row in occupied.values()):
-            return None  # Existing exposure drains under original due times first.
+            return dict(ok=False,reason='legacy_exposure')
         weight = entry_weight(occupied.values(), symbol=symbol, leg=leg, bar_ms=bar_ms)
         equity = self.equity(prices)
-        if not weight or not math.isfinite(equity) or equity <= 0:
-            return None
+        if not weight:
+            return dict(ok=False,reason='leg_or_position_weight_blocked')
+        if not math.isfinite(equity) or equity <= 0:
+            return dict(ok=False,reason='equity_invalid')
         prepared = prepare(symbol, float(candidate['limit_price']), equity*weight)
         if not prepared.get('ok'):
-            return None
+            return dict(ok=False,reason='precision_or_minimum',detail=str(prepared.get('reason') or prepared.get('error') or 'sizing failed'))
         quantity, wire_price = float(prepared['qty']), float(prepared['price'])
         mark = max(wire_price, float(prices.get(symbol) or wire_price))
         reserve = quantity*mark
         if self.exposure(prices)+reserve > GROSS_CAP*equity+1e-10:
+            return dict(ok=False,reason='gross_cap_1p6',requested=reserve,
+                        available=max(0.,GROSS_CAP*equity-self.exposure(prices)))
+        return dict(ok=True,prepared=prepared,quantity=quantity,wire_price=wire_price,
+                    reserve=reserve,equity=equity,weight=weight)
+
+    def reserve(self, candidate, *, prices, prepare):
+        """Full preflight quantity and minimum uplift must fit before any send."""
+        check = self.check_entry(candidate,prices=prices,prepare=prepare)
+        self.last_entry_check = check
+        if not check['ok']:
             return None
+        symbol, leg, bar_ms = candidate['symbol'], candidate['strategy_leg'], int(candidate['order_bar_open_ms'])
+        prepared, quantity, wire_price = check['prepared'], check['quantity'], check['wire_price']
+        reserve, equity, weight = check['reserve'], check['equity'], check['weight']
         cid = self.ledger.reserve_entry_client_id(symbol, bar_ms)
         row = dict(candidate, book_key=cid, client_order_id=cid, order_id='', qty=quantity,
                    submitted_limit_price=wire_price, notional=equity*weight,

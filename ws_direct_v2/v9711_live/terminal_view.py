@@ -23,6 +23,8 @@ def compact_orders(rows: Mapping[str, Mapping[str, Any]], limit: int) -> str:
     for symbol in sorted(rows)[:limit]:
         row = rows[symbol]
         price = row.get('limit_price', row.get('entry_price', row.get('price', '')))
+        if isinstance(price, (int, float)):
+            price = f'{price:.10g}'
         quantity = row.get('quantity')
         suffix = f' qty={quantity:.8g}' if isinstance(quantity, (float, int)) else ''
         if row.get('exit_due_ms') and 'entry_price' in row:
@@ -132,17 +134,19 @@ class TerminalView:
              f'compound_equity={book["realized_balance"]:.6f}  next_order_target_503020={book["notional_per_order"]:.6f}'),
             f'信号应挂单({len(desired)}): {compact_orders(desired, self.view.max_orders_display)}',
             '-' * 112,
-            (f'本bar候选发布: candidates={stats["candidates"]} 发布={stats["place"]} 保留={stats["keep"]} 撤回={stats["cancel"]}（不是实际下单数）' if dual else
+            (f'本bar挂撤计划: 全候选={stats["candidates"]} 准入范围内={stats["near_place_candidates"]} '
+             f'新增={stats["place"]} 保留={stats["keep"]} 撤回={stats["cancel"]} '
+             f'低于限价={stats["touched_limit"]} 无有效报价币对={stats["stale_price_symbols"]}（不是实际下单数）' if dual else
              f'本bar挂撤计划: candidates={stats["candidates"]} near_place={stats["near_place_candidates"]} '
             f'place={stats["place"]} keep={stats["keep"]} cancel={stats["cancel"]} '
             f'below_limit={stats["touched_limit"]} stale_price={stats["stale_price_symbols"]}'),
-            ('本bar挂单/未成交归因由Trade精确委托与成交回报展示；Signal候选发布不代表已发单。' if dual else
+            ('Signal按有效tick镜像筛选应挂单，同bar有效计划保留；Trade独立按实时WS、4槽和敞口检查发单，成交以Trade回报为准。' if dual else
              f'本bar订单归因: entry_confirmed={stats.get("entry_confirmed", 0)} '
             f'expire={stats.get("expire", 0)} withdraw={stats.get("withdraw", 0)} '
             f'pending_confirmation={stats.get("pending_confirmation", 0)}'),
             f'本bar信号入/退出: entry={stats.get("signal_entries", 0)} exit={stats.get("signal_exits", 0)}  '
             f'累计信号入/退出: {book["total_entries"]}/{book["total_exits"]}  pending_limit=unlimited  signal_position_cap={cap}  trade_position_cap={cap}',
-            (f'累计候选发布: 发布={f["total_place"]} 撤回={f["total_cancel"]} bars={f["total_bars"]}' if dual else
+            (f'累计挂撤计划: 新增={f["total_place"]} 撤回={f["total_cancel"]} bars={f["total_bars"]}' if dual else
              f'累计挂撤计划: place={f["total_place"]} cancel={f["total_cancel"]} '
             f'entry_confirmed={f.get("total_entry_confirmed", 0)} expire={f.get("total_expire", 0)} '
             f'withdraw={f.get("total_withdraw", 0)} bars={f["total_bars"]} '

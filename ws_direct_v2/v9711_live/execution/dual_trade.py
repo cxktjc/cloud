@@ -18,6 +18,7 @@ from ..dual_model import update_floor, MAX_LEGS, GROSS_CAP, STOP, TP
 from ..dual_signal import EXECUTION_MODE
 from ..local_poll import CachedJsonFile
 from .dual_book import DualBook
+from .dual_diagnostics import pair_diagnostics
 from .entry_quotes import qualify_quote, QUOTE_FIELDS
 from .order_identity import matches_order_identity
 from .stream import StreamUnavailable
@@ -42,7 +43,7 @@ class DualTrade(DirectTrade):
         self._dual_error = ''
         self._dual_external_barriers = {}
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261130-dual-panel-manual-records-v2'
+        self._runtime_source['build'] = '20261130-dual-intents-pair-reasons-v3'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -256,7 +257,7 @@ class DualTrade(DirectTrade):
             self.tracked.pop(cid)
             retry = isinstance(error, (EntryQuoteUnavailable, EntrySendGateRejection))
             self.ledger.state['dual_entry_outcomes'][row['plan_key']] = dict(
-                cid=cid, status='REJECTED', retry=retry, retry_after=time.time()+.25)
+                cid=cid, status='REJECTED', retry=retry, retry_after=time.time()+.25,error=str(error))
             self.ledger.forget(symbol=row['symbol'], client_order_id=cid, order_id=row.get('order_id'))
         self.ledger.save()
         LOG.warning('dual entry leg=%s cid=%s unknown=%s error=%s', row['strategy_leg'], cid, ambiguous, error)
@@ -528,7 +529,7 @@ class DualTrade(DirectTrade):
                 row = self.dual_book.reserve(candidate, prices=prices, prepare=self.client.prepare_limit)
                 if row is None:
                     self.session_entries.timings.skipped(symbol,candidate,payload.get('signal_session_id',''),
-                                                        'dual_reservation_unavailable')
+                                                        'dual_reservation_unavailable:'+self.dual_book.last_entry_check['reason'])
                     continue
                 # Paired BASE uses the same NEW-anchor selection envelope;
                 # each request still carries and rechecks its own fixed limit.
@@ -631,8 +632,9 @@ class DualTrade(DirectTrade):
             templates = payload.get('candidate_templates') or []
             template_prices = self.market.entry_prices({r['symbol'] for r in templates})
             priced = sum(r['symbol'] in template_prices for r in templates)
-            near = sum(r['symbol'] in template_prices and template_prices[r['symbol']] <= r['limit_price']*1.0185
-                       for r in templates)
+            near = sum(len(legs) for symbol,legs in self._dual_templates.items()
+                       if symbol in template_prices and template_prices[symbol] <=
+                           (legs.get('NEW') or legs['BASE'])['limit_price']*1.0185+1e-12)
             comparison = compute_comparison(actual_positions=self.positions,open_orders=self.tracked,
                 signal_portfolio=payload.get('portfolio') or {},target_positions=payload.get('target_positions') or [],
                 price_map=prices,realized_balance=self.ledger.state['realized_balance'],
@@ -667,6 +669,8 @@ class DualTrade(DirectTrade):
                 forced_close_cleanup=self.ledger.state.get('forced_close_cleanup') or {},
                 retired_manual_records=self.ledger.state.get('dual_retired_closes') or {},
                 entry_diagnostics=diagnostics,stream_health=health,close_orders=closes,
+                dual_pair_diagnostics=pair_diagnostics(self,payload,status,now=now,
+                    prices=dict(prices,**template_prices)),
                 warmup_file=payload.get('warmup_file'),warmup_error=payload.get('warmup_error'),
                 price_reference=payload.get('price_reference'),
                 runtime=self._runtime_source, updated_at_epoch=now, readiness=status,

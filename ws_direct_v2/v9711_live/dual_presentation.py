@@ -36,30 +36,20 @@ def nearest_lines(templates, prices, *, limit=3):
     return '\n'.join(lines)
 
 
-def signal_fields(payload, state, prices, *, price_sequence, previous_plans, totals):
+def signal_fields(payload, state, prices, *, price_sequence):
     portfolio = dict(payload['portfolio'])
     initial = portfolio['initial_equity']
     realized = portfolio['realized_balance']-initial
     unrealized = portfolio['equity']-portfolio['realized_balance']
     positions = {leg_label(r):dict(r) for r in portfolio['positions'].values()}
     templates = payload['candidate_templates']
-    plans = {r['plan_key'] for r in templates}
-    changed = payload['bar_open_ms'] != totals.get('bar_ms')
-    if changed:
-        totals.update(bar_ms=payload['bar_open_ms'], place=0, cancel=0)
-    placed, removed = len(plans-previous_plans), len(previous_plans-plans)
-    totals['place'] += placed
-    totals['cancel'] += removed
-    totals['total_place'] = totals.get('total_place',0)+placed
-    totals['total_cancel'] = totals.get('total_cancel',0)+removed
-    if changed:
-        totals['bars'] = totals.get('bars',0)+1
+    totals = payload['intent_counts']
     recent = portfolio.get('recent_trades') or []
     all_entries = list(portfolio['positions'].values())+recent
     last = portfolio['last_processed_bar_open_ms']
     stats = dict(bar_open_ms=payload['bar_open_ms'], candidates=len(templates),
-        near_place_candidates=0, place=totals['place'], keep=len(plans & previous_plans),
-        cancel=totals['cancel'], touched_limit=0, stale_price_symbols=0,
+        **payload['intent_stats'], place=totals['place'], keep=totals['keep'],
+        cancel=totals['cancel'], desired_orders=len(payload['desired']),
         signal_entries=sum(r['entry_bar_open_ms']==last for r in all_entries),
         signal_exits=sum(r.get('exit_bar_open_ms')==last for r in recent))
     portfolio.update(positions=positions,start_bar_open_ms=state.get('dual_effective_bar_open_ms'),
@@ -72,7 +62,7 @@ def signal_fields(payload, state, prices, *, price_sequence, previous_plans, tot
         status_line=payload['readiness_reason'],bar_open_ms=stamp,bar_available_ms=stamp+cfg.BAR_MS if stamp else 0,
         reference_bar_open_ms=stamp-cfg.BAR_MS if stamp else 0,reference_bar_available_ms=stamp,
         price_sequence=price_sequence,portfolio=portfolio,
-        desired={leg_label(r):dict(r) for r in templates},bar_stats=stats,
+        desired={leg_label(r):dict(r) for r in payload['desired']},bar_stats=stats,
         total_place=totals['total_place'],total_cancel=totals['total_cancel'],total_bars=totals.get('bars',0),
         total_price_updates=0,total_evaluations=0,recent_decisions=[],
         nearest_candidates_line=nearest_lines(templates,prices),last_completed_positions=latest_completed_positions(recent),

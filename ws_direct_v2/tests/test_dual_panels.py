@@ -13,6 +13,7 @@ from v9711_live.execution.terminal import TradeTerminalView
 from v9711_live.execution.dual_trade import DualTrade
 from v9711_live.execution.stats import compute_comparison
 from v9711_live.execution.nonblocking_io import NetworkIO, NetworkPending
+from v9711_live.market_data import PriceQuote, PriceSnapshot
 
 
 class DualPanelTests(unittest.TestCase):
@@ -27,6 +28,9 @@ class DualPanelTests(unittest.TestCase):
         h.setUp()
         self.addCleanup(h.doCleanups)
         signal = h.signal()
+        signal._display_prices = Mock(last_read_healthy=True)
+        signal._display_prices.read.return_value = PriceSnapshot(1,'',h.case.now,'ok',
+            {'X':PriceQuote('X',98.,int(h.case.now*1000),h.case.now,1)})
         signal.step()
         fields = signal.view.render.call_args.kwargs
         text = TerminalView()._format(fields)

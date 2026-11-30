@@ -17,6 +17,7 @@ from typing import Any, Mapping
 
 from .. import config as cfg
 from .entry_diagnostics import LABELS, REASONS, unfilled_diagnosis
+from .dual_diagnostics import pair_lines
 
 
 def entry_error_line(row):
@@ -303,6 +304,9 @@ class TradeTerminalView:
             '=' * 116,
         ])
         forced_count = len(f.get('forced_close_history') or {})
+        if dual and f.get('dual_pair_diagnostics'):
+            index = next(i for i,line in enumerate(lines) if line.startswith('当前挂单:'))+1
+            lines[index:index] = pair_lines(f['dual_pair_diagnostics'])
         manual_count = len(f.get('manual_close_history') or {})
         cleanup_count = len(f.get('forced_close_cleanup') or {})
         if forced_count or manual_count or cleanup_count:

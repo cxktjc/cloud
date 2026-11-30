@@ -1,0 +1,132 @@
+"""Read-only explanations of each 2.5%/3% leg, outside WS dispatch."""
+from collections import Counter
+import math
+
+from .. import config as cfg
+from ..dual_model import OFFSETS
+
+
+RISK_LABELS = {
+    'external_flat_unconfirmed':'当前外部平仓证据待核对', 'reopen_cooldown':'当前重新开仓冷却中',
+    'four_slots_reserved':'4槽已被持仓、挂单或退出锁占满', 'same_bar_exit_lock':'同bar退出后禁止重开',
+    'same_symbol_exiting':'同币正在退出', 'legacy_exposure':'旧策略实际持仓尚未结束',
+    'leg_or_position_weight_blocked':'同币跨bar、重复腿或资金档位不允许',
+    'equity_invalid':'权益无效', 'precision_or_minimum':'精度或最低下单要求不通过',
+    'gross_cap_1p6':'完整下单量（含最低金额补量）超过1.6x敞口',
+}
+
+
+def signal_reason(code, feature, leg):
+    if code == 'qv_above_threshold':
+        return f'QV20={feature["qv20"]:.10g} > {leg}阈值={feature["thresholds"][leg]:.10g}'
+    if code == 'dvol_above_cap':
+        return f'dvol20={feature["dvol20"]:.4%} > 1.5%'
+    return {'qv_nonpositive':'QV20非正数', 'reference_unavailable':'入场基准价缺失',
+            'warmup_unavailable':'当月warmup不可用',
+            'completed_features_unavailable':'已完成K线特征未就绪'}.get(code,code)
+
+
+def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
+    features = payload.get('entry_eligibility') or {}
+    groups = {}
+    for row in payload.get('candidate_templates') or []:
+        groups.setdefault(row['symbol'],{})[row['strategy_leg']] = row
+    owned = list(trade.tracked.values())+list(trade.positions.values())
+    priority = {r['symbol'] for r in owned}
+    symbols = set(features)|set(groups)|priority
+    def rank(symbol):
+        legs = groups.get(symbol,{})
+        anchor = legs.get('NEW') or legs.get('BASE')
+        price = prices.get(symbol)
+        distance = abs(price/anchor['limit_price']-1) if anchor and price else math.inf
+        return (symbol not in priority, distance, symbol)
+    summary = Counter(code for f in features.values() for reasons in f.get('blocked',{}).values()
+                      for code in reasons)
+    rows = []
+    valuation_missing = any(r['symbol'] not in prices for r in trade.dual_book.occupied().values())
+    for symbol in sorted(symbols,key=rank)[:limit]:
+        feature, legs = features.get(symbol,{}), groups.get(symbol,{})
+        quote = trade.market.admission_quote(symbol)
+        price = quote.get('selected')
+        anchor = legs.get('NEW') or legs.get('BASE')
+        output = dict(symbol=symbol, qv20=feature.get('qv20'), legs={})
+        for leg in ('NEW','BASE'):
+            plan = legs.get(leg)
+            current = next((r for r in trade.tracked.values()
+                            if r['symbol']==symbol and r['strategy_leg']==leg),None)
+            position = next((r for r in trade.positions.values()
+                            if r['symbol']==symbol and r['strategy_leg']==leg),None)
+            reference = feature.get('reference_price')
+            target = (current or plan or {}).get('limit_price')
+            if target is None and reference:
+                target = reference*(1-OFFSETS[leg])
+            blocked = feature.get('blocked',{}).get(leg,[])
+            if current:
+                reason = '已挂单，等待撤单确认' if current.get('cancel_requested') else '已挂单'
+                if current.get('fate_unknown'):
+                    reason = '委托结果未知，按原CID核对中'
+            elif position:
+                reason = '已持有该腿'
+            elif status != 'valid' or not payload.get('signal_ready'):
+                reason = 'Signal未就绪：'+str(payload.get('readiness_reason') or status)
+            elif blocked:
+                reason = '；'.join(signal_reason(c,feature,leg) for c in blocked)
+            elif plan is None:
+                reason = 'Signal未提供此腿及过滤明细，原因待确认'
+            elif not plan['order_bar_open_ms'] <= now*1000 < plan['order_bar_open_ms']+cfg.BAR_MS:
+                reason = '入场bar已过期或尚未开始'
+            elif price is None:
+                reason = 'tick/bid0均无有效准入报价：'+str(quote.get('missing_reason') or 'unknown')
+            elif anchor and (price/anchor['limit_price']-1) > .0185+1e-12:
+                reason = f'{anchor["strategy_leg"]}锚点距离={price/anchor["limit_price"]-1:+.4%} > 1.85%'
+            else:
+                past = trade.ledger.state.get('dual_entry_outcomes',{}).get(plan['plan_key'])
+                if past and (not past.get('retry') or now < past.get('retry_after',0)):
+                    reason = f'本bar该腿已处理 status={past.get("status")}；'+str(past.get('error') or '不重复发单')
+                elif not trade._account_send_allowed():
+                    reason = '账户快照或交易连接尚未允许发单'
+                elif not trade._precision_ready:
+                    reason = '交易精度尚未就绪'
+                elif valuation_missing:
+                    reason = '当前已占用腿缺少有效估值报价'
+                else:
+                    check = trade.dual_book.check_entry(plan,prices=dict(prices,**{symbol:price}),
+                                                       prepare=trade.client.prepare_limit)
+                    if check['ok']:
+                        reason = '当前检查通过，等待WS调度；发送前再次复核'
+                    else:
+                        reason = RISK_LABELS.get(check['reason'],check['reason'])
+                        if check.get('detail'):
+                            reason += '：'+check['detail']
+                        if 'requested' in check:
+                            reason += f'（需{check["requested"]:.6f}U / 可用{check["available"]:.6f}U）'
+            output['legs'][leg] = dict(limit_price=target,reason=reason)
+        rows.append(output)
+    return dict(rows=rows,total_symbols=len(symbols),blocked_counts=dict(summary),
+                global_reason='' if status=='valid' and payload.get('signal_ready') else
+                    str(payload.get('readiness_reason') or status))
+
+
+def pair_lines(data):
+    lines = ['双挂单逐腿判断（优先展示当前挂单/持仓，再按报价距离；不是成交承诺）:']
+    if data.get('global_reason'):
+        lines.append('  全局入场暂停：'+data['global_reason'])
+    counts = data.get('blocked_counts') or {}
+    if counts:
+        labels = dict(qv_above_threshold='QV超阈值',qv_nonpositive='QV非正',
+                      dvol_above_cap='波动超限',reference_unavailable='基准价缺失',
+                      warmup_unavailable='warmup缺失',completed_features_unavailable='特征未就绪')
+        lines.append('  全池过滤（腿数；多原因可重复计数）: '+
+                     ' '.join(f'{labels.get(k,k)}={v}' for k,v in sorted(counts.items())))
+    for row in data.get('rows',[]):
+        lines.append('  '+row['symbol'])
+        for leg,offset in (('NEW',2.5),('BASE',3)):
+            item = row['legs'][leg]
+            price = item['limit_price']
+            lines.append(f'    {leg} 偏移{offset:g}% 限价='+(f'{price:.10g}' if price else '不可用')+
+                         '：'+item['reason'])
+    if not data.get('rows'):
+        lines.append('  暂无逐币明细，等待Signal特征发布')
+    if data.get('total_symbols',0)>len(data.get('rows',[])):
+        lines.append(f'  本屏{len(data["rows"])} / 全池{data["total_symbols"]}币对')
+    return lines
