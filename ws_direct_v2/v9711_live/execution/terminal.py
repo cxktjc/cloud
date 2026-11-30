@@ -34,6 +34,7 @@ ENTRY_END_REASONS = {'order_bar_expired': '入场bar结束', 'entry_gap_too_far'
                      'already_held': '同币已有持仓', 'pending_order_overflow': '普通挂单超额',
                      'position_count_sizing_changed': '持仓数变化，资金档位调整',
                      'position_cap_reached': '实际持仓或退出锁达到4仓限制',
+                     'actual_gross_cap_reached': '实际持仓敞口已达到3倍权益',
                      'signal_follow_ended_or_due': 'Signal该腿已结束、到期或补挂名额超额',
                      'signal_follow_ended': 'signal持仓结束'}
 
@@ -260,7 +261,7 @@ class TradeTerminalView:
              f'补挂单={capacity.get("signal_follow_order_count", 0)}/3 '
              f'（含待撤{capacity.get("signal_follow_cancel_order_count", 0)}张） '
              f'持仓及退出锁={f.get("reserved_legs", 0)}/4 '
-             f'预留敞口={f.get("gross_reserved", 0):.6f} 候选={capacity["signal_desired_count"]} '
+             f'实际持仓敞口={f.get("gross_exposure", f.get("gross_reserved", 0)):.6f} 候选={capacity["signal_desired_count"]} '
              f'有价={capacity["priced_desired_count"]} 近阈值={capacity["near_place_count"]}' if dual else
              f'8有效挂单/3仓限制: signal目标={capacity["signal_target_count"]} '
             f'trade持仓={capacity["actual_position_count"]} '
@@ -271,7 +272,7 @@ class TradeTerminalView:
             f'有价可评估={capacity["priced_desired_count"]} '
             f'近阈值={capacity["near_place_count"]}'),
             ('双挂规则: 同币同bar NEW+BASE算1笔普通挂单，BASE单挂算1笔；待撤保留名额；成交后逐腿计仓。'
-             '补挂独立3笔不占普通8笔，沿用Signal原入场限价，挂出后固定数量；全部金额计入3倍敞口。' if dual else
+             '补挂独立3笔不占普通8笔，沿用Signal原入场限价，挂出后固定数量；未成交挂单不计敞口，部分成交只计已成量。' if dual else
              f'补挂规则: signal原入场限价，挂出后固定数量，不随仓数变化撤改；最多额外{cfg.SIGNAL_FOLLOW_MAX_PENDING_ORDERS}单；'
             f'trade持仓≥{cfg.SIGNAL_FOLLOW_POSITION_STOP}时撤补挂单；普通挂单数不含补挂单。'),
             (f'持仓缺口: 未实际持有signal目标腿={capacity["signal_targets_not_held"]} '
@@ -563,9 +564,10 @@ class TradeTerminalView:
                                      f'普通挂单={detail.get("pending_groups", "历史未记录")}/{detail.get("pending_group_cap", 8)} '
                                      f'委托张数={detail.get("pending_order_legs", "历史未记录")} '
                                      f'补挂单={detail.get("follow_orders", "历史未记录")}/{detail.get("follow_order_cap", 3)} '
-                                     f'权益={detail["equity"]}U 占用敞口={detail["gross_reserved"]}U '
+                                     f'权益={detail["equity"]}U '
+                                     f'{"实际持仓敞口" if detail.get("gross_exposure_basis") == "filled_positions_only" else "历史占用敞口"}={detail["gross_reserved"]}U '
                                      f'敞口上限={detail["gross_cap"]}U 可用={detail["available_gross"]}U '
-                                     f'本次需预留={detail["requested_gross"] if detail["requested_gross"] is not None else ("数量准备未通过" if detail["quantity_preparation_attempted"] else "未进行数量准备")}')
+                                     f'{"本单若成交新增敞口" if detail.get("gross_exposure_basis") == "filled_positions_only" else "历史本次需预留"}={detail["requested_gross"] if detail["requested_gross"] is not None else ("数量准备未通过" if detail["quantity_preparation_attempted"] else "未进行数量准备")}')
                         if detail.get('requested_notional') is not None:
                             block.append(f'        计划金额={detail["requested_notional"]}U '
                                          f'准备数量={detail["prepared_quantity"]} 准备价格={detail["prepared_price"]}')

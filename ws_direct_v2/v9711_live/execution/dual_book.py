@@ -1,4 +1,4 @@
-"""Per-leg exact execution ownership and conservative paired reservations."""
+"""Exact per-leg ownership; only filled position quantities count as exposure."""
 from __future__ import annotations
 
 import copy
@@ -70,16 +70,21 @@ class DualBook:
         return rows
 
     def exposure(self, prices):
-        gross = 0.
-        for key, row in self.occupied().items():
+        gross = []
+        for row in self.positions.values():
             price = float(prices.get(row['symbol']) or row.get('entry_price') or row.get('limit_price') or 0.)
-            if key in self.orders:
-                # Include the entire outstanding entry reservation, including
-                # already-filled units. Cancel requests do not release it.
-                gross += max(float(row.get('qty') or 0.)*price, float(row.get('reserved_notional') or 0.))
-            else:
-                gross += float(row.get('quantity') or 0.)*price
-        return gross
+            # A partial entry's actual position counts once; its unfilled
+            # remainder, cancellation and unknown-order records count zero.
+            gross.append(float(row.get('quantity') or 0.)*price)
+        return math.fsum(gross)
+
+    @staticmethod
+    def remaining_entry_notional(row, prices):
+        """Single-order fill projection, never a reservation of other orders."""
+        remaining = max(0.,float(row['qty'])-float(row.get('accounted_entry_qty') or 0.))
+        mark = max(float(row['submitted_limit_price']),
+                   float(prices.get(row['symbol']) or row['submitted_limit_price']))
+        return remaining*mark
 
     def reserved_slots(self):
         locks = self.ledger.state.setdefault('dual_slot_locks', {})
@@ -151,7 +156,7 @@ class DualBook:
         mark = max(wire_price, float(prices.get(symbol) or wire_price))
         reserve = quantity*mark
         if self.exposure(prices)+reserve > GROSS_CAP*equity+1e-10:
-            return dict(ok=False,reason='gross_cap_exceeded',requested=reserve,gross_cap_multiple=GROSS_CAP,
+            return dict(ok=False,reason='filled_plus_entry_gross_cap',requested=reserve,gross_cap_multiple=GROSS_CAP,
                         available=max(0.,GROSS_CAP*equity-self.exposure(prices)),
                         requested_notional=equity*weight,quantity=quantity,wire_price=wire_price)
         return dict(ok=True,prepared=prepared,quantity=quantity,wire_price=wire_price,
@@ -193,10 +198,11 @@ class DualBook:
             occupied_legs=rows,slot_locks=locks,
             realized_balance=number(self.ledger.state['realized_balance']),
             equity=number(equity),gross_reserved=number(gross),gross_cap=number(GROSS_CAP*equity),
+            gross_exposure=number(gross),gross_exposure_basis='filled_positions_only',
             available_gross=number(max(0.,GROSS_CAP*equity-gross)),
             requested_notional=number(check.get('requested_notional')),
             prepared_quantity=number(check.get('quantity')),prepared_price=number(check.get('wire_price')),
-            quantity_preparation_attempted=check['reason'] in ('precision_or_minimum','gross_cap_exceeded'),
+            quantity_preparation_attempted=check['reason'] in ('precision_or_minimum','filled_plus_entry_gross_cap'),
             gross_cap_multiple=GROSS_CAP,
             external_flat_pending=candidate['symbol'] in self.ledger.state.get('dual_external_flat_seen',{}),
             requested_gross=number(check.get('requested')),
@@ -204,7 +210,7 @@ class DualBook:
             entry_block_until_epoch=self.ledger.state.get('dual_entry_block_until',{}).get(candidate['symbol']))
 
     def reserve(self, candidate, *, prices, prepare):
-        """Full preflight quantity and minimum uplift must fit before any send."""
+        """Persist exact quantity/identity; pending orders reserve no gross room."""
         check = self.check_entry(candidate,prices=prices,prepare=prepare)
         self.last_entry_check = check
         if not check['ok']:

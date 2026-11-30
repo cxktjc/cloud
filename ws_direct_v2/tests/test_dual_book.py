@@ -40,24 +40,25 @@ class DualBookTests(unittest.TestCase):
         finally:
             self.ledger.close_background()
 
-    def test_partial_fill_keeps_full_pending_exposure_and_counts_one_leg(self):
+    def test_partial_fill_counts_only_filled_quantity_and_one_position_leg(self):
         row = self.reserve('NEW')
         key = row['book_key']
         self.book.positions[key] = dict(row, quantity=row['qty']/2, entry_price=97.5)
         self.assertEqual(len(self.book.occupied()), 1)
-        self.assertGreater(self.book.exposure({'X': 98.}), 50.)
-        self.assertAlmostEqual(self.book.exposure({'X': 98.}), row['qty']*98.)
+        self.assertAlmostEqual(self.book.exposure({'X': 98.}), row['qty']/2*98.)
+        row.update(cancel_requested=True,fate_unknown=True)
+        self.assertAlmostEqual(self.book.exposure({'X': 98.}), row['qty']/2*98.)
 
-    def test_duplicate_leg_different_bar_and_minimum_uplift_cannot_overreserve(self):
+    def test_duplicate_leg_and_different_bar_stay_blocked_without_pending_gross_reservation(self):
         self.assertIsNotNone(self.reserve('NEW'))
         self.assertIsNone(self.reserve('NEW'))
         self.assertEqual(self.book.last_entry_check['reason'],'same_leg_already_occupied')
         self.bar += 180000
         self.assertIsNone(self.reserve('BASE'))
         self.assertEqual(self.book.last_entry_check['reason'],'cross_bar_same_symbol')
-        self.assertIsNone(self.reserve('NEW', symbol='Y', minimum=260.))
-        self.assertEqual(self.book.last_entry_check['reason'],'gross_cap_exceeded')
-        self.assertEqual(len(self.book.orders), 1)
+        self.assertIsNotNone(self.reserve('NEW', symbol='Y', minimum=260.))
+        self.assertEqual(self.book.exposure({}),0.)
+        self.assertEqual(len(self.book.orders), 2)
 
     def test_base_zero_weight_is_distinct_from_cross_bar_and_full_slots(self):
         self.book.positions.update({str(i):dict(symbol=str(i),strategy_leg='NEW',
@@ -67,16 +68,14 @@ class DualBookTests(unittest.TestCase):
         self.assertEqual(result['reason'],'position_weight_zero')
         self.assertFalse(result['ok'])
 
-    def test_three_x_still_counts_minimum_uplift_and_entire_pending_order(self):
+    def test_minimum_uplift_checks_one_order_after_fill_without_summing_pending_orders(self):
         self.ledger.state['realized_balance'] = 2.
         self.assertIsNotNone(self.reserve('NEW',minimum=5.))
-        self.assertIsNone(self.reserve('BASE',minimum=5.))
-        check = self.book.last_entry_check
-        self.assertEqual(check['reason'],'gross_cap_exceeded')
-        self.assertEqual(check['gross_cap_multiple'],3.)
-        self.assertGreater(check['requested'],5.)
-        self.assertLess(check['available'],1.)
-        self.assertEqual(len(self.book.orders),1)
+        self.assertIsNotNone(self.reserve('BASE',minimum=5.))
+        self.assertEqual(self.book.exposure({}),0.)
+        self.assertEqual(len(self.book.orders),2)
+        self.assertIsNone(self.reserve('NEW','Y',minimum=7.))
+        self.assertEqual(self.book.last_entry_check['reason'],'filled_plus_entry_gross_cap')
 
     def test_exact_three_x_boundary_is_inclusive_and_larger_rounded_quantity_is_rejected(self):
         row = self.row('NEW')
@@ -85,7 +84,7 @@ class DualBookTests(unittest.TestCase):
         self.assertTrue(self.book.check_entry(row,prices={'X':98.},prepare=prepare(300.))['ok'])
         check = self.book.check_entry(row,prices={'X':98.},prepare=prepare(300.01))
         self.assertFalse(check['ok'])
-        self.assertEqual(check['reason'],'gross_cap_exceeded')
+        self.assertEqual(check['reason'],'filled_plus_entry_gross_cap')
 
     def test_legacy_slots_migrate_without_repricing_and_block_new_dual_exposure(self):
         ledger = OwnershipLedger(self.ledger.path.parent/'oldi', self.ledger.path.parent/'olds')
@@ -134,7 +133,7 @@ class DualBookTests(unittest.TestCase):
         self.assertEqual((len(self.book.pending_groups()),self.book.follow_count()),(8,3))
         self.assertEqual(self.book.reserved_slots(),0)
         self.assertEqual(len(self.book.orders),19)
-        self.assertAlmostEqual(self.book.exposure({}),18.485)
+        self.assertEqual(self.book.exposure({}),0.)
 
     def test_cancel_unknown_partial_and_different_bars_keep_the_correct_reservations(self):
         new = self.tiny_order('NEW','X')
@@ -164,9 +163,29 @@ class DualBookTests(unittest.TestCase):
         self.book.orders.pop(next(k for k,r in self.book.orders.items() if r.get('signal_follow')))
         check = self.book.check_entry(dict(self.row('NEW','extra'),signal_follow=True),prices={},
             prepare=lambda *a:dict(ok=True,price='97.5',qty='1'))
-        self.assertEqual(check['reason'],'gross_cap_exceeded')
+        self.assertEqual(check['reason'],'filled_plus_entry_gross_cap')
 
     def test_pending_entries_do_not_advance_the_actual_position_sizing_ladder(self):
         first = self.reserve('BASE','X')
         second = self.reserve('BASE','Y')
         self.assertEqual((first['sizing_weight'],second['sizing_weight']),(.5,.5))
+
+    def test_play_new_with_one_position_and_four_pending_orders_is_not_blocked_by_their_amounts(self):
+        equity = 16.91615477379999
+        self.ledger.state['realized_balance'] = equity
+        mark = 8.6/10044
+        self.book.positions['ckb'] = dict(symbol='CKB',strategy_leg='BASE',
+            entry_bar_open_ms=self.bar,quantity=10044.,entry_price=mark)
+        for symbol,leg in (('POWER','NEW'),('POWER','BASE'),('LQTY','NEW'),('LQTY','BASE')):
+            row = self.tiny_order(leg,symbol)
+            # Even old checkpoints with large reservation metadata do not
+            # reserve current gross room, regardless of pending cancel/fate.
+            row.update(reserved_notional=10000.,cancel_requested=True,fate_unknown=True)
+        candidate = dict(self.row('NEW','PLAY'),limit_price=.00653785)
+        prices = {'CKB':mark,'PLAY':.006607}
+        check = self.book.check_entry(candidate,prices=prices,
+            prepare=lambda *a:dict(ok=True,price='.006537',qty='1294'))
+        self.assertTrue(check['ok'])
+        self.assertAlmostEqual(self.book.exposure(prices),8.6)
+        self.assertAlmostEqual(check['reserve'],8.549458)
+        self.assertEqual((len(self.book.pending_groups()),self.book.reserved_slots()),(2,1))

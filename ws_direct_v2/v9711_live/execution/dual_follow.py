@@ -88,7 +88,7 @@ class DualFollowMixin:
                 continue
             prices = self._dual_prices()
             prices[target['symbol']] = price
-            if any(r['symbol'] not in prices for r in self.dual_book.occupied().values()):
+            if any(r['symbol'] not in prices for r in self.positions.values()):
                 continue
             symbol = target['symbol']
             with self.ledger.dispatch_group():

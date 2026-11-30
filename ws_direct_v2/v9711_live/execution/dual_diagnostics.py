@@ -21,6 +21,7 @@ RISK_LABELS = {
     'equity_invalid':'权益无效', 'precision_or_minimum':'精度或最低下单要求不通过',
     'gross_cap_1p6':'完整下单量（含最低金额补量）超过1.6x敞口',
     'gross_cap_exceeded':f'完整下单量（含最低金额补量）超过{GROSS_CAP:g}x敞口',
+    'filled_plus_entry_gross_cap':f'实际持仓加本单成交后超过{GROSS_CAP:g}x敞口（不含其他挂单）',
 }
 
 
@@ -51,7 +52,7 @@ def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
     summary = Counter(code for f in features.values() for reasons in f.get('blocked',{}).values()
                       for code in reasons)
     rows = []
-    valuation_missing = any(r['symbol'] not in prices for r in trade.dual_book.occupied().values())
+    valuation_missing = any(r['symbol'] not in prices for r in trade.positions.values())
     for symbol in sorted(symbols,key=rank)[:limit]:
         feature, legs = features.get(symbol,{}), groups.get(symbol,{})
         quote = trade.market.admission_quote(symbol)

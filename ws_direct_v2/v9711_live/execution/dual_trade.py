@@ -46,7 +46,7 @@ class DualTrade(DualFollowMixin, DirectTrade):
         self._dual_error = ''
         self._dual_external_barriers = {}
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261130-dual-4positions-8paired-orders-v5'
+        self._runtime_source['build'] = '20261130-dual-filled-exposure-only-v6'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -133,11 +133,13 @@ class DualTrade(DualFollowMixin, DirectTrade):
         rows = self.tracked
         prices = self._dual_prices()
         equity = self.dual_book.equity(prices)
+        gross = self.dual_book.exposure(prices)
         capacity_ok = (equity > 0
-            and all(row['symbol'] in prices for row in self.dual_book.occupied().values())
-            and self.dual_book.exposure(prices) <= GROSS_CAP*equity+1e-10)
+            and all(row['symbol'] in prices for row in self.positions.values())
+            and gross <= GROSS_CAP*equity+1e-10)
         allowed = frozenset(cid for cid, row in rows.items()
                             if not row.get('cancel_requested') and
+                            gross+self.dual_book.remaining_entry_notional(row,prices) <= GROSS_CAP*equity+1e-10 and
                             (self._follow_plan_retained(row) if row.get('signal_follow') else self._plan_retained(row)))
         gate = dict(dual_contract=True, ready=status == 'valid' and bool(payload.get('signal_ready')),
             signal_status=status, expires=float(payload.get('expires_at_epoch') or 0),
@@ -300,14 +302,17 @@ class DualTrade(DualFollowMixin, DirectTrade):
             order_id=row.get('order_id'), client_order_id=cid), complete, priority=0)
 
     def _enforce_position_cap(self):
-        if self.dual_book.reserved_slots() < MAX_LEGS:
+        prices = self._dual_prices()
+        equity = self.dual_book.equity(prices)
+        gross_full = (equity > 0 and self.dual_book.exposure(prices) >= GROSS_CAP*equity-1e-10)
+        if self.dual_book.reserved_slots() < MAX_LEGS and not gross_full:
             return
         self._publish_entry_gate()
         # Actual fills/exit locks, rather than unfilled reservations, stop
         # entry work. Reconcile every racing fill normally; never discard it
         # or initiate an unsolicited liquidation.
         for cid in list(self.tracked):
-            self._cancel_entry(cid, 'position_cap_reached')
+            self._cancel_entry(cid, 'actual_gross_cap_reached' if gross_full else 'position_cap_reached')
 
     def _close_result(self, key, result):
         pos = self.positions.get(key)
@@ -546,7 +551,7 @@ class DualTrade(DualFollowMixin, DirectTrade):
             return False
         prices = self._dual_prices()
         prices[symbol] = price
-        if any(row['symbol'] not in prices for row in self.dual_book.occupied().values()):
+        if any(row['symbol'] not in prices for row in self.positions.values()):
             return False  # No new risk while an existing leg cannot be valued.
         entries = []
         with self.ledger.dispatch_group():
@@ -747,6 +752,8 @@ class DualTrade(DualFollowMixin, DirectTrade):
                 pending_group_count=len(self.dual_book.pending_groups()),max_pending_groups=MAX_PENDING_GROUPS,
                 follow_order_count=self.dual_book.follow_count(),max_follow_orders=MAX_FOLLOW_ORDERS,
                 gross_reserved=self.dual_book.exposure(self._dual_prices()), gross_cap=GROSS_CAP,
+                gross_exposure=self.dual_book.exposure(self._dual_prices()),
+                gross_exposure_basis='filled_positions_only',
                 entry_latency=self.session_entries.timings.summary(),
                 signal_portfolio=payload.get('portfolio') or {},
                 external_flat_pending=dict(self.ledger.state['dual_external_flat_seen']),

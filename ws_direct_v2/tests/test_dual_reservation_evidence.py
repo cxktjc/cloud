@@ -48,7 +48,7 @@ class DualReservationEvidenceTests(unittest.TestCase):
             self.h.event()
             self.assertEqual(log.call_count,4)
             failed = self.attempts()['last_skip_detail']
-            self.assertEqual(failed['reason'],'gross_cap_exceeded')
+            self.assertEqual(failed['reason'],'filled_plus_entry_gross_cap')
             self.assertEqual(failed['requested_notional'],.5)
             self.assertGreater(failed['requested_gross'],failed['available_gross'])
             self.trade.ledger.state['dual_slot_locks'] = {str(i):self.h.case.now+60 for i in range(4)}

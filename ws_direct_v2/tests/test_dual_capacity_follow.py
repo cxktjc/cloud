@@ -62,7 +62,6 @@ class DualCapacityFollowTests(unittest.TestCase):
         self.trade.client.prepare_limit = small
 
     def test_eight_pairs_allow_sixteen_wire_orders_and_fourth_fill_revokes_workers(self):
-        self.tiny_sizing()  # Isolate slot limits from full-notional 3x limits.
         symbols = tuple(f'N{i}USDT' for i in range(9))
         self.publish([],symbols)
         for symbol in symbols:
@@ -98,7 +97,6 @@ class DualCapacityFollowTests(unittest.TestCase):
         self.assertFalse(self.h.closes)
 
     def test_three_follows_are_separate_from_eight_groups_in_feedback_and_send_guard(self):
-        self.tiny_sizing()
         targets = [self.target(s) for s in ('AUSDT','BUSDT','CUSDT','N8USDT')]
         self.publish(targets,tuple(f'N{i}USDT' for i in range(8)))
         for i in range(8):
@@ -229,3 +227,41 @@ class DualCapacityFollowTests(unittest.TestCase):
         restored._publish_entry_gate()
         self.assertTrue(check_dual_gate(restored.client.entry_gate,row['symbol'],cid,
                                        row['order_bar_open_ms'],now=self.h.case.now))
+
+    def test_send_gate_projects_only_this_order_remaining_quantity_after_partial_fill(self):
+        self.h.event()
+        new = self.h.fill('NEW',.5)
+        base = next(k for k,r in self.trade.tracked.items() if r['strategy_leg']=='BASE')
+        for row in self.trade.tracked.values():
+            row['reserved_notional'] = 100000.
+        self.trade.ledger.state['realized_balance'] = 20.
+        self.trade._publish_entry_gate()
+        gate = self.trade.client.entry_gate
+        pos = self.trade.positions[new]
+        self.assertAlmostEqual(self.trade.dual_book.exposure(self.trade._dual_prices()),pos['quantity']*1.001)
+        check_dual_gate(gate,pos['symbol'],new,pos['order_bar_open_ms'],now=self.h.case.now)
+        with self.assertRaises(EntrySendGateRejection):
+            check_dual_gate(gate,pos['symbol'],base,pos['order_bar_open_ms'],now=self.h.case.now)
+        io = NetworkIO()
+        self.addCleanup(io.shutdown)
+        io.set_entry_gate(gate)
+        self.assertFalse(io.check_entry(pos['symbol'],new,pos['order_bar_open_ms']))
+        with self.assertRaises(EntrySendGateRejection):
+            io.check_entry(pos['symbol'],base,pos['order_bar_open_ms'])
+
+    def test_actual_gross_reaches_three_x_cancels_resting_orders_without_closing_positions(self):
+        self.publish([self.target('AUSDT')],('N0USDT',))
+        self.h.event()
+        self.feedback()
+        self.assertEqual(self.trade.dual_book.follow_count(),1)
+        new = self.h.fill('NEW')
+        prices = self.trade._dual_prices()
+        gross = self.trade.dual_book.exposure(prices)
+        unrealized = sum(p['quantity']*(prices[p['symbol']]-p['entry_price']) for p in self.trade.positions.values())
+        self.trade.ledger.state['realized_balance'] = gross/3-unrealized
+        self.trade._enforce_position_cap()
+        self.assertEqual(list(self.trade.positions),[new])
+        self.assertFalse(self.trade.tracked)
+        self.assertEqual(self.trade.client.cancel.call_count,2)
+        self.assertFalse(self.h.closes)
+        self.assertEqual(len(self.trade.ledger.state['dual_entry_outcomes']),3)

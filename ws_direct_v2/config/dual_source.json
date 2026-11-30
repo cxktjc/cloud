@@ -14,6 +14,8 @@
   "reference_pool_entry_reference": "bar_open",
   "reference_gross_cap": 1.6,
   "live_gross_cap": 3.0,
+  "live_gross_exposure_basis": "filled_positions_only; pending ordinary/follow/cancel/unknown unfilled quantities excluded",
+  "live_entry_gross_check": "filled positions plus this entry's remaining fill projection; no aggregation of other pending entries",
   "live_gross_cap_directive": "2026-11-30 user raised entry gross cap to 3x; max four legs retained",
   "live_actual_position_cap": 4,
   "live_pending_group_cap": 8,
