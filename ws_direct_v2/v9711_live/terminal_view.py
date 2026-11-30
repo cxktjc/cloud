@@ -130,7 +130,7 @@ class TerminalView:
             f'信号应持仓({len(positions)}; trade实际仓位上限={cap}): {compact_orders(positions, self.view.max_orders_display)}',
             f'信号累计收益(已实现): {book["cumulative_pnl"]:+.6f}  信号当前收益(浮盈): {book["current_unrealized_pnl"]:+.6f}',
             f'信号总收益: {book["total_pnl"]:+.6f} ({book["return_pct"]:+.4f}%)  信号已实现余额: {book["realized_balance"]:.6f}',
-            (f'compound_equity={book["equity"]:.6f}  NEW/配对BASE请求50%={book["notional_per_order"]:.6f}  gross_cap=1.6x' if dual else
+            (f'compound_equity={book["equity"]:.6f}  NEW/配对BASE请求50%={book["notional_per_order"]:.6f}  gross_cap={book["gross_cap"]:g}x' if dual else
              f'compound_equity={book["realized_balance"]:.6f}  next_order_target_503020={book["notional_per_order"]:.6f}'),
             f'信号应挂单({len(desired)}): {compact_orders(desired, self.view.max_orders_display)}',
             '-' * 112,

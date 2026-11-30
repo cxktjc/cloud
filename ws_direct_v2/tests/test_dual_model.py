@@ -61,7 +61,7 @@ class DualModelTests(unittest.TestCase):
         rows = [self.candidate('NEW', 'X'), self.candidate('BASE', 'X'),
                 self.candidate('NEW', 'Y'), self.candidate('BASE', 'Y')]
         self.advance(20, lo=97., candidates=rows)
-        self.assertEqual(len(self.book.positions), 3)  # fourth 50% request exceeds 1.6x.
+        self.assertEqual(len(self.book.positions), 4)  # fourth 50% request fits the user-approved 3x cap.
         self.assertEqual({p['symbol'] for p in self.book.positions.values()}, {'X', 'Y'})
         held = [dict(symbol=str(i), strategy_leg='NEW', entry_bar_open_ms=0) for i in range(4)]
         self.assertEqual(entry_weight(held, symbol='fresh', leg='NEW', bar_ms=180000), 0.)
@@ -82,6 +82,9 @@ class DualModelTests(unittest.TestCase):
             /'dual_final_code_only_20261130/lib/config_c_exit_dual_final.py')
         if not reference.is_file():
             self.skipTest('local reference source unavailable in standalone deployment')
+        # Frozen reference is 1.6x. Live default was explicitly raised to 3x;
+        # compare the original cap here without rewriting research sources.
+        self.book.gross_cap = 1.6
         sys.path.insert(0, str(reference.parent))
         try:
             spec = importlib.util.spec_from_file_location('dual_reference_parity', reference)
@@ -124,7 +127,7 @@ class DualModelTests(unittest.TestCase):
         expected, _ = module.simulate(O, H, L, C, touches, touches, touches, nw,
             [.5, .3, .2], .25, variant='dual_empty', trace=True,
             policy=dict(type='trail', scope='all', trail=.06, use_high=True, start_age=1, keep_tp=True))
-        stopped = DualModel(self.path.with_name('stopped.json'), initial_equity=100.)
+        stopped = DualModel(self.path.with_name('stopped.json'), initial_equity=100.,gross_cap=1.6)
         for b in range(nw, count):
             bars = {str(j): Bar(b*180000, O[b,j], H[b,j], L[b,j], C[b,j], 10.) for j in range(6)}
             stopped.advance_bar(b*180000, bars,

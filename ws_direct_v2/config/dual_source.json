@@ -12,5 +12,8 @@
   "variant": "dual_empty",
   "default_entry_reference": "previous_close",
   "reference_pool_entry_reference": "bar_open",
+  "reference_gross_cap": 1.6,
+  "live_gross_cap": 3.0,
+  "live_gross_cap_directive": "2026-11-30 user raised entry gross cap to 3x; max four legs retained",
   "deployed": false
 }

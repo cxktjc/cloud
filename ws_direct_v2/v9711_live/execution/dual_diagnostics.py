@@ -3,7 +3,7 @@ from collections import Counter
 import math
 
 from .. import config as cfg
-from ..dual_model import OFFSETS
+from ..dual_model import OFFSETS, GROSS_CAP
 
 
 RISK_LABELS = {
@@ -11,8 +11,13 @@ RISK_LABELS = {
     'four_slots_reserved':'4槽已被持仓、挂单或退出锁占满', 'same_bar_exit_lock':'同bar退出后禁止重开',
     'same_symbol_exiting':'同币正在退出', 'legacy_exposure':'旧策略实际持仓尚未结束',
     'leg_or_position_weight_blocked':'同币跨bar、重复腿或资金档位不允许',
+    'same_symbol_two_legs':'同币已有两条腿',
+    'cross_bar_same_symbol':'同币已有其他入场bar的腿，禁止跨bar补挂',
+    'same_leg_already_occupied':'同币同bar该腿已经占用',
+    'position_weight_zero':'当前持仓组合没有可用资金档位',
     'equity_invalid':'权益无效', 'precision_or_minimum':'精度或最低下单要求不通过',
     'gross_cap_1p6':'完整下单量（含最低金额补量）超过1.6x敞口',
+    'gross_cap_exceeded':f'完整下单量（含最低金额补量）超过{GROSS_CAP:g}x敞口',
 }
 
 

@@ -9,7 +9,7 @@ import time
 from . import config as cfg
 from .contracts import atomic_write_json
 from .dual_features import DualWarmup, completed_features, DVOL_CAP
-from .dual_model import DualModel, OFFSETS, MODEL
+from .dual_model import DualModel, OFFSETS, MODEL, GROSS_CAP
 from .local_poll import CachedJsonFile, LocalChangePoller, probe_sleep
 from .market_data import BarStore, StatusReader, PriceReader
 from .terminal_view import TerminalView
@@ -166,7 +166,7 @@ class DualSignal:
             candidate_templates=templates if ready else [], desired=[],
             entry_eligibility=eligibility,
             target_positions=list(portfolio['positions'].values()), portfolio=portfolio,
-            actual_position_cap=4, gross_cap=1.6,
+            actual_position_cap=4, gross_cap=GROSS_CAP,
             parameters=dict(d_new=.025, d_base=.03, qv_new=.08, qv_base=.20,
                 dvol20_cap=.015, stop_loss=.25, new_tp=.04, new_trail=.06,
                 new_max_bars=6, base_exit_bars=1))

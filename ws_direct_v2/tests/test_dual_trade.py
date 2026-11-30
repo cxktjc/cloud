@@ -104,6 +104,29 @@ class DualTradeTests(unittest.TestCase):
         self.assertEqual({r['strategy_leg'] for r in self.trade.tracked.values()}, {'NEW', 'BASE'})
         self.assertEqual(len({r['client_order_id'] for r in self.trade.tracked.values()}), 2)
 
+    def test_three_x_cap_allows_two_full_pairs_but_preserves_four_slots_and_send_recheck(self):
+        from v9711_live.execution.dual_gate import check_dual_gate
+        from v9711_live.execution.submit_errors import EntrySendGateRejection
+        self.publish(symbols=('N0USDT','N1USDT','N2USDT'))
+        self.event('N0USDT')
+        self.event('N1USDT')
+        self.assertEqual(len(self.batches),2)
+        self.assertEqual(len(self.trade.tracked),4)
+        gross = self.trade.dual_book.exposure(self.trade._dual_prices())
+        self.assertGreater(gross,160.)
+        self.assertLessEqual(gross,300.)
+        self.trade._publish_entry_gate()
+        cid,row = next(iter(self.trade.tracked.items()))
+        check_dual_gate(self.trade.client.entry_gate,row['symbol'],cid,self.case.bar,now=self.case.now)
+        self.event('N2USDT')
+        self.assertEqual(len(self.batches),2)  # The fifth slot is still forbidden.
+        self.event('N0USDT',price=2.)
+        self.event('N1USDT',price=2.)
+        self.trade._publish_entry_gate()
+        self.assertGreater(self.trade.dual_book.exposure(self.trade._dual_prices()),300.)
+        with self.assertRaises(EntrySendGateRejection):
+            check_dual_gate(self.trade.client.entry_gate,row['symbol'],cid,self.case.bar,now=self.case.now)
+
     def test_base_and_new_fill_separately_and_only_base_exits_next_bar(self):
         self.event()
         new, base = self.fill('NEW'), self.fill('BASE')

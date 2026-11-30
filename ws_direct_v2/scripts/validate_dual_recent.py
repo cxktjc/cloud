@@ -22,7 +22,7 @@ import pandas as pd
 from v9711_live import config as cfg
 from v9711_live.contracts import atomic_write_json
 from v9711_live.dual_features import DualWarmup, completed_features
-from v9711_live.dual_model import DualModel
+from v9711_live.dual_model import DualModel, GROSS_CAP
 from v9711_live.dual_signal import DualSignal, build_dual_candidates
 from v9711_live.market_data import Bar, BarStore, KlineStatus
 
@@ -137,7 +137,9 @@ def audit(reference, out):
     model_error = None
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         root = Path(tmp)
-        model = DualModel(root/'model.json', initial_equity=100.)
+        # Source parity retains the reference's original 1.6x. The live cap
+        # was separately raised to 3x by the user on 2026-11-30.
+        model = DualModel(root/'model.json', initial_equity=100.,gross_cap=1.6)
         for b in range(len(grid)):
             stamp = first+b*cfg.BAR_MS
             actual = {s: Bar(stamp,*map(float,grid[b,j])) for s,j in columns.items() if np.isfinite(C[b,j])}
@@ -271,7 +273,8 @@ def audit(reference, out):
         previous_close=dict(candidates=default_count,candidate_membership_mismatches=default_bad,
                             common_prices=common_price,changed_prices=changed_price,max_abs_price_difference_bps=max_price_bps,
                             touched_events=default_touch,touch_mismatches=default_touch_bad,touch_difference_examples=differences),
-        retained_model=dict(ordering='same canonical symbol order for both engines; excludes real WS arrival/random ordering',
+        retained_model=dict(gross_cap=1.6,live_gross_cap=GROSS_CAP,
+                            ordering='same canonical symbol order for both engines; excludes real WS arrival/random ordering',
                             error=model_error,**parity),
         limits=['Historical replay of live signal code, not recorded server output or real exchange fills.',
                 'Current-bar high/low used only after the fact to compare touches; live templates use only past bars and target OPEN.',

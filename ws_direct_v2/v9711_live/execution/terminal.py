@@ -17,7 +17,7 @@ from typing import Any, Mapping
 
 from .. import config as cfg
 from .entry_diagnostics import LABELS, REASONS, unfilled_diagnosis
-from .dual_diagnostics import pair_lines
+from .dual_diagnostics import pair_lines, RISK_LABELS
 
 
 def entry_error_line(row):
@@ -251,7 +251,7 @@ class TradeTerminalView:
             f'区别部分收益: signal-only浮动={parts["signal_only_unrealized_pnl"]:+.6f}  '
             f'trade-only浮动={parts["trade_only_unrealized_pnl"]:+.6f}  '
             f'匹配仓浮动差={parts["matched_unrealized_difference_signal_minus_trade"]:+.6f}',
-            (f'双腿4槽/1.6x限制: signal目标={capacity["signal_target_count"]} '
+            (f'双腿4槽/{f.get("gross_cap", 3):g}x限制: signal目标={capacity["signal_target_count"]} '
              f'trade持仓腿={capacity["actual_position_count"]} 挂单={capacity["total_pending_order_count"]} '
              f'待撤={capacity["cancel_pending_order_count"]} 预留槽位={f.get("reserved_legs", 0)}/4 '
              f'预留敞口={f.get("gross_reserved", 0):.6f} 候选={capacity["signal_desired_count"]} '
@@ -544,7 +544,34 @@ class TradeTerminalView:
                     block.append(f'      未成交归因：{LABELS.get(cause, LABELS["no_evidence"])}')
                     skip = attempts.get('last_skip')
                     if skip:
-                        block.append(f'      最近一次登记前拦截：{REASONS.get(skip, skip)}')
+                        reason = (RISK_LABELS.get(skip.partition(':')[2],skip)
+                                  if skip.startswith('dual_reservation_unavailable:') else REASONS.get(skip,skip))
+                        label = ('其他登记前检查记录（该笔已有发单，以委托终态为准）'
+                                 if attempts.get('sent') else '最近一次登记前拦截')
+                        block.append(f'      {label}：{reason}')
+                    detail = attempts.get('last_skip_detail')
+                    if detail:
+                        block.append(f'      该原因首次拦截快照={iso_ms(detail["checked_at_epoch"]*1000)} '
+                                     f'槽位={detail["reserved_slots"]}/{detail["slot_cap"]} '
+                                     f'权益={detail["equity"]}U 占用敞口={detail["gross_reserved"]}U '
+                                     f'敞口上限={detail["gross_cap"]}U 可用={detail["available_gross"]}U '
+                                     f'本次需预留={detail["requested_gross"] if detail["requested_gross"] is not None else ("数量准备未通过" if detail["quantity_preparation_attempted"] else "未进行数量准备")}')
+                        if detail.get('requested_notional') is not None:
+                            block.append(f'        计划金额={detail["requested_notional"]}U '
+                                         f'准备数量={detail["prepared_quantity"]} 准备价格={detail["prepared_price"]}')
+                        for occupied in detail['occupied_legs']:
+                            state = ('部分成交且保留挂单' if occupied['pending'] and occupied['position'] else
+                                     '挂单/待撤' if occupied['pending'] else '持仓')
+                            block.append(f'        占用: {occupied["symbol"]}[{occupied["strategy_leg"]}] '
+                                         f'{state} 入场bar={iso(occupied["entry_bar_open_ms"])} '
+                                         f'数量={occupied["quantity"]} CID={occupied["client_order_id"]}')
+                        if detail.get('slot_locks'):
+                            block.append('        退出槽位锁: '+str(detail['slot_locks']))
+                        if detail.get('reopen_until_epoch') or detail.get('entry_block_until_epoch'):
+                            block.append(f'        重新开仓冷却至={iso_ms((detail.get("reopen_until_epoch") or 0)*1000)} '
+                                         f'同bar退出锁至={iso_ms((detail.get("entry_block_until_epoch") or 0)*1000)}')
+                        if detail.get('check_detail',{}).get('detail'):
+                            block.append('        数量准备失败: '+str(detail['check_detail']['detail']))
                     if 'ordinary' in attempts:
                         stages = ((row.get('strategy_leg', '双腿')+'档', 'ordinary'),) if dual else (('普通单', 'ordinary'), ('补挂单', 'follow'))
                         for kind, stage in stages:

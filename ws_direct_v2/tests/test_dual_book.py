@@ -51,10 +51,41 @@ class DualBookTests(unittest.TestCase):
     def test_duplicate_leg_different_bar_and_minimum_uplift_cannot_overreserve(self):
         self.assertIsNotNone(self.reserve('NEW'))
         self.assertIsNone(self.reserve('NEW'))
+        self.assertEqual(self.book.last_entry_check['reason'],'same_leg_already_occupied')
         self.bar += 180000
         self.assertIsNone(self.reserve('BASE'))
-        self.assertIsNone(self.reserve('NEW', symbol='Y', minimum=120.))
+        self.assertEqual(self.book.last_entry_check['reason'],'cross_bar_same_symbol')
+        self.assertIsNone(self.reserve('NEW', symbol='Y', minimum=260.))
+        self.assertEqual(self.book.last_entry_check['reason'],'gross_cap_exceeded')
         self.assertEqual(len(self.book.orders), 1)
+
+    def test_base_zero_weight_is_distinct_from_cross_bar_and_full_slots(self):
+        self.book.positions.update({str(i):dict(symbol=str(i),strategy_leg='NEW',
+            entry_bar_open_ms=self.bar,quantity=1.,entry_price=1.) for i in range(3)})
+        prepare = lambda *a: self.fail('zero weight must not prepare a quantity')
+        result = self.book.check_entry(self.row('BASE'),prices={},prepare=prepare)
+        self.assertEqual(result['reason'],'position_weight_zero')
+        self.assertFalse(result['ok'])
+
+    def test_three_x_still_counts_minimum_uplift_and_entire_pending_order(self):
+        self.ledger.state['realized_balance'] = 2.
+        self.assertIsNotNone(self.reserve('NEW',minimum=5.))
+        self.assertIsNone(self.reserve('BASE',minimum=5.))
+        check = self.book.last_entry_check
+        self.assertEqual(check['reason'],'gross_cap_exceeded')
+        self.assertEqual(check['gross_cap_multiple'],3.)
+        self.assertGreater(check['requested'],5.)
+        self.assertLess(check['available'],1.)
+        self.assertEqual(len(self.book.orders),1)
+
+    def test_exact_three_x_boundary_is_inclusive_and_larger_rounded_quantity_is_rejected(self):
+        row = self.row('NEW')
+        def prepare(exposure):
+            return lambda *a:dict(ok=True,price='97.5',qty=str(exposure/98.))
+        self.assertTrue(self.book.check_entry(row,prices={'X':98.},prepare=prepare(300.))['ok'])
+        check = self.book.check_entry(row,prices={'X':98.},prepare=prepare(300.01))
+        self.assertFalse(check['ok'])
+        self.assertEqual(check['reason'],'gross_cap_exceeded')
 
     def test_legacy_slots_migrate_without_repricing_and_block_new_dual_exposure(self):
         ledger = OwnershipLedger(self.ledger.path.parent/'oldi', self.ledger.path.parent/'olds')

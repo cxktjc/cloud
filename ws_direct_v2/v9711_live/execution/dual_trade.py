@@ -7,6 +7,7 @@ book activates. A paired REST request never implies atomic acceptance/fills.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import time
@@ -43,7 +44,7 @@ class DualTrade(DirectTrade):
         self._dual_error = ''
         self._dual_external_barriers = {}
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261130-dual-intents-pair-reasons-v3'
+        self._runtime_source['build'] = '20261130-dual-gross3-reservation-evidence-v4'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -528,8 +529,18 @@ class DualTrade(DirectTrade):
                     continue
                 row = self.dual_book.reserve(candidate, prices=prices, prepare=self.client.prepare_limit)
                 if row is None:
-                    self.session_entries.timings.skipped(symbol,candidate,payload.get('signal_session_id',''),
-                                                        'dual_reservation_unavailable:'+self.dual_book.last_entry_check['reason'])
+                    # Existing own orders are normal incumbents, not failed new
+                    # registrations. Do not overwrite their earlier evidence.
+                    if any(r.get('plan_key') == candidate['plan_key']
+                           for r in (*self.tracked.values(),*self.positions.values())):
+                        continue
+                    evidence = self.session_entries.timings.skipped(
+                        symbol,candidate,payload.get('signal_session_id',''),
+                        'dual_reservation_unavailable:'+self.dual_book.last_entry_check['reason'],
+                        details_factory=lambda:self.dual_book.rejection_snapshot(candidate,prices=prices))
+                    if evidence is not None:
+                        LOG.info('dual reservation rejected snapshot=%s',
+                                 json.dumps(evidence,ensure_ascii=False,separators=(',',':'),allow_nan=False))
                     continue
                 # Paired BASE uses the same NEW-anchor selection envelope;
                 # each request still carries and rechecks its own fixed limit.

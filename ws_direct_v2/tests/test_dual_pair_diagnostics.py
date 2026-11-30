@@ -82,10 +82,10 @@ class DualPairDiagnosticTests(unittest.TestCase):
         self.assertIn('4槽',data['rows'][0]['legs']['BASE']['reason'])
         self.assertEqual(self.trade.ledger.state,before)
         self.trade.ledger.state['dual_slot_locks'] = {}
-        # Minimum quantity uplift can make a seemingly empty account fail 1.6x.
+        # Minimum quantity uplift can make a seemingly empty account fail 3x.
         self.trade.ledger.state['realized_balance'] = 1.
         data = pair_diagnostics(self.trade,payload,status,now=self.h.case.now,prices=prices)
-        self.assertIn('超过1.6x',data['rows'][0]['legs']['NEW']['reason'])
+        self.assertIn('超过3x',data['rows'][0]['legs']['NEW']['reason'])
         # An older publisher with no per-leg evidence must not invent QV failure.
         payload['candidate_templates'] = payload['candidate_templates'][1:]
         text = '\n'.join(pair_lines(pair_diagnostics(self.trade,payload,status,now=self.h.case.now,prices=prices)))

@@ -105,20 +105,73 @@ class DualBook:
         weight = entry_weight(occupied.values(), symbol=symbol, leg=leg, bar_ms=bar_ms)
         equity = self.equity(prices)
         if not weight:
-            return dict(ok=False,reason='leg_or_position_weight_blocked')
+            held = [r for r in occupied.values() if r['symbol'] == symbol]
+            if len(held) >= 2:
+                reason = 'same_symbol_two_legs'
+            elif any(r['entry_bar_open_ms'] != bar_ms for r in held):
+                reason = 'cross_bar_same_symbol'
+            elif any(r['strategy_leg'] == leg for r in held):
+                reason = 'same_leg_already_occupied'
+            else:
+                reason = 'position_weight_zero'
+            return dict(ok=False,reason=reason)
         if not math.isfinite(equity) or equity <= 0:
             return dict(ok=False,reason='equity_invalid')
         prepared = prepare(symbol, float(candidate['limit_price']), equity*weight)
         if not prepared.get('ok'):
-            return dict(ok=False,reason='precision_or_minimum',detail=str(prepared.get('reason') or prepared.get('error') or 'sizing failed'))
+            return dict(ok=False,reason='precision_or_minimum',equity=equity,weight=weight,
+                        requested_notional=equity*weight,
+                        detail=str(prepared.get('reason') or prepared.get('error') or 'sizing failed'))
         quantity, wire_price = float(prepared['qty']), float(prepared['price'])
         mark = max(wire_price, float(prices.get(symbol) or wire_price))
         reserve = quantity*mark
         if self.exposure(prices)+reserve > GROSS_CAP*equity+1e-10:
-            return dict(ok=False,reason='gross_cap_1p6',requested=reserve,
-                        available=max(0.,GROSS_CAP*equity-self.exposure(prices)))
+            return dict(ok=False,reason='gross_cap_exceeded',requested=reserve,gross_cap_multiple=GROSS_CAP,
+                        available=max(0.,GROSS_CAP*equity-self.exposure(prices)),
+                        requested_notional=equity*weight,quantity=quantity,wire_price=wire_price)
         return dict(ok=True,prepared=prepared,quantity=quantity,wire_price=wire_price,
                     reserve=reserve,equity=equity,weight=weight)
+
+    def rejection_snapshot(self, candidate, *, prices):
+        """Capture at failure time, only once per plan/reason; no IDs or writes."""
+        check = self.last_entry_check
+        def number(value):
+            try:
+                value = float(value)
+                return value if math.isfinite(value) else None
+            except (ValueError, TypeError, OverflowError):
+                return None
+        now = time.time()
+        occupied = self.occupied()
+        equity, gross = self.equity(prices), self.exposure(prices)
+        locks = {str(k):v for k,v in self.ledger.state.get('dual_slot_locks',{}).items() if v > now}
+        rows = []
+        for key,row in occupied.items():
+            rows.append(dict(symbol=row['symbol'],strategy_leg=row['strategy_leg'],
+                entry_bar_open_ms=row['entry_bar_open_ms'],client_order_id=key,
+                pending=key in self.orders,position=key in self.positions,
+                cancel_requested=bool(row.get('cancel_requested')),exit_reason=row.get('exit_reason'),
+                quantity=number(row.get('qty') if key in self.orders else row.get('quantity')),
+                entry_price=number(row.get('entry_price')),limit_price=number(row.get('limit_price')),
+                mark_price=number(prices.get(row['symbol'])),
+                reserved_notional=number(row.get('reserved_notional'))))
+        return dict(symbol=candidate['symbol'],strategy_leg=candidate['strategy_leg'],
+            order_bar_open_ms=candidate['order_bar_open_ms'],plan_key=candidate['plan_key'],
+            limit_price=candidate['limit_price'],reason=check['reason'],
+            check_detail={k:v for k,v in check.items() if k not in ('ok','prepared')},
+            reserved_slots=len(occupied)+len(locks),slot_cap=MAX_LEGS,
+            occupied_legs=rows,slot_locks=locks,
+            realized_balance=number(self.ledger.state['realized_balance']),
+            equity=number(equity),gross_reserved=number(gross),gross_cap=number(GROSS_CAP*equity),
+            available_gross=number(max(0.,GROSS_CAP*equity-gross)),
+            requested_notional=number(check.get('requested_notional')),
+            prepared_quantity=number(check.get('quantity')),prepared_price=number(check.get('wire_price')),
+            quantity_preparation_attempted=check['reason'] in ('precision_or_minimum','gross_cap_exceeded'),
+            gross_cap_multiple=GROSS_CAP,
+            external_flat_pending=candidate['symbol'] in self.ledger.state.get('dual_external_flat_seen',{}),
+            requested_gross=number(check.get('requested')),
+            reopen_until_epoch=self.ledger.state.get('reopen_until_epoch',{}).get(candidate['symbol']),
+            entry_block_until_epoch=self.ledger.state.get('dual_entry_block_until',{}).get(candidate['symbol']))
 
     def reserve(self, candidate, *, prices, prepare):
         """Full preflight quantity and minimum uplift must fit before any send."""

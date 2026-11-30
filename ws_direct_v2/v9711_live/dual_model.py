@@ -17,7 +17,7 @@ from .contracts import atomic_write_json, read_json
 
 MODEL = 'dual_final_retained_legs_v1'
 MAX_LEGS = 4
-GROSS_CAP = 1.6
+GROSS_CAP = 3.0
 OFFSETS = {'NEW': .025, 'BASE': .03}
 FEE = .0005
 STOP = .25
@@ -93,8 +93,11 @@ def update_floor(position, bar_ms, high, close):
 
 
 class DualModel:
-    def __init__(self, path: Path, *, initial_equity=cfg.EQUITY0):
+    def __init__(self, path: Path, *, initial_equity=cfg.EQUITY0, gross_cap=GROSS_CAP):
         self.path = Path(path)
+        self.gross_cap = float(gross_cap)
+        if not math.isfinite(self.gross_cap) or self.gross_cap <= 0:
+            raise ValueError('gross cap must be positive and finite')
         self.state = dict(schema_version=1, model=MODEL, session_id=uuid.uuid4().hex,
             initial_equity=initial_equity, cash=initial_equity, positions={}, recent_trades=[],
             total_entries=0, total_exits=0, fees=0., revision=0,
@@ -199,7 +202,7 @@ class DualModel:
                     continue
                 request = equity*weight
                 gross = sum(p['quantity']*p['mark_price'] for p in self.positions.values())
-                if request > GROSS_CAP*equity-gross+1e-10:
+                if request > self.gross_cap*equity-gross+1e-10:
                     continue
                 self.state['total_entries'] += 1
                 key = f'{self.state["session_id"]}:{symbol}:{bar_ms}:{leg}'
@@ -247,4 +250,4 @@ class DualModel:
             equity=self.state['cash']+value, initial_equity=self.state['initial_equity'],
             total_entries=self.state['total_entries'], total_exits=self.state['total_exits'],
             last_processed_bar_open_ms=self.state['last_processed_bar_open_ms'],
-            max_position_legs=MAX_LEGS, gross_cap=GROSS_CAP)
+            max_position_legs=MAX_LEGS, gross_cap=self.gross_cap)

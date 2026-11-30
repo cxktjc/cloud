@@ -4,6 +4,7 @@ from __future__ import annotations
 import threading
 import time
 import math
+import copy
 from collections import OrderedDict, deque
 
 _ERROR_FIELDS = ('symbol', 'strategy_leg', 'client_order_id', 'signal_follow', 'submit_error_category',
@@ -18,6 +19,7 @@ class EntryTimings:
         self._recent = deque(maxlen=512)
         self._errors = OrderedDict()
         self._skips = OrderedDict()
+        self._skip_evidence = {}
         self._summary_cache = None
         self.revision = 0
 
@@ -172,6 +174,11 @@ class EntryTimings:
             key = entry['symbol'], entry['entry_bar_open_ms'], entry['signal_session_id']
             latest_error = max((row for row in matches if row.get('submit_error_category')),
                                key=lambda row: row.get('submit_error_epoch_ms', 0), default=None)
+            skip_keys = ((*key,entry['position_id'],entry.get('strategy_leg')),
+                         (*key,'',entry.get('strategy_leg')),(*key,entry['position_id']),(*key,''))
+            skip_key = next((k for k in skip_keys if k in self._skips),None)
+            skip = self._skips.get(skip_key)
+            evidence = self._skip_evidence.get(skip_key,{})
             def by_kind(follow):
                 rows = [row for row in matches if row['signal_follow'] == follow]
                 sent = [row for row in rows if '_send_ns' in row]
@@ -187,9 +194,8 @@ class EntryTimings:
                             latest_executed_qty=latest.get('executed_qty'),
                             last_error={k: error[k] for k in _ERROR_FIELDS if k in error})
             return dict(registered=len(matches), sent=sum('_send_ns' in row for row in matches),
-                        last_skip=self._skips.get((*key, entry['position_id'], entry.get('strategy_leg')))
-                            or self._skips.get((*key, '', entry.get('strategy_leg')))
-                            or self._skips.get((*key, entry['position_id'])) or self._skips.get((*key, '')),
+                        last_skip=skip,last_skip_detail=copy.deepcopy(evidence.get(skip)),
+                        reservation_rejections=copy.deepcopy(list(evidence.values())),
                         latest=self._public(matches[-1]) if matches else {},
                         last_error={k: latest_error[k] for k in _ERROR_FIELDS if k in latest_error}
                         if latest_error else {},
@@ -209,7 +215,7 @@ class EntryTimings:
                     break
             return errors
 
-    def skipped(self, symbol, row, session, reason):
+    def skipped(self, symbol, row, session, reason, *, details_factory=None):
         try:
             bar = int(row.get('order_bar_open_ms') or 0)
         except (ValueError, TypeError, OverflowError):
@@ -222,11 +228,17 @@ class EntryTimings:
         with self._lock:
             if self._skips.get(key) == reason:
                 return
+            record = None
+            if details_factory is not None and reason not in self._skip_evidence.get(key,{}):
+                record = dict(details_factory(),checked_at_epoch=time.time(),signal_session_id=session)
+                self._skip_evidence.setdefault(key,{})[reason] = record
             self._skips[key] = reason
             self._skips.move_to_end(key)
             if len(self._skips) > 8192:
-                self._skips.popitem(last=False)
+                evicted,_ = self._skips.popitem(last=False)
+                self._skip_evidence.pop(evicted,None)
             self.revision += 1
+            return copy.deepcopy(record)
 
     def summary(self):
         fields = ('received', 'event_received', 'dequeued', 'decision', 'registered', 'worker',
