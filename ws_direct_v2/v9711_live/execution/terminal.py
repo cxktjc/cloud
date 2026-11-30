@@ -639,11 +639,17 @@ class TradeTerminalView:
                          '延迟成交回报会修正未成交数，实际平仓不会重新算漏开。')
             lines[-1:-1] = block
         for symbol, row in list((f.get('open_orders') or {}).items())[:self.max_rows]:
+            # Dual orders retain their registration-time request in notional;
+            # the legacy sizing adapter uses sizing_raw_notional instead.
+            raw_notional = row.get('sizing_raw_notional')
+            if raw_notional is None and dual:
+                raw_notional = row.get('notional')
             if (row.get('sizing_weight') is not None
+                    and raw_notional is not None
                     and abs(Decimal(str(row.get('submitted_notional', 0)))
-                            - Decimal(str(row.get('sizing_raw_notional', 0)))) > Decimal('0.5')):
+                            - Decimal(str(raw_notional))) > Decimal('0.5')):
                 lines.insert(-1, f'  {symbol} 挂单资金档={row["sizing_weight"]:.0%} '
-                             f'理论={row.get("sizing_raw_notional", 0):.6f}U '
+                             f'理论={raw_notional:.6f}U '
                              f'实际委托={row.get("submitted_notional", 0):.6f}U')
         rotation = f.get('pending_rotation') or {}
         if rotation:
