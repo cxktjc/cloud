@@ -106,7 +106,7 @@ class DualBook:
             float(p['quantity'])*(float(prices.get(p['symbol']) or p['entry_price'])-float(p['entry_price']))
             for p in self.positions.values())
 
-    def check_entry(self, candidate, *, prices, prepare):
+    def check_entry(self, candidate, *, prices, prepare, paired=False):
         """Read-only sizing/risk assessment shared by reservation and diagnostics."""
         symbol, leg, bar_ms = candidate['symbol'], candidate['strategy_leg'], int(candidate['order_bar_open_ms'])
         state = self.ledger.state
@@ -140,7 +140,7 @@ class DualBook:
             return dict(ok=False,reason='cross_bar_same_symbol')
         if any(r['strategy_leg'] == leg for r in held):
             return dict(ok=False,reason='same_leg_already_occupied')
-        weight = (.5 if leg == 'BASE' and any(r['strategy_leg'] == 'NEW' for r in held)
+        weight = (.5 if leg == 'BASE' and (paired or any(r['strategy_leg'] == 'NEW' for r in held))
                   else entry_weight(self.positions.values(), symbol=symbol, leg=leg, bar_ms=bar_ms))
         equity = self.equity(prices)
         if not weight:
@@ -158,7 +158,8 @@ class DualBook:
         if self.exposure(prices)+reserve > GROSS_CAP*equity+1e-10:
             return dict(ok=False,reason='filled_plus_entry_gross_cap',requested=reserve,gross_cap_multiple=GROSS_CAP,
                         available=max(0.,GROSS_CAP*equity-self.exposure(prices)),
-                        requested_notional=equity*weight,quantity=quantity,wire_price=wire_price)
+                        requested_notional=equity*weight,quantity=quantity,wire_price=wire_price,
+                        prepared=prepared,reserve=reserve,equity=equity,weight=weight)
         return dict(ok=True,prepared=prepared,quantity=quantity,wire_price=wire_price,
                     reserve=reserve,equity=equity,weight=weight)
 
@@ -215,6 +216,32 @@ class DualBook:
         self.last_entry_check = check
         if not check['ok']:
             return None
+        return self._register_checked(candidate, check)
+
+    def reserve_pair(self, candidates, *, prices, prepare):
+        """One admission decision, two prepared identities, no singleton fallback."""
+        if (len(candidates) != 2 or {r['strategy_leg'] for r in candidates} != {'NEW','BASE'}
+                or len({(r['symbol'],r['order_bar_open_ms']) for r in candidates}) != 1):
+            raise ValueError('dual pair must share symbol and entry bar')
+        checks = [self.check_entry(r,prices=prices,prepare=prepare,paired=True) for r in candidates]
+        # Identity, account/slot locks and valid exchange quantities remain
+        # mandatory. Admission/risk is shared: either leg passing admits both.
+        blockers = [(r,c) for r,c in zip(candidates,checks)
+                    if not c['ok'] and c['reason'] != 'filled_plus_entry_gross_cap']
+        if blockers or not any(c['ok'] for c in checks):
+            candidate,check = blockers[0] if blockers else (candidates[0],checks[0])
+            self.last_entry_check = dict(check,paired_blocking_leg=candidate['strategy_leg'])
+            return None
+        with self.ledger.batch_saves():
+            rows = [self._register_checked(r,c) for r,c in zip(candidates,checks)]
+            members = [r['client_order_id'] for r in rows]
+            admitted_by = [r['strategy_leg'] for r,c in zip(candidates,checks) if c['ok']]
+            for row in rows:
+                row.update(pair_members=members,pair_admission='any_leg',pair_admitted_by=admitted_by)
+            self.ledger.save()
+        return rows
+
+    def _register_checked(self, candidate, check):
         symbol, leg, bar_ms = candidate['symbol'], candidate['strategy_leg'], int(candidate['order_bar_open_ms'])
         prepared, quantity, wire_price = check['prepared'], check['quantity'], check['wire_price']
         reserve, equity, weight = check['reserve'], check['equity'], check['weight']

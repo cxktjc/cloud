@@ -170,6 +170,30 @@ class DualBookTests(unittest.TestCase):
         second = self.reserve('BASE','Y')
         self.assertEqual((first['sizing_weight'],second['sizing_weight']),(.5,.5))
 
+    def test_pair_either_leg_admits_both_cids_without_reserving_pending_exposure(self):
+        self.ledger.state['realized_balance'] = 2.
+        prepare = lambda symbol,limit,amount:dict(ok=True,price=str(limit),
+            qty='.060' if limit==97.5 else '.063')
+        rows = self.book.reserve_pair([self.row('NEW'),self.row('BASE')],
+                                     prices={'X':98.},prepare=prepare)
+        self.assertEqual(len(rows),2)
+        self.assertEqual(rows[0]['pair_admitted_by'],['NEW'])
+        self.assertEqual(rows[0]['pair_members'],rows[1]['pair_members'])
+        self.assertEqual(len(set(rows[0]['pair_members'])),2)
+        self.assertGreater(rows[1]['qty']*98.,6.)
+        self.assertEqual(self.book.exposure({'X':98.}),0.)
+        restored = OwnershipLedger(self.ledger.path,self.ledger.state_path)
+        self.assertEqual(set(restored.state['tracked_orders']),set(rows[0]['pair_members']))
+
+    def test_pair_invalid_other_quantity_never_allocates_or_sends_a_singleton(self):
+        def prepare(symbol,limit,amount):
+            return dict(ok=True,price=str(limit),qty='.5') if limit==97.5 else dict(ok=False,reason='invalid filter')
+        rows = self.book.reserve_pair([self.row('NEW'),self.row('BASE')],prices={'X':98.},prepare=prepare)
+        self.assertIsNone(rows)
+        self.assertFalse(self.book.orders)
+        self.assertFalse(self.ledger.intents)
+        self.assertEqual(self.book.last_entry_check['paired_blocking_leg'],'BASE')
+
     def test_play_new_with_one_position_and_four_pending_orders_is_not_blocked_by_their_amounts(self):
         equity = 16.91615477379999
         self.ledger.state['realized_balance'] = equity

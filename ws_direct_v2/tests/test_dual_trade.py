@@ -104,6 +104,32 @@ class DualTradeTests(unittest.TestCase):
         self.assertEqual({r['strategy_leg'] for r in self.trade.tracked.values()}, {'NEW', 'BASE'})
         self.assertEqual(len({r['client_order_id'] for r in self.trade.tracked.values()}), 2)
 
+    def test_flat_pair_one_quote_pass_keeps_both_in_batch_and_never_uses_single_order(self):
+        from v9711_live.execution.submit_errors import EntryQuoteUnavailable
+        original = self.trade.client._entry_send_check
+        def check(row, *, check_quotes=True):
+            result = original(row,check_quotes=check_quotes)
+            if check_quotes and self.trade.tracked[row['client_order_id']]['strategy_leg']=='BASE':
+                raise EntryQuoteUnavailable('BASE second quote expired')
+            return result
+        self.trade.client._entry_send_check = check
+        self.trade.client.place_limit_for_bar = Mock(side_effect=AssertionError('paired entry must remain batch'))
+        self.event()
+        self.assertEqual((len(self.batches),len(self.batches[0])),(1,2))
+        self.trade.client.place_limit_for_bar.assert_not_called()
+        self.assertEqual({r['strategy_leg'] for r in self.trade.tracked.values()},{'NEW','BASE'})
+        base = next(cid for cid,r in self.trade.tracked.items() if r['strategy_leg']=='BASE')
+        self.assertEqual(self.trade.session_entries.timings.order(base)['entry_send_check'],'paired_leg_passed')
+
+    def test_flat_pair_one_risk_check_pass_registers_and_sends_both(self):
+        self.trade.ledger.state['realized_balance'] = 20.
+        def prepare(symbol,limit,amount):
+            return dict(ok=True,price=str(limit),qty='50' if limit==1. else '70')
+        self.trade.client.prepare_limit = prepare
+        self.event()
+        self.assertEqual((len(self.batches),len(self.trade.tracked)),(1,2))
+        self.assertTrue(all(r['pair_admitted_by']==['NEW'] for r in self.trade.tracked.values()))
+
     def test_pending_orders_do_not_consume_gross_but_actual_fills_revoke_send_permission(self):
         from v9711_live.execution.dual_gate import check_dual_gate
         from v9711_live.execution.submit_errors import EntrySendGateRejection

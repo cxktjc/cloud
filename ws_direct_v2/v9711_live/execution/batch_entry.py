@@ -1,7 +1,7 @@
 """Per-plan LIMIT batch adapter, using trade1026's underlying REST primitive.
 
-Only 2..5 actual sendable entries use batchOrders. One sendable member uses the
-ordinary single-order adapter. Each result/error is attributed to its own CID;
+Legacy batches use the single-order adapter for one sendable member. A dual
+NEW/BASE pair shares admission and sends two members or neither. Each result/error is attributed to its own CID;
 transport uncertainty never triggers a blind whole-batch or single retry.
 """
 from __future__ import annotations
@@ -140,16 +140,57 @@ class BatchEntryMixin:
                 sendable.append((row,wire))
             except Exception as exc:
                 outcome[cid] = (None,exc)
-        # Refilter immediately before sending; canceled/expired members do not
-        # poison the valid subset, and a remaining singleton is NOT a batch.
+        if pair and len(sendable) != 2:
+            # Never send only the prepared half of an initial NEW/BASE pair.
+            failure = next(error for _,error in outcome.values())
+            for cid in ids:
+                outcome.setdefault(cid,(None,failure))
+            return outcome
+        # Refilter immediately before sending. Legacy batches retain a valid
+        # subset; dual pairs share quote admission and never become singletons.
         current=[]
         quotes={}
+        quote_failures={}
         for row,wire in sendable:
             try:
                 quotes[str(row['client_order_id'])] = self._entry_send_check(row)
                 current.append((row,wire))
             except Exception as exc:
                 outcome[str(row['client_order_id'])]=(None,exc)
+                quote_failures[str(row['client_order_id'])]=exc
+        if pair and quote_failures:
+            if current and all(isinstance(exc,EntryQuoteUnavailable) and exc.retry_gate == 'quote'
+                               for exc in quote_failures.values()):
+                # A successful sibling's same-symbol quote qualifies the
+                # whole pair. Preserve each leg's own price and gap evidence.
+                source_cid = str(current[0][0]['client_order_id'])
+                shared = quotes[source_cid]
+                gate = self.network_io._entry_gate if self.network_io is not None else getattr(self,'entry_gate',{})
+                from .entry_quotes import qualify_quote
+                for row,wire in sendable:
+                    cid = str(row['client_order_id'])
+                    if cid not in quote_failures:
+                        continue
+                    detail = qualify_quote(dict(tick=shared.get('entry_tick'),bid0=shared.get('entry_bid0'),
+                        source=shared.get('entry_quote_source')),float(row['limit_price']),
+                        gate.get('entry_gap_limits',{}).get(cid,shared.get('entry_gap_ceiling')))
+                    detail.update(entry_qualified_by='paired_leg',entry_quote_policy='paired_admission',
+                                  entry_send_check='paired_leg_passed',entry_pair_source_cid=source_cid,
+                                  entry_check_signal_limit=float(row['limit_price']))
+                    quotes[cid] = detail
+                    if timings is not None:
+                        timings.quote_check(cid,detail)
+                    outcome.pop(cid,None)
+                current = list(sendable)
+            else:
+                failure = next(iter(quote_failures.values()))
+                return {cid:(None,failure) for cid in ids}
+        if pair:
+            try:
+                for row,wire in current:
+                    self._entry_send_check(row,check_quotes=False)
+            except Exception as exc:
+                return {cid:(None,exc) for cid in ids}
         if not current:
             return outcome
         if len(current)==1:

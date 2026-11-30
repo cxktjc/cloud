@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock
 
 from v9711_live.execution.client import ExchangeClient
-from v9711_live.execution.submit_errors import ConfirmedSubmitRejection
+from v9711_live.execution.submit_errors import ConfirmedSubmitRejection, EntryQuoteUnavailable
 
 
 class DualBatchTests(unittest.TestCase):
@@ -63,7 +63,7 @@ class DualBatchTests(unittest.TestCase):
         self.client._post_batch_orders.assert_called_once()
         self.assertTrue(all(isinstance(result[r['client_order_id']][1], TimeoutError) for r in self.rows))
 
-    def test_remaining_singleton_strips_leg_metadata_and_uses_single_order(self):
+    def test_pair_member_permission_failure_never_downgrades_to_single_order(self):
         def check(row, **kwargs):
             if row['client_order_id'] == 'test_BASE':
                 raise ConfirmedSubmitRejection('BASE no longer sendable')
@@ -72,7 +72,36 @@ class DualBatchTests(unittest.TestCase):
         self.client.place_limit_for_bar = Mock(return_value={'clientOrderId': 'test_NEW'})
         result = self.client.place_dual_limit_pair(self.rows)
         self.client._post_batch_orders.assert_not_called()
-        self.client.place_limit_for_bar.assert_called_once()
-        self.assertNotIn('strategy_leg', self.client.place_limit_for_bar.call_args.kwargs)
-        self.assertIsNone(result['test_NEW'][1])
+        self.client.place_limit_for_bar.assert_not_called()
+        self.assertIsNotNone(result['test_NEW'][1])
         self.assertIsNotNone(result['test_BASE'][1])
+
+    def test_one_qualifying_quote_sends_both_legs_in_same_batch(self):
+        def check(row, *, check_quotes=True):
+            if check_quotes and row['client_order_id']=='test_BASE':
+                raise EntryQuoteUnavailable('BASE secondary quote expired')
+            return dict(entry_qualified_by='tick',entry_tick=98.,entry_bid0=None,
+                            entry_gap_ceiling=.0185,entry_quote_source='tick',
+                            entry_tick_gap=98/97.5-1,entry_depth_gap=None)
+        self.client._entry_send_check.side_effect = check
+        self.client.place_limit_for_bar = Mock()
+        result = self.client.place_dual_limit_pair(self.rows)
+        self.assertEqual(len(self.client._post_batch_orders.call_args.args[0]),2)
+        self.client.place_limit_for_bar.assert_not_called()
+        self.assertTrue(all(error is None for value,error in result.values()))
+        detail = result['test_BASE'][0]['_entry_send_quote']
+        self.assertEqual(detail['entry_send_check'],'paired_leg_passed')
+        self.assertAlmostEqual(detail['entry_tick_gap'],98./97.-1)
+
+    def test_both_quotes_rejected_or_account_permission_failed_sends_neither(self):
+        for account in (False,True):
+            def check(row, *, check_quotes=True):
+                if check_quotes and (not account or row['client_order_id']=='test_BASE'):
+                    raise EntryQuoteUnavailable('not available',retry_gate='account' if account else 'quote')
+                return {}
+            self.client._entry_send_check.side_effect = check
+            self.client.place_limit_for_bar = Mock()
+            result = self.client.place_dual_limit_pair(self.rows)
+            self.assertTrue(all(error is not None for value,error in result.values()))
+            self.client._post_batch_orders.assert_not_called()
+            self.client.place_limit_for_bar.assert_not_called()

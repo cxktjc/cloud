@@ -141,6 +141,7 @@ def entry_timing_lines(timing):
         ('journal_sync', '同步'), ('journal_receipt', '回执')) if key in delays)
     checks = {'near_skipped': '准入距离≤1.5%，免二次行情检查',
               'follow_skipped': '补挂单沿用原规则',
+              'paired_leg_passed': '同组另一腿通过，双腿共用准入',
               'far_passed': '准入距离>1.5%，二次行情检查通过',
               'far_rejected': '准入距离>1.5%，二次行情检查拒绝'}
     check = timing.get('entry_send_check')

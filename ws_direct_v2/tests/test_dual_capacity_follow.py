@@ -101,6 +101,10 @@ class DualCapacityFollowTests(unittest.TestCase):
         self.publish(targets,tuple(f'N{i}USDT' for i in range(8)))
         for i in range(8):
             self.h.event(f'N{i}USDT')
+        # Disk-backed registration of eight pairs can outlive the quote-age
+        # budget on a loaded test host; keep follow admission evidence fresh.
+        for symbol in ('AUSDT','BUSDT','CUSDT','N8USDT'):
+            self.h.event(symbol,price=1.01)
         f = self.feedback()
         self.assertEqual(len(self.singles),3)
         self.assertEqual((len(self.trade.dual_book.pending_groups()),self.trade.dual_book.follow_count()),(8,3))
@@ -228,7 +232,7 @@ class DualCapacityFollowTests(unittest.TestCase):
         self.assertTrue(check_dual_gate(restored.client.entry_gate,row['symbol'],cid,
                                        row['order_bar_open_ms'],now=self.h.case.now))
 
-    def test_send_gate_projects_only_this_order_remaining_quantity_after_partial_fill(self):
+    def test_pair_send_gate_uses_either_leg_remaining_projection_after_partial_fill(self):
         self.h.event()
         new = self.h.fill('NEW',.5)
         base = next(k for k,r in self.trade.tracked.items() if r['strategy_leg']=='BASE')
@@ -240,14 +244,12 @@ class DualCapacityFollowTests(unittest.TestCase):
         pos = self.trade.positions[new]
         self.assertAlmostEqual(self.trade.dual_book.exposure(self.trade._dual_prices()),pos['quantity']*1.001)
         check_dual_gate(gate,pos['symbol'],new,pos['order_bar_open_ms'],now=self.h.case.now)
-        with self.assertRaises(EntrySendGateRejection):
-            check_dual_gate(gate,pos['symbol'],base,pos['order_bar_open_ms'],now=self.h.case.now)
+        check_dual_gate(gate,pos['symbol'],base,pos['order_bar_open_ms'],now=self.h.case.now)
         io = NetworkIO()
         self.addCleanup(io.shutdown)
         io.set_entry_gate(gate)
         self.assertFalse(io.check_entry(pos['symbol'],new,pos['order_bar_open_ms']))
-        with self.assertRaises(EntrySendGateRejection):
-            io.check_entry(pos['symbol'],base,pos['order_bar_open_ms'])
+        self.assertFalse(io.check_entry(pos['symbol'],base,pos['order_bar_open_ms']))
 
     def test_actual_gross_reaches_three_x_cancels_resting_orders_without_closing_positions(self):
         self.publish([self.target('AUSDT')],('N0USDT',))

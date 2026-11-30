@@ -46,7 +46,7 @@ class DualTrade(DualFollowMixin, DirectTrade):
         self._dual_error = ''
         self._dual_external_barriers = {}
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261130-dual-filled-exposure-only-v6'
+        self._runtime_source['build'] = '20261130-dual-shared-pair-admission-v7'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -137,10 +137,24 @@ class DualTrade(DualFollowMixin, DirectTrade):
         capacity_ok = (equity > 0
             and all(row['symbol'] in prices for row in self.positions.values())
             and gross <= GROSS_CAP*equity+1e-10)
-        allowed = frozenset(cid for cid, row in rows.items()
+        allowed = {cid for cid, row in rows.items()
                             if not row.get('cancel_requested') and
                             gross+self.dual_book.remaining_entry_notional(row,prices) <= GROSS_CAP*equity+1e-10 and
-                            (self._follow_plan_retained(row) if row.get('signal_follow') else self._plan_retained(row)))
+                            (self._follow_plan_retained(row) if row.get('signal_follow') else self._plan_retained(row))}
+        for row in rows.values():
+            members = row.get('pair_members') or []
+            if len(members) != 2 or row.get('signal_follow'):
+                continue
+            pair = [rows.get(cid) for cid in members]
+            if all(r and not r.get('signal_follow') and not r.get('cancel_requested')
+                   and self._plan_retained(r) and r.get('pair_members') == members for r in pair) and (
+                    len({(r['symbol'],r['order_bar_open_ms']) for r in pair}) == 1
+                    and {r['strategy_leg'] for r in pair} == {'NEW','BASE'}):
+                if any(cid in allowed for cid in members):
+                    allowed.update(members)
+            else:
+                allowed.difference_update(members)
+        allowed = frozenset(allowed)
         gate = dict(dual_contract=True, ready=status == 'valid' and bool(payload.get('signal_ready')),
             signal_status=status, expires=float(payload.get('expires_at_epoch') or 0),
             account_deadline=self._account_deadline, capacity_ok=capacity_ok,
@@ -553,8 +567,32 @@ class DualTrade(DualFollowMixin, DirectTrade):
         prices[symbol] = price
         if any(row['symbol'] not in prices for row in self.positions.values()):
             return False  # No new risk while an existing leg cannot be valued.
+        paired = 'NEW' in plans and 'BASE' in plans
+        if paired:
+            candidates = [plans[leg] for leg in ('NEW','BASE')]
+            if any(not r['order_bar_open_ms'] <= now*1000 < r['order_bar_open_ms']+cfg.BAR_MS
+                   for r in candidates):
+                return False
+            # Never resend an accepted/unknown sibling just to reconstruct a
+            # pair. Initial admission always creates both identities together.
+            if any(r.get('plan_key') in {p['plan_key'] for p in candidates}
+                   for r in (*self.tracked.values(),*self.positions.values())):
+                return False
+            if any(past and (not past.get('retry') or now < past.get('retry_after',0))
+                   for r in candidates for past in (self.ledger.state['dual_entry_outcomes'].get(r['plan_key']),)):
+                return False
         entries = []
         with self.ledger.dispatch_group():
+            pair_rows = {}
+            if paired:
+                reserved = self.dual_book.reserve_pair(candidates,prices=prices,prepare=self.client.prepare_limit)
+                if reserved is None:
+                    for candidate in candidates:
+                        self._record_dual_reservation_failure(candidate,prices)
+                    return False
+                pair_rows = {r['strategy_leg']:r for r in reserved}
+                LOG.info('dual pair admitted symbol=%s bar=%s admitted_by=%s cids=%s transport=REST_BATCH',
+                    symbol,plan_bar,','.join(reserved[0]['pair_admitted_by']),','.join(reserved[0]['pair_members']))
             for leg in ('NEW', 'BASE'):
                 candidate = plans.get(leg)
                 if not candidate or not candidate['order_bar_open_ms'] <= now*1000 < candidate['order_bar_open_ms']+cfg.BAR_MS:
@@ -562,7 +600,8 @@ class DualTrade(DualFollowMixin, DirectTrade):
                 past = self.ledger.state['dual_entry_outcomes'].get(candidate['plan_key'])
                 if past and (not past.get('retry') or now < past.get('retry_after', 0)):
                     continue
-                row = self.dual_book.reserve(candidate, prices=prices, prepare=self.client.prepare_limit)
+                row = pair_rows[leg] if paired else self.dual_book.reserve(
+                    candidate, prices=prices, prepare=self.client.prepare_limit)
                 if row is None:
                     # Existing own orders are normal incumbents, not failed new
                     # registrations. Do not overwrite their earlier evidence.
