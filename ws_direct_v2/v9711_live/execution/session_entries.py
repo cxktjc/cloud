@@ -44,6 +44,10 @@ class SessionEntryStats:
         self.timings = EntryTimings()
         self._cache_timing_revision = -1
         self._current_trade_positions: dict[str, dict[str, Any]] = {}
+        self.leg_aware = False
+
+    def _scope(self, symbol, row):
+        return (symbol, row['strategy_leg']) if self.leg_aware and row.get('strategy_leg') else symbol
 
     def observe_fill(self, symbol: str, row: Mapping[str, Any], *, quantity: Any) -> None:
         """Caller supplies a booked, positive, exact-owned ENTRY fill only."""
@@ -56,10 +60,11 @@ class SessionEntryStats:
             return
         position_id = str(row.get('position_id') or '')
         bar = int(positive(row.get('order_bar_open_ms') or row.get('entry_bar_open_ms')))
+        scope = self._scope(symbol, row)
         if position_id:
-            key, evidence = (symbol, position_id), self._filled_ids
+            key, evidence = (scope, position_id), self._filled_ids
         elif bar:
-            key, evidence = (symbol, bar), self._filled_bars
+            key, evidence = (scope, bar), self._filled_bars
         else:
             return
         if key not in evidence:
@@ -72,9 +77,10 @@ class SessionEntryStats:
         current = {}
         for symbol, row in positions.items():
             if isinstance(row, Mapping):
+                symbol = str(row.get('symbol') or symbol) if self.leg_aware else symbol
                 self.observe_fill(symbol, row, quantity=row.get('quantity'))
                 if positive(row.get('quantity')):
-                    current[str(symbol).upper()] = dict(
+                    current[self._scope(str(symbol).upper(), row)] = dict(
                         position_id=str(row.get('position_id') or ''),
                         entry_bar_open_ms=int(positive(row.get('order_bar_open_ms') or row.get('entry_bar_open_ms'))),
                         client_order_id=str(row.get('entry_client_order_id') or ''),
@@ -85,6 +91,7 @@ class SessionEntryStats:
             self._cache = None
         for symbol, row in tracked_orders.items():
             if isinstance(row, Mapping):
+                symbol = str(row.get('symbol') or symbol) if self.leg_aware else symbol
                 self.observe_fill(symbol, row, quantity=row.get('accounted_entry_qty'))
 
     @staticmethod
@@ -97,8 +104,10 @@ class SessionEntryStats:
         if not symbol or not bar or available != bar + cfg.BAR_MS:
             return None
         position_id = str(row.get('position_id') or '')
-        key = (session_id, position_id or f'{symbol}:{bar}')
+        leg = str(row.get('strategy_leg') or '')
+        key = (session_id, position_id or f'{symbol}:{bar}'+(':'+leg if leg else ''))
         return key, dict(symbol=symbol, position_id=position_id,
+                         **({'strategy_leg': leg} if leg else {}),
                          signal_session_id=session_id, entry_bar_open_ms=bar,
                          entry_available_ms=available,
                          exit_due_ms=int(positive(row.get('exit_due_ms'))),
@@ -153,15 +162,16 @@ class SessionEntryStats:
 
     def _has_fill(self, entry: Mapping[str, Any]) -> bool:
         symbol = entry['symbol']
+        scope = self._scope(symbol, entry)
         return ((bool(entry['position_id'])
-                 and (symbol, entry['position_id']) in self._filled_ids)
-                or (symbol, entry['entry_bar_open_ms']) in self._filled_bars)
+                 and (scope, entry['position_id']) in self._filled_ids)
+                or (scope, entry['entry_bar_open_ms']) in self._filled_bars)
 
     def _detail(self, entry):
         result = dict(entry, first_order_timing=self.timings.first_for(entry),
                       order_attempts=self.timings.attempts_for(entry))
         result['unfilled_reason'] = unfilled_diagnosis(result['order_attempts'])
-        current = self._current_trade_positions.get(entry['symbol'])
+        current = self._current_trade_positions.get(self._scope(entry['symbol'], entry))
         if current:
             # Context only: a same-symbol position must never fabricate a
             # fill or supply the first-send timestamp of a different signal.

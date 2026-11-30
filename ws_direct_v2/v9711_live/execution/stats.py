@@ -30,7 +30,7 @@ def _pct(value: float, base: float) -> float:
     return 100.0 * value / base if base > 0.0 and math.isfinite(value) else 0.0
 
 
-def _position_rows(raw: Any) -> dict[str, dict[str, Any]]:
+def _position_rows(raw: Any, *, leg_aware=False) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     if isinstance(raw, Mapping):
         rows: Any = raw.values()
@@ -43,14 +43,17 @@ def _position_rows(raw: Any) -> dict[str, dict[str, Any]]:
             continue
         symbol = str(row.get('symbol') or '').upper().strip()
         if symbol:
-            out[symbol] = dict(row)
+            key = (f'{symbol}:{row.get("strategy_leg", "LEGACY")}:'
+                   f'{row.get("entry_bar_open_ms") or row.get("order_bar_open_ms") or 0}' if leg_aware else symbol)
+            out[key] = dict(row)
     return out
 
 
-def _view_positions(raw: Any, price_map: Mapping[str, float], source: str) -> dict[str, dict[str, Any]]:
+def _view_positions(raw: Any, price_map: Mapping[str, float], source: str, *, leg_aware=False) -> dict[str, dict[str, Any]]:
     """Normalize positions and attach a current mark/unrealized PnL."""
     out: dict[str, dict[str, Any]] = {}
-    for symbol, row in _position_rows(raw).items():
+    for key, row in _position_rows(raw, leg_aware=leg_aware).items():
+        symbol = str(row.get('symbol') or key).upper()
         entry = _finite(row.get('entry_price'), float('nan'))
         if not math.isfinite(entry) or entry <= 0.0:
             entry = _finite(row.get('limit_price'), 0.0)
@@ -63,15 +66,21 @@ def _view_positions(raw: Any, price_map: Mapping[str, float], source: str) -> di
         if notional <= 0.0 and qty > 0.0 and entry > 0.0:
             notional = qty * entry
         mark = _finite(row.get('mark_price'), float('nan'))
+        if leg_aware and _finite(price_map.get(symbol)) > 0:
+            mark = float(price_map[symbol])
         if not math.isfinite(mark) or mark <= 0.0:
             mark = _finite(price_map.get(symbol), float('nan'))
         if not math.isfinite(mark) or mark <= 0.0:
             mark = entry
         unrealized = _finite(row.get('unrealized_pnl'), float('nan'))
+        if leg_aware and _finite(price_map.get(symbol)) > 0:
+            unrealized = float('nan')  # Revalue both legs at the same current display quote.
         if not math.isfinite(unrealized):
             unrealized = (mark - entry) * qty if entry > 0.0 and qty > 0.0 else 0.0
-        out[symbol] = {
+        out[key] = {
             'symbol': symbol,
+            **({'strategy_leg': row.get('strategy_leg', 'LEGACY'),
+                'entry_bar_open_ms': row.get('entry_bar_open_ms') or row.get('order_bar_open_ms')} if leg_aware else {}),
             'source': 'operator_imported_position' if source == 'exact_owned_trade' and is_manual_position(row) else source,
             'position_origin': row.get('position_origin', 'exact_fill' if source == 'exact_owned_trade' else source),
             'side': str(row.get('side') or 'LONG').upper(),
@@ -88,11 +97,11 @@ def _view_positions(raw: Any, price_map: Mapping[str, float], source: str) -> di
 
 def _signal_positions(signal_portfolio: Mapping[str, Any],
                       target_positions: Mapping[str, Any],
-                      price_map: Mapping[str, float]) -> dict[str, dict[str, Any]]:
+                      price_map: Mapping[str, float], *, leg_aware=False) -> dict[str, dict[str, Any]]:
     raw = signal_portfolio.get('positions') if isinstance(signal_portfolio, Mapping) else None
-    positions = _view_positions(raw or {}, price_map, 'signal_model')
+    positions = _view_positions(raw or {}, price_map, 'signal_model', leg_aware=leg_aware)
     if not positions:
-        positions = _view_positions(target_positions, price_map, 'signal_model')
+        positions = _view_positions(target_positions, price_map, 'signal_model', leg_aware=leg_aware)
     return positions
 
 
@@ -162,7 +171,10 @@ def _difference_rows(signal_positions: Mapping[str, Mapping[str, Any]],
             kind = 'matched'
             matched_gap += diff
         rows.append({
-            'symbol': symbol,
+            'symbol': (signal_row or actual_row)['symbol'],
+            **({'strategy_leg': (signal_row or actual_row)['strategy_leg'],
+                'entry_bar_open_ms': (signal_row or actual_row).get('entry_bar_open_ms')}
+               if (signal_row or actual_row).get('strategy_leg') else {}),
             'kind': kind,
             'signal_unrealized_pnl': s_pnl,
             'trade_unrealized_pnl': a_pnl,
@@ -192,18 +204,18 @@ def compute_comparison(*, actual_positions: Any, open_orders: Any,
                        equity0: float = cfg.EQUITY0,
                        imported_baseline: bool = False,
                        max_pending_orders: int = cfg.MAX_PENDING_ORDERS,
-                       max_positions: int = cfg.SLOTS) -> dict[str, Any]:
+                       max_positions: int = cfg.SLOTS, leg_aware: bool = False) -> dict[str, Any]:
     """Compute the executor's actual PnL and its difference from signal model."""
     signal_book = dict(signal_portfolio) if isinstance(signal_portfolio, Mapping) else {}
-    signal_positions = _signal_positions(signal_book, target_positions or {}, price_map)
-    actual = _view_positions(actual_positions, price_map, 'exact_owned_trade')
+    signal_positions = _signal_positions(signal_book, target_positions or {}, price_map, leg_aware=leg_aware)
+    actual = _view_positions(actual_positions, price_map, 'exact_owned_trade', leg_aware=leg_aware)
     signal = _signal_pnl(signal_book, signal_positions, equity0)
     trade = _actual_pnl(actual, realized_balance, equity0)
     if imported_baseline:
         trade['pnl_kind'] = 'operator_imported_baseline_plus_subsequent_execution'
 
     largest_difference, part = _difference_rows(
-        signal_positions, actual, max(1, max_pending_orders))
+        signal_positions, actual, max(1, max_pending_orders, 2*max_positions if leg_aware else 0))
     signal_only = {
         symbol: dict(row) for symbol, row in signal_positions.items()
         if symbol not in actual}
@@ -224,7 +236,7 @@ def compute_comparison(*, actual_positions: Any, open_orders: Any,
     signal_desired_count = max(0, _as_int(signal_desired_count))
     priced_desired_count = max(0, _as_int(priced_desired_count))
     near_place_count = max(0, _as_int(near_place_count))
-    pending_rows = _position_rows(open_orders)
+    pending_rows = _position_rows(open_orders, leg_aware=leg_aware)
     follow_count = sum(bool(row.get('signal_follow')) for row in pending_rows.values())
     cancel_count = sum(not row.get('signal_follow') and bool(row.get('cancel_requested'))
                        for row in pending_rows.values())

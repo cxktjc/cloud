@@ -169,6 +169,8 @@ def compact_positions(rows: Any, limit: int) -> str:
         mark = row.get('mark_price')
         pnl = row.get('unrealized_pnl')
         label = '[补挂]' if row.get('signal_follow') else ''
+        if row.get('strategy_leg'):
+            label += f'[{row["strategy_leg"]}]'
         if 'client_order_id' in row:
             sent = row.get('entry_send_quote') or {}
             stage = '发送' if sent else '登记'
@@ -225,12 +227,13 @@ class TradeTerminalView:
         parts = diff['difference_part_pnl']
         gap = diff['signal_minus_trade']
         mode = 'live' if f.get('enabled') and not f.get('dry_run') else 'dry_run'
+        dual = f.get('dual_mode', False)
         lines = [
             '=' * 116,
             f'v9711 WS-DIRECT v2 TRADE  {f["clock_utc"]}  mode={mode}  authority=execution',
             f'signal_session={f.get("signal_session_id") or "-"}  '
             f'signal_revision={f.get("signal_revision") if f.get("signal_revision") is not None else "-"}  '
-            f'trade_cap={cfg.SLOTS}  pending_order_cap={cfg.MAX_PENDING_ORDERS}',
+            f'trade_cap={capacity.get("actual_position_cap", cfg.SLOTS)}  pending_order_cap={capacity.get("max_pending_orders", cfg.MAX_PENDING_ORDERS)}',
             '-' * 116,
             ('当前trade持仓（含手动导入的signal账本仓位）: '
              if f.get('manual_signal_sync') else '当前实际持仓（只含精确归属成交）: ')
@@ -247,22 +250,30 @@ class TradeTerminalView:
             f'区别部分收益: signal-only浮动={parts["signal_only_unrealized_pnl"]:+.6f}  '
             f'trade-only浮动={parts["trade_only_unrealized_pnl"]:+.6f}  '
             f'匹配仓浮动差={parts["matched_unrealized_difference_signal_minus_trade"]:+.6f}',
-            f'8有效挂单/3仓限制: signal目标={capacity["signal_target_count"]} '
+            (f'双腿4槽/1.6x限制: signal目标={capacity["signal_target_count"]} '
+             f'trade持仓腿={capacity["actual_position_count"]} 挂单={capacity["total_pending_order_count"]} '
+             f'待撤={capacity["cancel_pending_order_count"]} 预留槽位={f.get("reserved_legs", 0)}/4 '
+             f'预留敞口={f.get("gross_reserved", 0):.6f} 候选={capacity["signal_desired_count"]} '
+             f'有价={capacity["priced_desired_count"]} 近阈值={capacity["near_place_count"]}' if dual else
+             f'8有效挂单/3仓限制: signal目标={capacity["signal_target_count"]} '
             f'trade持仓={capacity["actual_position_count"]} '
             f'普通挂单={capacity["pending_order_count"]} '
             f'待撤普通={capacity.get("cancel_pending_order_count", 0)} '
             f'补挂单={capacity.get("signal_follow_order_count", 0)}/{cfg.SIGNAL_FOLLOW_MAX_PENDING_ORDERS} '
             f'signal应挂单={capacity["signal_desired_count"]} '
             f'有价可评估={capacity["priced_desired_count"]} '
-            f'近阈值={capacity["near_place_count"]}',
-            f'补挂规则: signal原入场限价，挂出后固定数量，不随仓数变化撤改；最多额外{cfg.SIGNAL_FOLLOW_MAX_PENDING_ORDERS}单；'
-            f'trade持仓≥{cfg.SIGNAL_FOLLOW_POSITION_STOP}时撤补挂单；普通挂单数不含补挂单。',
-            f'容量排除/缺口: 超出3仓目标={capacity["signal_targets_over_position_cap"]} '
+            f'近阈值={capacity["near_place_count"]}'),
+            ('双挂规则: 同bar NEW+BASE独立身份；挂单/撤单/部分成交完整预留；无跨bar补挂或旧版轮换。' if dual else
+             f'补挂规则: signal原入场限价，挂出后固定数量，不随仓数变化撤改；最多额外{cfg.SIGNAL_FOLLOW_MAX_PENDING_ORDERS}单；'
+            f'trade持仓≥{cfg.SIGNAL_FOLLOW_POSITION_STOP}时撤补挂单；普通挂单数不含补挂单。'),
+            (f'持仓缺口: 未实际持有signal目标腿={capacity["signal_targets_not_held"]} '
+             '（按币、NEW/BASE、入场bar匹配；不将同币另一腿视为匹配）' if dual else
+             f'容量排除/缺口: 超出3仓目标={capacity["signal_targets_over_position_cap"]} '
             f'未实际持有signal目标={capacity["signal_targets_not_held"]} '
             f'应挂单超8={capacity["signal_desired_over_pending_cap"]} '
             f'有价候选超8={capacity["priced_desired_over_pending_cap"]} '
             f'近阈值超8={capacity["near_place_over_pending_cap"]} '
-            f'rotation_defer={capacity["rotation_defer_count"]}',
+            f'rotation_defer={capacity["rotation_defer_count"]}'),
             f'容量排除浮动收益估计: {parts["capacity_excluded_unrealized_pnl"]:+.6f} '
             f'({parts["capacity_excluded_return_pct"]:+.4f}%)  '
             '说明：这是signal-only当前目标按同价估算，不是已实现收益。',
@@ -275,7 +286,7 @@ class TradeTerminalView:
         for row in rows:
             kind = {'matched': '双方持有', 'signal_only': '仅signal持有', 'trade_only': '仅trade持有'}.get(row['kind'], row['kind'])
             lines.append(
-                f'  {row["symbol"]} [{kind}] signal_pnl={row["signal_unrealized_pnl"]:+.6f} '
+                f'  {row["symbol"]}'+(f'[{row["strategy_leg"]}]' if row.get('strategy_leg') else '')+f' [{kind}] signal_pnl={row["signal_unrealized_pnl"]:+.6f} '
                 f'trade_pnl={row["trade_unrealized_pnl"]:+.6f} '
                 f'diff={row["difference_signal_minus_trade"]:+.6f}')
         lines.extend([
@@ -296,7 +307,8 @@ class TradeTerminalView:
         cleanup_count = len(f.get('forced_close_cleanup') or {})
         if forced_count or manual_count or cleanup_count:
             lines.insert(-1, f'Closed audit: forced={forced_count} manual/external={manual_count} '
-                         f'old exact-order cleanup pending={cleanup_count} '
+                         +(f'old exact-order records(manual)={cleanup_count} ' if dual else
+                           f'old exact-order cleanup pending={cleanup_count} ')+
                          '(audit retained; not an open position)')
         diagnostics = f.get('entry_diagnostics') or {}
         ws = diagnostics.get('ws_direct') or {}
@@ -508,9 +520,10 @@ class TradeTerminalView:
             ]
             errors = session.get('recent_entry_errors') or []
             if errors:
-                block.append('  最近入场异常（本次启动，普通单和补挂单）:')
+                block.append('  最近入场异常（本次启动，NEW/BASE独立记录）:' if dual else
+                             '  最近入场异常（本次启动，普通单和补挂单）:')
                 for error in errors[:self.max_rows]:
-                    kind = '补挂' if error.get('signal_follow') else '普通'
+                    kind = error.get('strategy_leg') or ('补挂' if error.get('signal_follow') else '普通')
                     status = error.get('current_status') or '待确认'
                     block.append(f'    {iso_ms(error["submit_error_epoch_ms"])} {error["symbol"]}[{kind}] '
                                  f'{entry_error_line(error)}；当前状态={status} 单号={error["client_order_id"]}')
@@ -519,7 +532,7 @@ class TradeTerminalView:
                 block.append(f'  未成交明细（最近{len(rows)}笔；按入场确认时间倒序）:')
                 for row in rows:
                     state = 'signal仍持仓' if row['signal_active'] else 'signal已结束/撤回'
-                    block.append(f'    {row["symbol"]} 入场bar={iso(row["entry_bar_open_ms"])} '
+                    block.append(f'    {row["symbol"]}'+(f'[{row["strategy_leg"]}]' if row.get('strategy_leg') else '')+f' 入场bar={iso(row["entry_bar_open_ms"])} '
                                  f'确认={iso(row["entry_available_ms"])} [{state}]')
                     attempts = row.get('order_attempts') or {}
                     latest = attempts.get('latest') or {}
@@ -529,7 +542,8 @@ class TradeTerminalView:
                     if skip:
                         block.append(f'      最近一次登记前拦截：{REASONS.get(skip, skip)}')
                     if 'ordinary' in attempts:
-                        for kind, stage in (('普通单', 'ordinary'), ('补挂单', 'follow')):
+                        stages = ((row.get('strategy_leg', '双腿')+'档', 'ordinary'),) if dual else (('普通单', 'ordinary'), ('补挂单', 'follow'))
+                        for kind, stage in stages:
                             group = attempts.get(stage) or {}
                             if not group.get('registered'):
                                 block.append(f'      {kind}：未见匹配的登记记录')
@@ -555,7 +569,7 @@ class TradeTerminalView:
                             block.append(f'      最近提交异常（{kind}）：{entry_error_line(error)}')
                     timing = row.get('first_order_timing')
                     if timing:
-                        kind = '补挂单' if timing.get('signal_follow') else '普通单'
+                        kind = timing.get('strategy_leg') or ('补挂单' if timing.get('signal_follow') else '普通单')
                         block.append(f'      下单耗时对应：{kind} {timing.get("client_order_id") or ""}')
                         block.extend(entry_timing_lines(timing))
                     else:
@@ -623,10 +637,24 @@ class TradeTerminalView:
                 lines.insert(-1, '  待撤顺序: ' + ' → '.join(parts))
         closes = f.get('close_orders') or {}
         if closes:
-            lines.insert(-1, '在途平多（不占8个入场挂单名额；确认成交前仍计持仓）:')
+            lines.insert(-1, '在途平多（NEW/BASE独立平仓；确认成交前仍占持仓槽位）:' if dual else
+                         '在途平多（不占8个入场挂单名额；确认成交前仍计持仓）:')
             for symbol, row in list(closes.items())[:self.max_rows]:
                 deadline = iso(float(row.get('deadline_epoch') or 0) * 1000)
                 lines.insert(-1, f'  {symbol} {row.get("phase")} status={row.get("status")} '
                              f'剩余={row.get("remaining_owned_qty")} 到期UTC={deadline} '
                              f'撤单确认中={row.get("cancel_requested", False)}')
+        if dual:
+            lines.insert(-1, f'状态={f.get("readiness")} 入场基准={f.get("price_reference")} '
+                         f'NEW止盈4%/跟踪6%/最多6根；BASE下一根退出；25%硬止损')
+            lines.insert(-1, f'warmup={f.get("warmup_file", "-")} '
+                         f'诊断={f.get("warmup_error") or "正常"}')
+            if f.get('external_flat_pending'):
+                lines.insert(-1, '外部平仓待核对: '+str(f['external_flat_pending']))
+            records = [(symbol,row) for symbol,row in (f.get('forced_close_cleanup') or {}).items()]
+            records += [(row['symbol'],row) for row in (f.get('retired_manual_records') or {}).values()]
+            if records:
+                lines.insert(-1, '旧平仓记录（仅供人工处理；不自动查询/撤单，不拦截新策略）:')
+                for symbol,row in records[:self.max_rows]:
+                    lines.insert(-1, f'  {symbol} CID={row.get("client_order_id")} orderId={row.get("order_id") or "未知"}')
         return '\n'.join(lines)

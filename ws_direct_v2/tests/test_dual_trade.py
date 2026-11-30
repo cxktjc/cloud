@@ -238,7 +238,7 @@ class DualTradeTests(unittest.TestCase):
         self.event()
         self.assertEqual(len(self.batches), 1)
 
-    def test_external_flat_keeps_unknown_close_owned_until_proven_inactive(self):
+    def test_external_flat_keeps_old_close_record_for_manual_handling(self):
         self.event()
         cid = self.fill('NEW')
         self.fill('BASE')
@@ -254,7 +254,8 @@ class DualTradeTests(unittest.TestCase):
         self.trade.client.query_exact_order.return_value = (dict(_retired_close_inactive=True), True)
         self.trade.client.query_exact_order.side_effect = None
         self.trade._cleanup_dual_retired(self.case.now)
-        self.assertFalse(self.trade.ledger.owns_client(close_cid))
+        self.assertTrue(self.trade.ledger.owns_client(close_cid))
+        self.trade.client.query_exact_order.assert_not_called()
         self.assertEqual(self.trade.ledger.state['realized_balance'], balance)
 
     def test_external_flat_consumes_late_own_fill_before_settling_remaining_legs(self):
@@ -287,7 +288,7 @@ class DualTradeTests(unittest.TestCase):
         self.trade._check_exits({}, self.case.now)
         self.trade.client.place_market_close.assert_called_once()
 
-    def test_retired_dual_close_needs_two_negatives_and_complete_open_order_proof(self):
+    def test_retired_close_does_not_start_automatic_queries_or_cancels(self):
         from v9711_live.execution.client import ExchangeClient
         class NotFound(Exception):
             code = -2013
@@ -313,8 +314,9 @@ class DualTradeTests(unittest.TestCase):
         self.assertTrue(self.trade.ledger.owns_client(cid))
         for offset in (6, 17):
             self.trade._cleanup_dual_retired(self.case.now+offset)
-        self.assertFalse(self.trade.ledger.owns_client(cid))
-        self.assertEqual(calls, ['get_order_by_client_order_id']*2+['get_open_orders'])
+        self.assertTrue(self.trade.ledger.owns_client(cid))
+        self.assertEqual(calls, [])
+        self.trade.client.cancel.assert_not_called()
         self.assertEqual(self.trade.ledger.state['realized_balance'], before)
 
     def test_metadata_quantity_change_cannot_send_beyond_reserved_amount(self):

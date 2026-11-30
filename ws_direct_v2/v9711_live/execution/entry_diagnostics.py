@@ -76,6 +76,9 @@ REASONS = {
     'admission_quote_not_qualified': '入场报价未达到价差门槛',
     'post_close_reopen_cooldown': '平仓后冷却中',
     'exact_client_identity_already_used_or_plan_rejected': '委托身份已使用或该计划此前被拒绝',
+    'dual_reservation_unavailable': '双腿名额、资金或当前持仓条件不满足，尚未登记',
+    'dual_quantity_or_precision_changed': '发送前实际数量或价格精度已变化',
+    'dual_entry_gate_changed': '发送前双腿计划、账户或预留许可已变化',
 }
 
 

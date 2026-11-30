@@ -60,7 +60,7 @@ def completed_positions_block(trades: Iterable[Mapping[str, Any]]) -> list[str]:
     lines.append(f'  退出时间={iso(int(rows[0]["exit_available_ms"]))}  共{len(rows)}个')
     for row in rows:
         lines.append(
-            f'  {row["symbol"]} 入场bar={iso(row.get("entry_bar_open_ms"))} '
+            f'  {row["symbol"]}'+(f'[{row["strategy_leg"]}]' if row.get('strategy_leg') else '')+f' 入场bar={iso(row.get("entry_bar_open_ms"))} '
             f'确认时间={iso(row.get("entry_available_ms"))} '
             f'入场价={row["entry_price"]:.10g} 退出价={row["exit_price"]:.10g} '
             f'数量={row["quantity"]:.8g} 已实现盈亏={row["pnl"]:+.6f}')
@@ -115,6 +115,8 @@ class TerminalView:
         stats = f['bar_stats']
         positions = book['positions']
         desired = f['desired']
+        dual = f.get('dual_mode', False)
+        cap = 4 if dual else cfg.SLOTS
         lines = [
             '=' * 112,
             f'v9711 WS-DIRECT v2 SIGNAL  {f["clock_utc"]}  authority=signal',
@@ -123,31 +125,44 @@ class TerminalView:
             f'下单bar(open/available): {iso(f["bar_open_ms"])} / {iso(f["bar_available_ms"])}  price_seq={f["price_sequence"]}',
             f'账本起始bar: {iso(book["start_bar_open_ms"])}  已计算bar: {iso(book["last_processed_bar_open_ms"])}  revision={book["revision"]}',
             '-' * 112,
-            f'信号应持仓({len(positions)}; trade实际仓位上限={cfg.SLOTS}): {compact_orders(positions, self.view.max_orders_display)}',
+            f'信号应持仓({len(positions)}; trade实际仓位上限={cap}): {compact_orders(positions, self.view.max_orders_display)}',
             f'信号累计收益(已实现): {book["cumulative_pnl"]:+.6f}  信号当前收益(浮盈): {book["current_unrealized_pnl"]:+.6f}',
             f'信号总收益: {book["total_pnl"]:+.6f} ({book["return_pct"]:+.4f}%)  信号已实现余额: {book["realized_balance"]:.6f}',
-            f'compound_equity={book["realized_balance"]:.6f}  next_order_target_503020={book["notional_per_order"]:.6f}',
+            (f'compound_equity={book["equity"]:.6f}  NEW/配对BASE请求50%={book["notional_per_order"]:.6f}  gross_cap=1.6x' if dual else
+             f'compound_equity={book["realized_balance"]:.6f}  next_order_target_503020={book["notional_per_order"]:.6f}'),
             f'信号应挂单({len(desired)}): {compact_orders(desired, self.view.max_orders_display)}',
             '-' * 112,
-            f'本bar挂撤计划: candidates={stats["candidates"]} near_place={stats["near_place_candidates"]} '
+            (f'本bar候选发布: candidates={stats["candidates"]} 发布={stats["place"]} 保留={stats["keep"]} 撤回={stats["cancel"]}（不是实际下单数）' if dual else
+             f'本bar挂撤计划: candidates={stats["candidates"]} near_place={stats["near_place_candidates"]} '
             f'place={stats["place"]} keep={stats["keep"]} cancel={stats["cancel"]} '
-            f'below_limit={stats["touched_limit"]} stale_price={stats["stale_price_symbols"]}',
-            f'本bar订单归因: entry_confirmed={stats.get("entry_confirmed", 0)} '
+            f'below_limit={stats["touched_limit"]} stale_price={stats["stale_price_symbols"]}'),
+            ('本bar挂单/未成交归因由Trade精确委托与成交回报展示；Signal候选发布不代表已发单。' if dual else
+             f'本bar订单归因: entry_confirmed={stats.get("entry_confirmed", 0)} '
             f'expire={stats.get("expire", 0)} withdraw={stats.get("withdraw", 0)} '
-            f'pending_confirmation={stats.get("pending_confirmation", 0)}',
+            f'pending_confirmation={stats.get("pending_confirmation", 0)}'),
             f'本bar信号入/退出: entry={stats.get("signal_entries", 0)} exit={stats.get("signal_exits", 0)}  '
-            f'累计信号入/退出: {book["total_entries"]}/{book["total_exits"]}  pending_limit=unlimited  signal_position_cap={cfg.SLOTS}  trade_position_cap={cfg.SLOTS}',
-            f'累计挂撤计划: place={f["total_place"]} cancel={f["total_cancel"]} '
+            f'累计信号入/退出: {book["total_entries"]}/{book["total_exits"]}  pending_limit=unlimited  signal_position_cap={cap}  trade_position_cap={cap}',
+            (f'累计候选发布: 发布={f["total_place"]} 撤回={f["total_cancel"]} bars={f["total_bars"]}' if dual else
+             f'累计挂撤计划: place={f["total_place"]} cancel={f["total_cancel"]} '
             f'entry_confirmed={f.get("total_entry_confirmed", 0)} expire={f.get("total_expire", 0)} '
             f'withdraw={f.get("total_withdraw", 0)} bars={f["total_bars"]} '
-            f'price_updates={f["total_price_updates"]} evaluations={f["total_evaluations"]}',
-            f'挂单策略: signal发布≤{100 * cfg.SIGNAL_DISCOVERY_GAP:g}%候选；trade不足5单准入≤{100 * cfg.BOOTSTRAP_PLACE_GAP:g}%，'
+            f'price_updates={f["total_price_updates"]} evaluations={f["total_evaluations"]}'),
+            ('挂单策略: NEW偏移2.5% / BASE偏移3%；同币双腿batch、独立CID；4槽包含挂单和撤单预留；NEW准入1.85%，配对BASE沿用同一范围。' if dual else
+             f'挂单策略: signal发布≤{100 * cfg.SIGNAL_DISCOVERY_GAP:g}%候选；trade不足5单准入≤{100 * cfg.BOOTSTRAP_PLACE_GAP:g}%，'
             f'第6～8单准入≤{100 * cfg.FILL_PLACE_GAP:g}%；trade任意单数更近≥{100 * cfg.SWITCH_TOLERANCE:g}个百分点优先换旧；'
             f'≥5单更近≥{100 * cfg.CROWDED_SWITCH_TOLERANCE:g}个百分点；替换不受分档限制；'
             f'先确认撤旧再挂新；trade普通单距离>{100 * cfg.CANCEL_GAP:g}%自动撤单；'
-            'entry_confirmed=已发计划确认信号入仓；expire=到期未入仓；withdraw=数据/状态异常等撤回；pending_confirmation=等待完成bar。',
+            'entry_confirmed=已发计划确认信号入仓；expire=到期未入仓；withdraw=数据/状态异常等撤回；pending_confirmation=等待完成bar。'),
         ]
         qv = book.get('qv') or {}
+        if dual:
+            warmup = f.get('dual_warmup') or {}
+            lines.append(f'QV阈值: NEW q08={warmup.get("new", "等待数据")} BASE q20={warmup.get("base", "等待数据")} '
+                         f'月份={warmup.get("month", "-")} 训练月={warmup.get("train_months", 0)} '
+                         f'截至={warmup.get("trained_through", "-")}  dvol20≤1.5%')
+            lines.append(f'入场基准={f.get("price_reference")} warmup={f.get("warmup_file")}')
+            if f.get('warmup_error'):
+                lines.append('warmup未就绪: '+str(f['warmup_error']))
         if qv:
             threshold = qv.get('threshold')
             shown = f'{threshold:.2f}' if threshold is not None else '等待历史数据'
@@ -163,9 +178,11 @@ class TerminalView:
         recent = f.get('recent_decisions', ())[-self.view.max_orders_display:]
         if recent:
             lines.append('最近信号动作: ' + ', '.join(recent))
-        lines.append('以上收益按三仓50/30/20信号模型计算，不是交易所成交或账户收益。')
+        lines.append('以上收益按四腿dual_final信号模型计算，不是交易所成交或账户收益。' if dual else
+                     '以上收益按三仓50/30/20信号模型计算，不是交易所成交或账户收益。')
         lines.append('实际持仓数量由trade控制；执行反馈不反向决定信号。')
-        lines.append('信号只读本地行情；以前根close预设限价、完成3m确认应持仓，发布 schema=1 / contract=2。')
+        lines.append('退出规则: NEW止盈4%、完成bar high跟踪6%、最长6根；BASE下一根退出；25%硬止损。schema=1 / contract=3。' if dual else
+                     '信号只读本地行情；以前根close预设限价、完成3m确认应持仓，发布 schema=1 / contract=2。')
         lines.append('-' * 112)
         lines.append(f.get('nearest_candidates_line', '最近3候选:\n  尚未计算价格距离'))
         lines.append('-' * 112)

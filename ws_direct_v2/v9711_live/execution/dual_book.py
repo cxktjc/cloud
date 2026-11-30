@@ -87,9 +87,7 @@ class DualBook:
         """Full preflight quantity and minimum uplift must fit before any send."""
         symbol, leg, bar_ms = candidate['symbol'], candidate['strategy_leg'], int(candidate['order_bar_open_ms'])
         state = self.ledger.state
-        if (symbol in state.get('forced_close_cleanup', {})
-                or symbol in state.get('dual_external_flat_seen', {})
-                or any(r['symbol'] == symbol for r in state.get('dual_retired_closes', {}).values())
+        if (symbol in state.get('dual_external_flat_seen', {})
                 or time.time() < float(state.get('reopen_until_epoch', {}).get(symbol) or 0)):
             return None
         occupied = self.occupied()

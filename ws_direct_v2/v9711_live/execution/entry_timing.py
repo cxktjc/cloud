@@ -6,7 +6,7 @@ import time
 import math
 from collections import OrderedDict, deque
 
-_ERROR_FIELDS = ('symbol', 'client_order_id', 'signal_follow', 'submit_error_category',
+_ERROR_FIELDS = ('symbol', 'strategy_leg', 'client_order_id', 'signal_follow', 'submit_error_category',
                  'submit_error_reason', 'submit_error_code', 'submit_error', 'submit_error_epoch_ms')
 
 
@@ -40,6 +40,7 @@ class EntryTimings:
             if cid in self._rows:
                 return
             self._rows[cid] = dict(context, symbol=symbol, client_order_id=cid,
+                **({'strategy_leg': row['strategy_leg']} if row.get('strategy_leg') else {}),
                 signal_session_id=str(session_id or ''), position_id=str(row.get('position_id') or ''),
                 order_bar_open_ms=int(row.get('order_bar_open_ms') or 0))
             key = (symbol, int(row.get('order_bar_open_ms') or 0), str(session_id or ''))
@@ -162,7 +163,8 @@ class EntryTimings:
         key = (entry['symbol'], entry['entry_bar_open_ms'], entry['signal_session_id'])
         return [self._rows[cid] for cid in self._plans.get(key, ())
                 if (not self._rows[cid]['position_id'] or not entry['position_id']
-                    or self._rows[cid]['position_id'] == entry['position_id'])]
+                    or self._rows[cid]['position_id'] == entry['position_id'])
+                and (not entry.get('strategy_leg') or self._rows[cid].get('strategy_leg') == entry['strategy_leg'])]
 
     def attempts_for(self, entry):
         with self._lock:
@@ -185,7 +187,9 @@ class EntryTimings:
                             latest_executed_qty=latest.get('executed_qty'),
                             last_error={k: error[k] for k in _ERROR_FIELDS if k in error})
             return dict(registered=len(matches), sent=sum('_send_ns' in row for row in matches),
-                        last_skip=self._skips.get((*key, entry['position_id'])) or self._skips.get((*key, '')),
+                        last_skip=self._skips.get((*key, entry['position_id'], entry.get('strategy_leg')))
+                            or self._skips.get((*key, '', entry.get('strategy_leg')))
+                            or self._skips.get((*key, entry['position_id'])) or self._skips.get((*key, '')),
                         latest=self._public(matches[-1]) if matches else {},
                         last_error={k: latest_error[k] for k in _ERROR_FIELDS if k in latest_error}
                         if latest_error else {},
@@ -213,6 +217,8 @@ class EntryTimings:
         key = symbol, bar, session, str(row.get('position_id') or '')
         if not all(key[:3]):
             return
+        if row.get('strategy_leg'):
+            key = (*key, row['strategy_leg'])
         with self._lock:
             if self._skips.get(key) == reason:
                 return

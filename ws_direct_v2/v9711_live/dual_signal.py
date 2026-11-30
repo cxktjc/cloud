@@ -11,8 +11,9 @@ from .contracts import atomic_write_json
 from .dual_features import DualWarmup, completed_features, DVOL_CAP
 from .dual_model import DualModel, OFFSETS, MODEL
 from .local_poll import CachedJsonFile, LocalChangePoller, probe_sleep
-from .market_data import BarStore, StatusReader
-from .dual_view import DualView
+from .market_data import BarStore, StatusReader, PriceReader
+from .terminal_view import TerminalView
+from .dual_presentation import signal_fields, model_trade_rows
 
 LOG = logging.getLogger('v9711.dual.signal')
 EXECUTION_MODE = 'ws_direct_dual_final_v1'
@@ -68,7 +69,11 @@ class DualSignal:
         self._next_repair = 0.
         self.error = ''
         self._last_risk_bar = None
-        self.view = DualView('SIGNAL')
+        self.view = TerminalView()
+        self._display_prices = PriceReader(cfg.PRICE_FILE)
+        self._next_display = 0.
+        self._display_plans = set()
+        self._display_totals = {}
 
     def _open_prices(self, bar_ms):
         data = self.opens.read()
@@ -90,6 +95,7 @@ class DualSignal:
         status = self.status_reader.read()
         bar_ms = 0
         ready = False
+        threshold = None
         if (status is not None and status.open_time_ms+cfg.BAR_MS <= (now+5)*1000
                 and (now*1000-status.open_time_ms) <= 2*cfg.BAR_MS+cfg.STATUS_GRACE_SECONDS*1000):
             bar_ms = status.open_time_ms+cfg.BAR_MS
@@ -119,8 +125,9 @@ class DualSignal:
                         self.warmup.for_bar(target), price_reference=self.price_reference, opens=opens)
                     self.book.advance_bar(target, rows, candidates,
                         entry_ready=target >= self.book.state['dual_effective_bar_open_ms'])
+                threshold = self.warmup.for_bar(bar_ms)
                 templates, reason = build_dual_candidates(self.store.bars, self.symbols, bar_ms,
-                    self.warmup.for_bar(bar_ms), price_reference=self.price_reference,
+                    threshold, price_reference=self.price_reference,
                     opens=self._open_prices(bar_ms))
                 self._repair_needed = completed_features(self.store.bars, self.symbols, bar_ms) is None
                 if self.price_reference == 'bar_open' and not self._open_prices(bar_ms):
@@ -132,11 +139,12 @@ class DualSignal:
                 self._repair_needed = 'missing held-symbol bar' in reason
                 LOG.warning('dual signal suspended new entries: %s', reason)
         self.error = reason if not ready else ''
-        portfolio = self.book.snapshot()
+        portfolio = dict(self.book.snapshot(), recent_trades=model_trade_rows(self.book.state['recent_trades']))
         payload = dict(schema_version=1, contract_version=3, execution_mode=EXECUTION_MODE,
             strategy_version=cfg.DUAL_VERSION, state_authority='signal',
             signal_ready=ready, readiness_reason=reason,
             warmup_error=self.warmup.error, warmup_file=str(self.warmup.path),
+            dual_warmup=asdict(threshold) if threshold is not None else None,
             price_reference=self.price_reference, generated_at_epoch=now,
             expires_at_epoch=now+cfg.DESIRED_TTL_SECONDS, bar_open_ms=bar_ms,
             signal_session_id=portfolio['session_id'], signal_revision=portfolio['revision'],
@@ -147,9 +155,16 @@ class DualSignal:
                 dvol20_cap=.015, stop_loss=.25, new_tp=.04, new_trail=.06,
                 new_max_bars=6, base_exit_bars=1))
         atomic_write_json(cfg.DESIRED_FILE, payload)
-        self.view.render(force=self.once, updated_at_epoch=now, readiness=reason,
-            positions=portfolio['positions'], realized_balance=portfolio['realized_balance'],
-            equity=portfolio['equity'], warmup_error=self.warmup.error)
+        if self.once or now >= self._next_display:
+            snapshot = self._display_prices.read()
+            prices = ({s:r.price for s,r in snapshot.prices.items()}
+                      if snapshot is not None and self._display_prices.last_read_healthy else {})
+            fields = signal_fields(payload,self.book.state,prices,
+                price_sequence=snapshot.sequence if snapshot is not None else -1,
+                previous_plans=self._display_plans,totals=self._display_totals)
+            self.view.render(force=self.once,**fields)
+            self._display_plans = {r['plan_key'] for r in payload['candidate_templates']}
+            self._next_display = now+cfg.SignalViewConfig().min_refresh_seconds
         return payload
 
     def run(self):
