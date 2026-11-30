@@ -372,13 +372,15 @@ class DirectAdmissionTests(unittest.TestCase):
         self.assertEqual(self.trade.tracked['TESTUSDT']['notional'], 10.5)
         self.assertFalse(self.trade.tracked['TESTUSDT'].get('cancel_requested'))
 
-    def test_manual_import_mode_sizes_new_maintenance_orders_from_trade(self):
+    def test_manual_import_mode_waits_for_ws_then_sizes_from_trade(self):
         self.trade.ledger.state.update(capital_mode='trade_owned_after_manual_signal_sync',
                                        realized_balance=24.)
         self.trade.market.update('TESTUSDT', '.01730', int(time.time()*1000))
         self.trade.market.decide(self.trade.market.events.get_nowait(), lambda event: None)
         with patch.object(self.trade.view, 'render'):
             self.trade.step()
+        self.assertNotIn('TESTUSDT', self.trade.tracked)
+        self.event()
         self.assertEqual(self.trade.tracked['TESTUSDT']['notional'], 12.)
 
     def test_trade_baseline_feedback_and_comparison_survive_signal_balance_changes(self):

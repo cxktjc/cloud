@@ -453,9 +453,9 @@ class ExchangeClient(BatchEntryMixin):
     def _broker_call(self, method: str, *args: Any, before_send: Any = None,
                      ws_only: bool = False, **kwargs: Any) -> Any:
         if self.network_io is not None and not self.network_io.in_worker():
-            if method not in {'get_order', 'get_order_by_client_order_id'}:
+            if method not in {'get_order', 'get_order_by_client_order_id', 'get_open_orders'}:
                 raise RuntimeError('mutating broker I/O must be scheduled by the owner loop')
-            key = ('query', method, str(args[0]), str(args[1]))
+            key = ('query', method, *(str(arg) for arg in args))
             return self.network_io.poll(key,
                 lambda: self._broker_call(method, *args, before_send=before_send,
                                           ws_only=ws_only, **kwargs), priority=5)
@@ -843,6 +843,63 @@ class ExchangeClient(BatchEntryMixin):
                       _finite(pos.get('close_deadline_epoch')))
         return due if 0 < due <= now else None
 
+    @staticmethod
+    def _retired_close_candidate(ledger, symbol, client_order_id):
+        """An externally settled position's orphan CLOSE, never an active close."""
+        cleanup = ledger.state.get('forced_close_cleanup', {}).get(symbol) or {}
+        intent = ledger.intents.get('c:' + client_order_id) or {}
+        return (cleanup.get('client_order_id') == client_order_id
+                and cleanup.get('reason') in ('confirmed_manual_flat', 'confirmed_forced_flat')
+                and intent.get('kind') == 'close' and intent.get('symbol') == symbol
+                and symbol not in ledger.state['owned_positions']
+                and symbol not in ledger.state['tracked_orders'])
+
+    def _verify_retired_close_inactive(self, ledger, *, symbol, client_order_id, order_id, state, now):
+        """Confirm inactivity, not a fill: repeated -2013 + open orders + fresh local barrier."""
+        if now < state.get('retired_verify_retry_epoch', 0):
+            return None, False
+        try:
+            barrier = state.get('retired_open_orders_barrier_ns')
+            if barrier is None:
+                rows = self._broker_call('get_open_orders', symbol)
+                if not isinstance(rows, list) or any(not isinstance(row, Mapping)
+                        or str(row.get('symbol') or '').upper() != symbol
+                        or not row.get('orderId') or not row.get('clientOrderId') for row in rows):
+                    raise RuntimeError('invalid open-order evidence; orphan retained')
+                for row in rows:
+                    if (str(row['clientOrderId']) == client_order_id
+                            or order_id not in (None, '', 0, '0') and str(row['orderId']) == str(order_id)):
+                        if not matches_order_identity(row, symbol=symbol,
+                                client_order_id=client_order_id, order_id=order_id):
+                            raise RuntimeError('conflicting orphan identity; retained')
+                        state.pop('retired_negative_count', None)
+                        return dict(row), True  # Exact live order must still be canceled.
+                barrier = state['retired_open_orders_barrier_ns'] = time.perf_counter_ns()
+            self.stream.health()
+            lookup = getattr(type(self.stream), 'lookup_order_after', None)
+            latest = (self.stream.lookup_order_after(after_ns=barrier, symbol=symbol,
+                       order_id=order_id, client_order_id=client_order_id) if callable(lookup)
+                      else self.stream.lookup_order(symbol=symbol, order_id=order_id,
+                                                    client_order_id=client_order_id))
+            if latest:
+                if not matches_order_identity(latest, symbol=symbol,
+                        client_order_id=client_order_id, order_id=order_id):
+                    raise RuntimeError('conflicting local orphan evidence; retained')
+                state.pop('retired_open_orders_barrier_ns', None)
+                state.pop('retired_negative_count', None)
+                return dict(latest), True
+            if not self._retired_close_candidate(ledger, symbol, client_order_id):
+                return None, False
+            return dict(_retired_close_inactive=True, symbol=symbol,
+                        clientOrderId=client_order_id, verified_epoch=now), True
+        except (NetworkPending, StreamUnavailable):
+            return None, False
+        except Exception as exc:
+            state['retired_verify_retry_epoch'] = now + ORDER_QUERY_MAX_RETRY_SECONDS
+            LOG.warning('retired close inactivity verification failed symbol=%s id=%s err=%s; retained',
+                        symbol, client_order_id, exc)
+            return None, False
+
     def query_exact_order(self, ledger: OwnershipLedger, *, symbol: str,
                           order_id: Any = None, client_order_id: str = '',
                           now: float | None = None) -> tuple[dict[str, Any] | None, bool]:
@@ -902,6 +959,10 @@ class ExchangeClient(BatchEntryMixin):
             # Queued is not submitted. Do NOT query a negative remote response
             # and free this identity before the original worker has sent it.
             return (payload, True) if payload else (None, False)
+        retired = self._retired_close_candidate(ledger, symbol, client_order_id)
+        if retired and state and state.get('retired_negative_count', 0) >= ORDER_ABSENCE_CONFIRMATIONS:
+            return self._verify_retired_close_inactive(ledger, symbol=symbol,
+                client_order_id=client_order_id, order_id=order_id, state=state, now=now)
         if state and state.get('absence_check_after_ns'):
             # The read-only account worker must observe the database AFTER the
             # final negative exchange reply. A cached None is never enough.
@@ -1003,6 +1064,14 @@ class ExchangeClient(BatchEntryMixin):
             return (payload, True) if payload else (None, False)
         except Exception as exc:
             code = str(getattr(exc, 'code', ''))
+            if retired and code == '-2013':
+                previous = state.get('retired_negative_epoch')
+                if previous is None or now - previous >= ORDER_QUERY_RETRY_SECONDS:
+                    state['retired_negative_count'] = state.get('retired_negative_count', 0) + 1
+                    state['retired_negative_epoch'] = now
+            else:
+                state.pop('retired_negative_count', None)
+                state.pop('retired_open_orders_barrier_ns', None)
             can_confirm = code == '-2013' and self._can_confirm_unacknowledged_absence(
                 ledger, symbol=symbol, client_order_id=client_order_id,
                 order_id=order_id, now=now)

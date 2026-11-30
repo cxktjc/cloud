@@ -933,6 +933,7 @@ class LiveTrade(ManualCloseMixin, ForcedCloseMixin, PendingRotationMixin, CloseL
             'reopen_until_epoch': dict(self.ledger.state['reopen_until_epoch']),
             'forced_close_history': dict(self.ledger.state.get('forced_close_history', {})),
             'forced_close_cleanup': dict(self.ledger.state.get('forced_close_cleanup', {})),
+            'forced_close_cleanup_history': dict(self.ledger.state.get('forced_close_cleanup_history', {})),
             'entry_diagnostics': getattr(self, '_entry_diagnostics', {}),
             'stream_health': dict(stream_health),
             'network_io': self._network_io.health() if self._network_io else {'enabled': False},

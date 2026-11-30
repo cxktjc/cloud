@@ -90,7 +90,7 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
         self._deferred_presentations = 0
         self._previous_switch_interval = None
         self._live_switch_interval = None
-        self._runtime_source = dict(build='20261126-event-only-ordinary-entry-v5', source=str(Path(__file__).resolve()),
+        self._runtime_source = dict(build='20261130-retired-close-feedback-v6', source=str(Path(__file__).resolve()),
                                     source_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12])
         super().__init__(**kwargs)
         self.market.request_activity = self.market.book.request_activity = self.client.request_activity
@@ -275,14 +275,15 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
     def _presentation_due(self):
         # Presentation is optional work, not exact accounting or close timers.
         # Give a burst a chance to drain before another full feedback scan;
-        # continuous load still receives at least one update per second.
+        # Display/feedback is read-only. Limit even an empty market queue to
+        # one expensive snapshot per display interval; safety maintenance,
+        # signal publication, exact reconciliation and closes still run.
         if self._shortlist_maintenance:
             self._deferred_presentations += 1
             return False
         now = time.monotonic()
-        if (not self.once and self.market.events.qsize() > 32
-                and self._last_presentation_mono is not None
-                and now-self._last_presentation_mono < 1.):
+        if (not self.once and self._last_presentation_mono is not None
+                and now-self._last_presentation_mono < max(1., cfg.TradeViewConfig().min_refresh_seconds)):
             self._deferred_presentations += 1
             return False
         self._last_presentation_mono = now
@@ -299,7 +300,7 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
             if (self._maintenance_mark is not None and not self._fast_tick and self._network_io is not None
                     and not self.once and status == 'valid' and snapshot.get('signal_ready')
                     and self._last_presentation_mono is not None
-                    and time.monotonic()-self._last_presentation_mono < 1):
+                    and time.monotonic()-self._last_presentation_mono < max(1., cfg.TradeViewConfig().min_refresh_seconds)):
                 # Keep the exact reconciliation/exit cadence. Between full
                 # universe audits, use the same ranked shortlist as WS admission.
                 previous_symbols = self._active_price_symbols
@@ -366,7 +367,12 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
         snapshot = dict(snapshot)
         snapshot['desired'] = [self._entry_sizing_row(row)
                                for row in snapshot.get('desired', []) if isinstance(row, dict)]
+        previous_ws_diagnostics = getattr(self, '_entry_diagnostics', {}).get('ws_direct')
         result = super()._execute_entries(snapshot, status, **kwargs)
+        if previous_ws_diagnostics is not None:
+            # Plan diagnostics refresh at maintenance speed; the last detached
+            # WS snapshot remains valid display context until the next render.
+            self._entry_diagnostics['ws_direct'] = previous_ws_diagnostics
         self._entry_diagnostics['template_total'] = len(self._templates)
         symbols = {s for s, row in self.tracked.items()
                    if not self._fast_tick or self._network_io is None or not row.get('cancel_requested')}
@@ -801,28 +807,34 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
     def write_feedback(self, **kwargs):
         self._maintenance_checkpoint('pre_feedback')
         # Exposed in the persistent diagnostics snapshot, not printed per tick.
-        self._entry_diagnostics = dict(getattr(self, '_entry_diagnostics', {}),
-                                       ws_direct=self.market.metrics())
-        self._entry_diagnostics['ws_direct']['skipped_far_events'] = self._skipped_far_events
-        self._entry_diagnostics['ws_direct']['skipped_noncompetitive_events'] = self._skipped_noncompetitive_events
-        self._entry_diagnostics['ws_direct']['deferred_presentations'] = self._deferred_presentations
-        self._entry_diagnostics['ws_direct']['owner_work'] = self._owner_work.snapshot()
-        self._entry_diagnostics['ws_direct']['quote_routes'] = dict(self._quote_routes)
-        self._entry_diagnostics['ws_direct']['runtime'] = self._runtime_source
-        self._entry_diagnostics['ws_direct']['entry_latency'] = self.session_entries.timings.summary()
-        self._entry_diagnostics['ws_direct']['request_activity'] = self.client.request_activity.snapshot(
+        diagnostics = self.market.metrics()
+        self._maintenance_checkpoint('feedback_market')
+        self._maintenance_admission_turn()
+        diagnostics['skipped_far_events'] = self._skipped_far_events
+        diagnostics['skipped_noncompetitive_events'] = self._skipped_noncompetitive_events
+        diagnostics['deferred_presentations'] = self._deferred_presentations
+        diagnostics['owner_work'] = self._owner_work.snapshot()
+        diagnostics['quote_routes'] = dict(self._quote_routes)
+        diagnostics['runtime'] = self._runtime_source
+        diagnostics['entry_latency'] = self.session_entries.timings.summary()
+        self._maintenance_checkpoint('feedback_timings')
+        self._maintenance_admission_turn()
+        diagnostics['request_activity'] = self.client.request_activity.snapshot(
             queue_peaks=self.market.events.bar_peaks(), market_load=self.market.diagnostics_bar_load())
+        self._maintenance_checkpoint('feedback_requests')
+        self._maintenance_admission_turn()
         if self.ledger._background is not None:
-            self._entry_diagnostics['ws_direct']['durability_writer'] = self.ledger._background.health()
-            self._entry_diagnostics['ws_direct']['durability_writer']['gil_switch_ms'] = sys.getswitchinterval()*1000
+            diagnostics['durability_writer'] = self.ledger._background.health()
+            diagnostics['durability_writer']['gil_switch_ms'] = sys.getswitchinterval()*1000
         if self._account_reader is not None:
-            self._entry_diagnostics['ws_direct']['account_reader'] = self._account_reader.diagnostics()
-        self._entry_diagnostics['ws_direct']['feedback_writer'] = (
+            diagnostics['account_reader'] = self._account_reader.diagnostics()
+        diagnostics['feedback_writer'] = (
             self._feedback_writer.health() if self._feedback_writer is not None else {'enabled': False})
+        self._entry_diagnostics = dict(self._entry_diagnostics, ws_direct=diagnostics)
         try:
             super().write_feedback(**kwargs)
         finally:
-            self._maintenance_checkpoint('feedback')
+            self._maintenance_checkpoint('feedback_snapshot')
 
     def _service_pending_quotes(self, *, limit=32, budget_seconds=.002):
         """Give queued entry opportunities a bounded turn before maintenance."""

@@ -119,11 +119,18 @@ class ForcedCloseMixin:
             if not known:
                 continue  # keep only the orphan intent, never recreate a position
             status = str((result or {}).get('status') or '').upper()
-            if result is None or status in {'FILLED', 'CANCELED', 'CANCELLED', 'EXPIRED',
+            inactive = bool((result or {}).get('_retired_close_inactive'))
+            if inactive or result is None or status in {'FILLED', 'CANCELED', 'CANCELLED', 'EXPIRED',
                                            'EXPIRED_IN_MATCH', 'REJECTED'}:
+                self.ledger.state.setdefault('forced_close_cleanup_history', {})[cid] = dict(
+                    row, resolved_epoch=now, resolution=('confirmed_inactive_after_external_flat'
+                    if inactive else 'exact_terminal'), terminal_status=status or None)
                 cleanup.pop(symbol, None)
                 self.ledger.save()
                 self.ledger.forget(symbol=symbol, client_order_id=cid, order_id=row.get('order_id'))
+                self.client._order_queries.pop('c:' + cid, None)
+                LOG.info('retired close cleanup resolved symbol=%s id=%s resolution=%s; no fill/PnL inferred',
+                         symbol, cid, 'inactive' if inactive else status)
                 continue
             def complete(value, error, symbol=symbol, cid=cid):
                 current = self.ledger.state.get('forced_close_cleanup', {}).get(symbol)

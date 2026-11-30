@@ -147,13 +147,13 @@ class QuoteEvidenceTests(unittest.TestCase):
         self.assertEqual(entries['N0USDT'], 1.018)
         self.assertEqual(self.market.prices(['N0USDT'])['N0USDT'], 1.01)
 
-    def test_unchanged_book_refresh_can_recover_without_price_change_or_new_queue_event(self):
+    def test_unchanged_book_refresh_wakes_rejected_entry_without_price_change(self):
         self.process_bid(1.018, 1)
         self.market.reject_entry_quotes('N0USDT')
         self.assertIsNone(self.market.entry_quote('N0USDT')['selected'])
         size = self.market.events.qsize()
         self.market.update_book('N0USDT', '1.018', '5', int(self.case.case.now*1000), 2)
-        self.assertEqual(self.market.events.qsize(), size)
+        self.assertEqual(self.market.events.qsize(), size+1)
         self.assertEqual(self.market.entry_quote('N0USDT')['selected'], 1.018)
 
     def test_other_symbols_keep_admission_and_repeated_cutoff_cannot_move_backwards(self):

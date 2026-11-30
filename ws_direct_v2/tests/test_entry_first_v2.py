@@ -52,12 +52,13 @@ class EntryFirstTests(unittest.TestCase):
             self.assertTrue(self.trade._presentation_due())
             self.assertFalse(self.trade._presentation_due())
         with patch.object(self.trade.market.events, 'qsize', return_value=100), \
-                patch('time.monotonic', return_value=101):
+                patch('time.monotonic', return_value=103):
             self.assertTrue(self.trade._presentation_due())
         self.assertEqual(self.trade._deferred_presentations, 1)
 
     def test_presentation_deferral_keeps_entries_close_checks_and_durable_state(self):
         self.plans(1)
+        self.event('N0USDT', 1.01)  # Ordinary admission requires a WS event (v5).
         with patch.object(self.trade, '_presentation_due', return_value=False), \
                 patch.object(self.trade, '_comparison', side_effect=AssertionError('presentation delayed')), \
                 patch.object(self.trade, '_timed_exits', wraps=self.trade._timed_exits) as closes, \

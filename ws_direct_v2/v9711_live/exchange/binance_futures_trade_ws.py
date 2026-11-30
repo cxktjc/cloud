@@ -510,7 +510,9 @@ class BinanceFuturesTradeWS(TradeWSLifecycle):
     async def get_open_orders(self, symbol: str | None = None) -> list[dict[str, Any]]:
         params = {"symbol": symbol.upper()} if symbol else {}
         result = await self._call("openOrders.status", params)
-        return result if isinstance(result, list) else []
+        if not isinstance(result, list):
+            raise RuntimeError('openOrders.status returned a non-list response')
+        return result
 
     async def start_user_data_stream(self) -> str:
         result = await self._call_api_key_only("userDataStream.start", {})
