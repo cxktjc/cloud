@@ -1,0 +1,11 @@
+[Unit]
+Description=Rotate MySQL binary log and purge files older than one day
+After=mysql.service
+
+[Service]
+Type=oneshot
+User=root
+# Uses the existing local root socket authentication/client configuration.
+# Do not put a database password on the command line or in this unit.
+ExecStart=/usr/bin/mysql --protocol=socket --user=root --batch "--execute=FLUSH BINARY LOGS; PURGE BINARY LOGS BEFORE (NOW() - INTERVAL 1 DAY);"
+TimeoutStartSec=300

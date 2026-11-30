@@ -90,7 +90,7 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
         self._deferred_presentations = 0
         self._previous_switch_interval = None
         self._live_switch_interval = None
-        self._runtime_source = dict(build='20261130-retired-close-feedback-v6', source=str(Path(__file__).resolve()),
+        self._runtime_source = dict(build='20261130-cleanup-query-lifecycle-v7', source=str(Path(__file__).resolve()),
                                     source_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12])
         super().__init__(**kwargs)
         self.market.request_activity = self.market.book.request_activity = self.client.request_activity
@@ -708,7 +708,10 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
     def _collect_distinct_candidates(self, tick):
         if self._network_io is None:
             return
-        excluded = set(self._eligible) | set(self.tracked) | set(self.positions) | self._queue_targets | {tick.symbol}
+        # Ranked but unowned symbols are still candidates. Their fresh queued
+        # crossing must keep its own receipt/trigger when this plan admits it.
+        # Owned/target updates stay in their normal turns for reconciliation.
+        excluded = set(self.tracked) | set(self.positions) | self._queue_targets | {tick.symbol}
         for _ in range(cfg.MAX_PENDING_ORDERS-1):
             candidate = self.market.events.take_distinct_candidate(excluded)
             if candidate is None:

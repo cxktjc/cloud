@@ -7,7 +7,7 @@ from tests import test_forced_close as fixtures
 from v9711_live.execution.client import ExchangeClient
 from v9711_live.execution.stream import StreamUnavailable
 from v9711_live.execution.ws_direct import DirectTrade
-from v9711_live.execution.nonblocking_io import NetworkIO
+from v9711_live.execution.nonblocking_io import NetworkIO, NetworkPending
 
 
 class NotFound(Exception):
@@ -113,17 +113,43 @@ class RetiredCloseTests(unittest.TestCase):
         broker = self.wire.side_effect
         client._broker_call = ExchangeClient._broker_call.__get__(client)
         client._worker_transport = Mock(return_value=Mock(_broker_call=broker))
-        io = client.network_io = NetworkIO(workers=1)
+        io = self.trade._network_io = client.network_io = NetworkIO(workers=1)
         try:
             for index in range(30):
                 self.trade._cleanup_forced_close_orders(now=self.now+index*6)
                 if 'BULLAUSDT' not in self.trade.ledger.state['forced_close_cleanup']:
                     break
                 time.sleep(.005)
+                self.trade._drain_network()
             self.assertNotIn('BULLAUSDT', self.trade.ledger.state['forced_close_cleanup'])
+            self.assertEqual(self.methods, ['get_order_by_client_order_id']*2 + ['get_open_orders'])
         finally:
             io.shutdown()
+            self.trade._network_io = None
             client.network_io = None
+
+    def test_cleanup_queries_live_only_as_long_as_the_orphan_identity(self):
+        self.retire()
+        row = self.trade.ledger.state['forced_close_cleanup']['BULLAUSDT']
+        row['order_id'] = '123'
+        io = self.trade._network_io = NetworkIO(workers=1)
+        keys = [('query', 'get_order_by_client_order_id', 'BULLAUSDT', self.cid),
+                ('query', 'get_order', 'BULLAUSDT', '123'),
+                ('query', 'get_open_orders', 'BULLAUSDT')]
+        obsolete = ('query', 'get_open_orders', 'FOREIGN')
+        try:
+            for key in (*keys, obsolete):
+                with self.assertRaises(NetworkPending):
+                    io.poll(key, lambda: [])
+            self.trade._drain_network()
+            self.assertEqual(io._query_keys, set(keys))
+            self.trade.ledger.state['forced_close_cleanup'].clear()
+            self.trade._drain_network()
+            self.assertFalse(io._query_keys)
+            self.assertFalse(any(io.contains(key) for key in (*keys, obsolete)))
+        finally:
+            io.shutdown()
+            self.trade._network_io = None
 
 
 class PresentationTests(unittest.TestCase):

@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily MySQL binary log retention check
+
+[Timer]
+OnCalendar=*-*-* 00:10:00 UTC
+Persistent=true
+Unit=v9711-mysql-binlog-purge.service
+
+[Install]
+WantedBy=timers.target

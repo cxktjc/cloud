@@ -1,7 +1,55 @@
 # Delivery recovery and feedback pacing, 2026-11-30
 
-Build: `20261130-retired-close-feedback-v6`. Code changes are local; no live
+Current build: `20261130-cleanup-query-lifecycle-v7`. Code changes are local; no live
 deployment or database purge was performed by this task.
+
+## Follow-up: full owner-loop recovery and ranked candidates
+
+The v6 async cleanup test did not run the owner's query-pruning step. Adding
+that step reproduced an actual failure: orphan close queries were removed
+because the externally flattened position was intentionally absent from both
+positions and tracked orders. The owner now retains exact CID/OID and per-symbol
+open-order queries while the cleanup identity exists. It prunes them once the
+cleanup retires, and still prunes unrelated queries. The integration regression
+fails before this fix and passes after it.
+
+Already-ranked, unowned candidates were also excluded from the existing
+distinct-event batch. Their fresh ingress could be admitted in the first plan
+while its timing was attributed to another symbol's wake. They now keep their
+own queued crossing and trigger timing in the batch. Owned/target updates,
+repeated symbols, far predecessors and completion wakes retain their ordinary
+queue boundaries. The regression verifies three exact sends, own-symbol trigger
+evidence and the existing real journal-before-send/restart checks.
+
+The full suite now passes **716 tests in 39.943 seconds**. Log:
+`var/validation_v2/20261130_query_batch_full_tests.log`.
+
+Another offline pressure run used the same configuration as the v6 run below.
+All 48 scheduled targets and 35 background orders sent, with zero duplicate IDs,
+missing targets, overflow, discarded or backlog-expired events. All 426371 queued
+quotes were decided. Comparing the two runs is observational; one run per version
+does not isolate scheduler/disk noise or establish a repeatable speedup.
+
+|Metric|v6 run|Follow-up run|
+|---|---:|---:|
+|All sends, worst of scheduled/trigger/quote clocks, P95 ms|48.487|41.648|
+|All sends, same clocks, maximum ms|67.846|57.662|
+|All sends over 20 ms|44|38|
+|Target-only maximum ms|26.069|23.657|
+|All sends / scheduled targets|83 / 48|83 / 48|
+
+**The 20 ms requirement remains unmet.** The follow-up's slowest send had
+38.602 ms queue wait and 16.204 ms journal sync, with 1.234 ms between
+registration and write start. Recent maintenance max was 30.264 ms. No durability,
+entry-gap, quantity, ownership or follow-order rules were relaxed. The result
+does not measure a real Binance connection or Linux server scheduling.
+
+Result: `var/validation_v2/20261130_query_batch_after.json`.
+
+MySQL also has a dedicated read-only inventory and an optional 00:10 UTC daily
+rotation/purge timer, independent of the trade service. See
+`deploy/mysql/README.md` for authentication, installation, verification and the
+one-day retention precondition. These units and SQL have not run on production.
 
 ## Evidence and fixes
 

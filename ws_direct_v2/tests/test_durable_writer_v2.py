@@ -308,10 +308,10 @@ class OwnerDurabilityTests(unittest.TestCase):
         self.addCleanup(context.stop)
         return started
 
-    def prime_distinct_batch(self):
+    def prime_distinct_batch(self, price='1.03'):
         self.case.templates = self.case.templates[:3]
         for symbol in ('N0USDT', 'N1USDT', 'N2USDT'):
-            self.trade.market.update(symbol, '1.03', int(self.case.now*1000))
+            self.trade.market.update(symbol, price, int(self.case.now*1000))
             self.trade.market.decide(self.trade.market.events.get_nowait(), lambda event: None)
         self.case.publish()
         self.trade.desired_snapshot(now=self.case.now)
@@ -348,6 +348,23 @@ class OwnerDurabilityTests(unittest.TestCase):
             self.assertEqual(timing['trigger_price'], .99)
             self.assertAlmostEqual(timing['trigger_gap'], -.01)
         self.assertFalse(self.trade._batch_event_contexts)
+
+    def test_already_ranked_unowned_candidates_keep_their_own_batched_crossing(self):
+        self.prime_distinct_batch('1.017')
+        self.assertTrue({'N0USDT', 'N1USDT', 'N2USDT'} <= self.trade._eligible.keys())
+        self.assertFalse(self.trade.tracked)
+        for symbol in ('N0USDT', 'N1USDT', 'N2USDT'):
+            self.trade.market.update(symbol, '.99', int(self.case.now*1000))
+        first = self.trade.market.events.get_nowait()
+        self.trade.market.decide(first, self.trade.on_tick)
+        self.trade.market.events.task_done()
+        self.wait_done()
+        self.assertEqual(len(self.sent), 3)
+        for cid in self.sent:
+            timing = self.trade.session_entries.timings.order(cid)
+            self.assertEqual(timing['trigger_symbol'], timing['symbol'])
+            self.assertEqual(timing['trigger_price'], .99)
+            self.assertAlmostEqual(timing['trigger_gap'], -.01)
 
     def prime_full_book_replacements(self):
         self.case.event('N0USDT')

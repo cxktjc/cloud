@@ -617,6 +617,18 @@ class NetworkTradeMixin:
                     valid.add(('query', 'get_order_by_client_order_id', symbol, cid))
                 if oid:
                     valid.add(('query', 'get_order', symbol, str(oid)))
+            # Externally flattened positions retain their exact orphan close
+            # identity until cleanup proves it inactive. They are deliberately
+            # absent from positions/tracked, but their pending/results queries
+            # must survive owner turns long enough for cleanup to consume them.
+            for symbol, row in self.ledger.state.get('forced_close_cleanup', {}).items():
+                cid = str(row.get('client_order_id') or '')
+                oid = row.get('order_id')
+                if cid:
+                    valid.add(('query', 'get_order_by_client_order_id', symbol, cid))
+                if oid:
+                    valid.add(('query', 'get_order', symbol, str(oid)))
+                valid.add(('query', 'get_open_orders', symbol))
             self._network_io.prune_queries(valid)
             return completed
         return 0
