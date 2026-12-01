@@ -698,7 +698,10 @@ class TradeTerminalView:
         pacing = io.get('entry_cancel_pacing') or {}
         if dual:
             lines.insert(-1, '入场撤单：当前dual按精确CID异步发送；接单确认后最短保留15s，'
-                         '原bar/腿到期及仓位/敞口风控立即撤；未使用统一1.5s间隔，不阻塞入场/平仓。')
+                         '普通/补挂撤单按绝对相对价差近→远，前笔返回后间隔1.5s；'
+                         f'执行中={", ".join(pacing.get("active", ())) or "(空)"} '
+                         f'排队={len(pacing.get("queued") or [])}；'
+                         '原bar/腿到期及风控/平仓相关撤单立即处理，不阻塞入场/平仓。')
         elif pacing:
             active = ', '.join(pacing.get('active', ())) or '(空)'
             queued = pacing.get('queued') or []

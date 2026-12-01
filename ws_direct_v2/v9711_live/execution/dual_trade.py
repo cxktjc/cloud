@@ -22,7 +22,7 @@ from .dual_book import DualBook, MAX_PENDING_GROUPS, MAX_FOLLOW_ORDERS
 from .dual_follow import DualFollowMixin
 from .dual_diagnostics import pair_diagnostics
 from .reservation_log import ReservationLog
-from .cancel_pacing import ENTRY_CANCEL_MIN_AGE_SECONDS
+from .cancel_pacing import ENTRY_CANCEL_MIN_AGE_SECONDS, ENTRY_CANCEL_INTERVAL_SECONDS
 from .entry_quotes import qualify_quote, QUOTE_FIELDS
 from .order_identity import matches_order_identity
 from .stream import StreamUnavailable
@@ -53,8 +53,9 @@ class DualTrade(DualFollowMixin, DirectTrade):
         self._dual_error = ''
         self._dual_external_barriers = {}
         self._dual_reservation_log = ReservationLog(LOG)
+        self._dual_sync_cancel_after = float('-inf')
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261201-dual-min-rest-log-v10'
+        self._runtime_source['build'] = '20261201-dual-cancel-pacing-v11'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -79,7 +80,9 @@ class DualTrade(DualFollowMixin, DirectTrade):
             return super()._next_exit_wake_delay(now=now)
         times = []
         times.extend(max(float(row.get('cancel_not_before_epoch') or 0),
-                         float(row.get('cancel_retry_after') or 0))
+                         float(row.get('cancel_retry_after') or 0),
+                         now+max(0.,self._dual_sync_cancel_after-time.monotonic())
+                             if self._network_io is None and not row.get('cancel_urgent_reason') else 0.)
                      for cid, row in self.tracked.items() if row.get('cancel_requested')
                      and not (self._network_io is not None and
                               self._network_io.contains(('cancel', row['symbol'], cid))))
@@ -223,6 +226,17 @@ class DualTrade(DualFollowMixin, DirectTrade):
         self.client.entry_gate = gate
         if self._network_io is not None:
             self._network_io.set_entry_gate(gate)
+            self._refresh_entry_cancel_plan(prices=prices)
+
+    def _refresh_entry_cancel_plan(self, *, prices=None):
+        if not self._dual_active:
+            return super()._refresh_entry_cancel_plan()
+        if self._network_io is not None:
+            prices = self._dual_prices() if prices is None else prices
+            # Physical dual CIDs are unique across submissions and restarts.
+            self._network_io.update_entry_cancels({('cancel',row['symbol'],cid): dict(
+                price=prices.get(row['symbol']), limit_price=row['submitted_limit_price'])
+                for cid,row in self.tracked.items() if row.get('cancel_requested')})
 
     def _drain_network(self):
         if not self._dual_active:
@@ -365,8 +379,6 @@ class DualTrade(DualFollowMixin, DirectTrade):
         if row is None:
             return
         key = ('cancel', row['symbol'], cid)
-        if self._network_io is not None and self._network_io.contains(key):
-            return
         now = time.time()
         urgent = reason in ('order_bar_expired', 'signal_follow_due', 'signal_follow_overflow',
             'position_cap_reached', 'actual_gross_cap_reached', 'close_partial_entry_first',
@@ -398,20 +410,33 @@ class DualTrade(DualFollowMixin, DirectTrade):
         if first_request or urgent_changed:
             self.ledger.save()
             self._publish_entry_gate()
+        if self._network_io is not None and self._network_io.contains(key):
+            if urgent_changed:
+                self._network_io.expedite_entry_cancel(key)
+            return
         if now < max(float(row.get('cancel_not_before_epoch') or 0),
                      float(row.get('cancel_retry_after') or 0)):
             return  # Owner timer; no sleeping worker and no new registration/send permission.
+        paced = not row.get('cancel_urgent_reason')
+        if paced and self._network_io is None and time.monotonic() < self._dual_sync_cancel_after:
+            return
         row['cancel_retry_after'] = now+5.
         self.ledger.save()
         def complete(value, error):
+            if isinstance(value, dict) and value.get('_cancel_not_sent'):
+                return  # Exact entry filled/retired while this cancel was queued.
             if error is None and isinstance(value, dict):
                 self._entry_result(cid, value)
             elif error:
                 LOG.warning('dual exact cancel pending cid=%s error=%s', cid, error)
         def send():
             self.session_entries.timings.mark(cid, 'cancel_send')
-            return self.client.cancel(symbol=row['symbol'], order_id=row.get('order_id'), client_order_id=cid)
-        self._run_network(key, send, complete, priority=0)
+            try:
+                return self.client.cancel(symbol=row['symbol'], order_id=row.get('order_id'), client_order_id=cid)
+            finally:
+                if paced and self._network_io is None:
+                    self._dual_sync_cancel_after = time.monotonic()+ENTRY_CANCEL_INTERVAL_SECONDS
+        self._run_network(key, send, complete, priority=30 if paced else 0, entry_cancel=paced)
 
     def _enforce_position_cap(self):
         prices = self._dual_prices()
@@ -809,20 +834,21 @@ class DualTrade(DualFollowMixin, DirectTrade):
             self._update_risk()
             self._enforce_position_cap()
             self._maintenance_checkpoint('risk_capacity')
-            self._maintain_dual_follows(now)
-            self._maintenance_checkpoint('follow_orders')
-            for cid, row in list(self.tracked.items()):
-                if row.get('signal_follow'):
-                    continue  # Active exact Signal targets govern follow lifetime.
-                reason = ('order_bar_expired' if now*1000 >= row['order_bar_open_ms']+cfg.BAR_MS
-                    else 'dual_signal_invalid' if status != 'valid' and not self._dual_retention_only
-                    else 'dual_signal_not_ready' if not payload.get('signal_ready')
-                    else 'dual_plan_withdrawn' if not self._plan_retained(row) else None)
-                if reason:
-                    self._cancel_entry(cid, reason)
-            for cid, row in list(self.tracked.items()):
-                if row.get('cancel_requested'):
-                    self._cancel_entry(cid, row['cancel_reason'])
+            with self.entry_cancel_plan():
+                self._maintain_dual_follows(now)
+                self._maintenance_checkpoint('follow_orders')
+                for cid, row in list(self.tracked.items()):
+                    if row.get('signal_follow'):
+                        continue  # Active exact Signal targets govern follow lifetime.
+                    reason = ('order_bar_expired' if now*1000 >= row['order_bar_open_ms']+cfg.BAR_MS
+                        else 'dual_signal_invalid' if status != 'valid' and not self._dual_retention_only
+                        else 'dual_signal_not_ready' if not payload.get('signal_ready')
+                        else 'dual_plan_withdrawn' if not self._plan_retained(row) else None)
+                    if reason:
+                        self._cancel_entry(cid, reason)
+                for cid, row in list(self.tracked.items()):
+                    if row.get('cancel_requested'):
+                        self._cancel_entry(cid, row['cancel_reason'])
             self._check_exits(self._risk_prices(), now)
             self._publish_entry_gate()
             self._maintenance_checkpoint('entry_cancels_exits_gate')

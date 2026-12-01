@@ -72,6 +72,22 @@ class EntryCancelPacing:
             heapq.heapify(self._heap)
             self._wake_queued()
 
+    def expedite_entry_cancel(self, key: tuple) -> bool:
+        """Upgrade an unsent exact cancel to the urgent lane without duplicating it."""
+        self._assert_owner()
+        with self._condition:
+            job = self._jobs.get(key)
+            if job is None or job.state != 'queued' or not job.entry_cancel:
+                return False
+            job.entry_cancel = False
+            job.priority = 0
+            job.cancel_not_before = float('-inf')
+            self._heap = [(0 if ticket[2] == key else ticket[0], ticket[1], ticket[2])
+                          for ticket in self._heap]
+            heapq.heapify(self._heap)
+            self._wake_queued()
+            return True
+
     def _entry_cancel_distance(self, job) -> float:
         row = (self._entry_cancel_orders or {}).get(job.key) or {}
         try:

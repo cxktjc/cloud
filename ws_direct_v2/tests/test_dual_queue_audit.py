@@ -148,12 +148,13 @@ class DualQueueAuditTests(unittest.TestCase):
         self.assertTrue(all('cancel_requested_epoch_ms' in row and 'terminal_epoch_ms' in row
                             for row in attempts['recent_attempts']))
 
-    def test_dual_panel_does_not_claim_legacy_cancel_pacing(self):
+    def test_dual_panel_displays_restored_cancel_pacing_and_urgent_exception(self):
         feedback=self.h.feedback()
         feedback['network_io']=dict(enabled=True,entry_cancel_pacing=dict(interval_seconds=1.5))
         text=TradeTerminalView()._format(feedback)
         self.assertIn('当前dual按精确CID异步发送',text)
-        self.assertNotIn('前笔返回后间隔',text)
+        self.assertIn('前笔返回后间隔1.5s',text)
+        self.assertIn('原bar/腿到期及风控/平仓相关撤单立即处理',text)
 
 
 if __name__=='__main__':unittest.main()
