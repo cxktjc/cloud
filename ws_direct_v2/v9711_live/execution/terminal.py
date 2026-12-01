@@ -618,13 +618,17 @@ class TradeTerminalView:
                                 block.append('        逐次委托（最近6次；撤单请求/终态确认均为本机时间）：')
                                 for attempt in history:
                                     why = attempt.get('cancel_reason') or ''
+                                    override = attempt.get('cancel_override_reason') or ''
                                     block.append(f'          {attempt["client_order_id"]} '
                                         f'发送={iso_ms(attempt.get("send_epoch_ms"))} '
                                         f'撤单请求={iso_ms(attempt.get("cancel_requested_epoch_ms"))} '
+                                        f'撤单发送={iso_ms(attempt.get("cancel_send_epoch_ms"))} '
                                         f'终态确认={iso_ms(attempt.get("terminal_epoch_ms"))} '
                                         f'状态={attempt.get("status") or "待确认"} '
                                         f'限价={attempt.get("order_limit_price")} '
-                                        f'原因={ENTRY_END_REASONS.get(why,why) or "无"}')
+                                        f'原因={ENTRY_END_REASONS.get(why,why) or "无"}'
+                                        + (f' 立即撤单原因={ENTRY_END_REASONS.get(override,override)}'
+                                           if override and override != why else ''))
                             if error:
                                 block.append(f'        最近异常={iso_ms(error.get("submit_error_epoch_ms"))} '
                                              f'{entry_error_line(error)} 单号={error["client_order_id"]}')
@@ -693,7 +697,8 @@ class TradeTerminalView:
                              f'进行中={warmup.get("pending", 0)} 失败={warmup.get("failed", 0)}')
         pacing = io.get('entry_cancel_pacing') or {}
         if dual:
-            lines.insert(-1, '入场撤单：当前dual按精确CID异步发送，未使用普通撤单统一1.5s间隔；不阻塞入场/平仓。')
+            lines.insert(-1, '入场撤单：当前dual按精确CID异步发送；接单确认后最短保留15s，'
+                         '原bar/腿到期及仓位/敞口风控立即撤；未使用统一1.5s间隔，不阻塞入场/平仓。')
         elif pacing:
             active = ', '.join(pacing.get('active', ())) or '(空)'
             queued = pacing.get('queued') or []

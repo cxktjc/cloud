@@ -138,6 +138,10 @@ class DualCapacityFollowTests(unittest.TestCase):
         self.trade.client.cancel.assert_not_called()
         self.publish([])
         self.feedback()
+        self.assertTrue(self.trade.tracked[cid]['cancel_requested'])
+        self.trade.client.cancel.assert_not_called()
+        self.h.case.now += 14
+        self.feedback()
         self.assertNotIn(cid,self.trade.tracked)
         self.assertEqual(self.trade.client.cancel.call_args.kwargs['client_order_id'],cid)
         with self.assertRaises(EntrySendGateRejection):

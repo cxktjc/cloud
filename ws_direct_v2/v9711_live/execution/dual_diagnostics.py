@@ -73,6 +73,9 @@ def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
             if current:
                 kind = '已补挂单（独立3张名额，不占普通8笔）' if current.get('signal_follow') else '已挂单（普通）'
                 reason = kind+('，等待撤单确认' if current.get('cancel_requested') else '')
+                wait = float(current.get('cancel_not_before_epoch') or 0)-now
+                if current.get('cancel_requested') and wait > 0:
+                    reason = kind+f'，未满15秒最短保留，{wait:.1f}秒后可撤'
                 if current.get('fate_unknown'):
                     reason = '委托结果未知，按原CID核对中'
             elif position:

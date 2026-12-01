@@ -121,6 +121,11 @@ class DualQueueAuditTests(unittest.TestCase):
         self.trade._maintain_dual_follows(self.h.h.case.now)
         timing=self.trade.session_entries.timings.order(cid)
         self.assertEqual(timing['cancel_reason'],'dual_signal_invalid')
+        self.assertNotIn('cancel_send_epoch_ms',timing)
+        self.h.h.case.now += 15
+        self.trade._maintain_dual_follows(self.h.h.case.now)
+        timing=self.trade.session_entries.timings.order(cid)
+        self.assertIn('cancel_send_epoch_ms',timing)
         self.assertIn('terminal_epoch_ms',timing)
 
     def test_two_follow_attempts_keep_each_identity_and_cancel_times(self):

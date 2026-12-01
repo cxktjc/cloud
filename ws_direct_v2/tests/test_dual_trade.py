@@ -242,6 +242,10 @@ class DualTradeTests(unittest.TestCase):
         self.trade._publish_entry_gate()
         self.assertNotIn(base, self.trade.client.entry_gate['allowed'])
         self.trade.step(now=self.case.now)
+        self.assertTrue(self.trade.tracked[base]['cancel_requested'])
+        self.trade.client.cancel.assert_not_called()
+        self.case.now += 15
+        self.trade.step(now=self.case.now)
         self.assertNotIn(base, self.trade.tracked)
         self.assertEqual([r['strategy_leg'] for r in self.trade.tracked.values()], ['NEW'])
 

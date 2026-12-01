@@ -190,11 +190,13 @@ class EntryTimings:
                             first_registration_ms=rows[0].get('registered_epoch_ms') if rows else None,
                             first_send_ms=first_sent.get('send_epoch_ms'),
                             latest_status=latest.get('status'), latest_id=latest.get('client_order_id'),
-                            latest_end_reason=latest.get('cancel_reason') or latest.get('retired_reason'),
+                            latest_end_reason=latest.get('cancel_override_reason') or
+                                latest.get('cancel_reason') or latest.get('retired_reason'),
                             latest_executed_qty=latest.get('executed_qty'),
                             recent_attempts=[{key: row[key] for key in (
                                 'client_order_id','send_epoch_ms','cancel_requested_epoch_ms',
-                                'terminal_epoch_ms','status','cancel_reason','order_limit_price') if key in row}
+                                'cancel_send_epoch_ms','terminal_epoch_ms','status','cancel_reason',
+                                'cancel_override_reason','order_limit_price') if key in row}
                                 for row in rows[-6:]],
                             last_error={k: error[k] for k in _ERROR_FIELDS if k in error})
             return dict(registered=len(matches), sent=sum('_send_ns' in row for row in matches),

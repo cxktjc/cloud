@@ -138,6 +138,9 @@ class DualReaderRetentionTests(unittest.TestCase):
         reader=self.stale()
         reader._published=None,124,time.monotonic()
         self.h.feedback()
+        self.assertTrue(self.trade.tracked[self.cid]['cancel_requested'])
+        self.h.h.case.now += 15
+        self.h.feedback()
         self.assertNotIn(self.cid,self.trade.tracked)
         self.assertIsNone(self.trade._dual_last_valid_signal)
         reader._published=deepcopy(self.h.h.payload),123,time.monotonic()-.101
@@ -159,6 +162,10 @@ class DualReaderRetentionTests(unittest.TestCase):
         reader=self.stale()
         payload=deepcopy(self.h.h.payload)
         payload['signal_ready']=False
+        reader._published=payload,124,time.monotonic()
+        self.h.feedback()
+        self.assertTrue(self.trade.tracked[self.cid]['cancel_requested'])
+        self.h.h.case.now += 15
         reader._published=payload,124,time.monotonic()
         self.h.feedback()
         self.assertNotIn(self.cid,self.trade.tracked)
