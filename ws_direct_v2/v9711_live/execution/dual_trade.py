@@ -43,13 +43,15 @@ class DualTrade(DualFollowMixin, DirectTrade):
         self._dual_templates = {}
         self._dual_follow_targets = {}
         self._dual_last_signal_revision = -1
+        self._dual_last_valid_signal = None
+        self._dual_retention_only = False
         self._dual_policy_template_source = None
         self._dual_policy_follow_key = None
         self._dual_queue_templates = {}
         self._dual_error = ''
         self._dual_external_barriers = {}
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261201-dual-queue-policy-audit-v8'
+        self._runtime_source['build'] = '20261201-dual-reader-retention-v9'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -83,21 +85,46 @@ class DualTrade(DualFollowMixin, DirectTrade):
                                  float(pos.get('close_retry_after') or 0)))
         return max(0., min(times, default=float('inf'))-now)
 
-    def _load_dual_signal(self, now):
-        payload = self._desired_reader.read()
-        status = 'invalid_dual_signal'
-        if (isinstance(payload, dict) and payload.get('execution_mode') == EXECUTION_MODE
+    @staticmethod
+    def _valid_dual_signal(payload, now):
+        return (isinstance(payload, dict) and payload.get('execution_mode') == EXECUTION_MODE
                 and payload.get('contract_version') == 3
                 and isinstance(payload.get('candidate_templates'), list)
                 and 0 <= now-float(payload.get('generated_at_epoch') or 0) <= cfg.DESIRED_TTL_SECONDS
-                and now <= float(payload.get('expires_at_epoch') or 0)):
+                and now <= float(payload.get('expires_at_epoch') or 0))
+
+    def _load_dual_signal(self, now):
+        payload = self._desired_reader.read()
+        status = 'invalid_dual_signal'
+        previously_retained = self._dual_retention_only
+        self._dual_retention_only = False
+        if self._valid_dual_signal(payload, now):
             status = 'valid'
+            self._dual_last_valid_signal = payload if payload.get('signal_ready') else None
+        elif (payload is None and getattr(self._desired_reader,'last_read_status',None) in ('reader_stale','source_changing')
+                and self._valid_dual_signal(self._dual_last_valid_signal,now)):
+            # Reader scheduling freshness gates NEW sends, not the lifetime
+            # of an accepted order whose last real plan remains valid.
+            # Never extend the file TTL, original order bar or leg deadline.
+            payload = self._dual_last_valid_signal
+            status = ('signal_source_changing' if self._desired_reader.last_read_status == 'source_changing'
+                      else 'signal_reader_stale')
+            self._dual_retention_only = True
         else:
             payload = {}
+            self._dual_last_valid_signal = None
+        if self._dual_retention_only and not previously_retained:
+            LOG.warning('dual Signal input temporarily unavailable reason=%s; new entries paused, '
+                        'existing exact orders retained within original plan expiry=%s and leg deadlines',
+                        status,payload['expires_at_epoch'])
+        elif previously_retained and not self._dual_retention_only:
+            LOG.info('dual Signal reader retention ended status=%s',status)
         self._io_signal = payload, status
-        self._refresh_dual_follow_targets(payload, status, now)
-        ready = status == 'valid' and bool(payload.get('signal_ready'))
-        if ready and self._desired_reader.revision != self._dual_last_signal_revision:
+        self._refresh_dual_follow_targets(payload,'valid' if self._dual_retention_only else status,now)
+        ready = (status == 'valid' or self._dual_retention_only) and bool(payload.get('signal_ready'))
+        # A retained payload belongs to the last consumed revision, not a
+        # newer publication that the owner has only observed while stale.
+        if ready and not self._dual_retention_only and self._desired_reader.revision != self._dual_last_signal_revision:
             groups = {}
             for row in payload.get('candidate_templates', ()):
                 if row.get('strategy_leg') not in ('NEW', 'BASE') or not row.get('symbol'):
@@ -756,7 +783,7 @@ class DualTrade(DualFollowMixin, DirectTrade):
                 if row.get('signal_follow'):
                     continue  # Active exact Signal targets govern follow lifetime.
                 reason = ('order_bar_expired' if now*1000 >= row['order_bar_open_ms']+cfg.BAR_MS
-                    else 'dual_signal_invalid' if status != 'valid'
+                    else 'dual_signal_invalid' if status != 'valid' and not self._dual_retention_only
                     else 'dual_signal_not_ready' if not payload.get('signal_ready')
                     else 'dual_plan_withdrawn' if not self._plan_retained(row) else None)
                 if reason:
@@ -813,10 +840,11 @@ class DualTrade(DualFollowMixin, DirectTrade):
                 ws['durability_writer'] = self.ledger._background.health()
             if self._feedback_writer is not None:
                 ws['feedback_writer'] = self._feedback_writer.health()
-            diagnostics = dict(desired_status=status,signal_ready=bool(payload.get('signal_ready')),
+            diagnostics = dict(desired_status=status,signal_ready=status=='valid' and bool(payload.get('signal_ready')),
                 plan_ready=status=='valid' and bool(payload.get('signal_ready')),published=len(templates),
                 template_total=len(templates),priced_executable=priced,ws_direct=ws,
-                blockers=[] if status=='valid' and payload.get('signal_ready') else [payload.get('readiness_reason') or status],
+                blockers=[] if status=='valid' and payload.get('signal_ready') else [
+                    status if status!='valid' else payload.get('readiness_reason') or status],
                 selected_to_place=[r['symbol']+'['+r['strategy_leg']+']' for r in self.tracked.values()])
             orders = {key:dict(row,quantity=row['qty'],mark_price=prices.get(row['symbol']),
                               entry_timing=self.session_entries.timings.order(key)) for key,row in self.tracked.items()}

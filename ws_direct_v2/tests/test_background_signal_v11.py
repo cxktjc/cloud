@@ -77,6 +77,15 @@ class BackgroundSignalTests(unittest.TestCase):
         self.assertFalse(self.reader.healthy())
         self.assertIsNone(self.reader.read())
 
+    def test_read_race_reason_is_published_with_its_payload(self):
+        def changed_during_read():
+            self.source.error='local JSON changed during read; retrying'
+            return None
+        with patch.object(self.source,'read',side_effect=changed_during_read):
+            self.until(lambda:self.reader.read() is None and self.reader.last_read_status=='source_changing')
+            self.assertFalse(self.reader.healthy())
+        self.until(lambda:self.reader.read() is not None)
+
 
 if __name__ == '__main__':
     unittest.main()

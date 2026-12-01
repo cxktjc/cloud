@@ -77,6 +77,10 @@ def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
                     reason = '委托结果未知，按原CID核对中'
             elif position:
                 reason = '已持有该腿'
+            elif status == 'signal_reader_stale':
+                reason = 'Signal读取线程暂时滞后：暂停新单；原有效期内保留已有委托'
+            elif status == 'signal_source_changing':
+                reason = 'Signal文件正在原子更新：暂停新单；原有效期内保留已有委托'
             elif status != 'valid' or not payload.get('signal_ready'):
                 reason = 'Signal未就绪：'+str(payload.get('readiness_reason') or status)
             elif blocked:

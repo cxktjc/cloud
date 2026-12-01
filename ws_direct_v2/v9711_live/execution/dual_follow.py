@@ -73,14 +73,15 @@ class DualFollowMixin:
             if not row.get('signal_follow'):
                 continue
             reason = ('signal_follow_due' if now >= row['exit_due_epoch']
-                else 'dual_signal_invalid' if status != 'valid'
+                else 'dual_signal_invalid' if status != 'valid' and not self._dual_retention_only
                 else 'dual_signal_not_ready' if not payload.get('signal_ready')
                 else 'signal_follow_target_ended' if row.get('plan_key') not in self._dual_follow_targets
                 else 'signal_follow_target_changed' if not self._follow_plan_retained(row)
                 else 'signal_follow_overflow' if follows_seen > MAX_FOLLOW_ORDERS else None)
             if reason:
                 self._cancel_entry(cid, reason)
-        if not self._account_send_allowed() or not self._precision_ready:
+        if (status != 'valid' or not payload.get('signal_ready')
+                or not self._account_send_allowed() or not self._precision_ready):
             return
         for target in sorted(self._dual_follow_targets.values(),
                              key=lambda r: (r['order_bar_open_ms'], r['symbol'], r['strategy_leg'])):
