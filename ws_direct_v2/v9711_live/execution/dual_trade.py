@@ -43,10 +43,13 @@ class DualTrade(DualFollowMixin, DirectTrade):
         self._dual_templates = {}
         self._dual_follow_targets = {}
         self._dual_last_signal_revision = -1
+        self._dual_policy_template_source = None
+        self._dual_policy_follow_key = None
+        self._dual_queue_templates = {}
         self._dual_error = ''
         self._dual_external_barriers = {}
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261130-dual-shared-pair-admission-v7'
+        self._runtime_source['build'] = '20261201-dual-queue-policy-audit-v8'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -93,7 +96,8 @@ class DualTrade(DualFollowMixin, DirectTrade):
             payload = {}
         self._io_signal = payload, status
         self._refresh_dual_follow_targets(payload, status, now)
-        if self._desired_reader.revision != self._dual_last_signal_revision:
+        ready = status == 'valid' and bool(payload.get('signal_ready'))
+        if ready and self._desired_reader.revision != self._dual_last_signal_revision:
             groups = {}
             for row in payload.get('candidate_templates', ()):
                 if row.get('strategy_leg') not in ('NEW', 'BASE') or not row.get('symbol'):
@@ -101,14 +105,26 @@ class DualTrade(DualFollowMixin, DirectTrade):
                 groups.setdefault(row['symbol'], {})[row['strategy_leg']] = dict(row)
             self._dual_templates = groups
             self._dual_last_signal_revision = self._desired_reader.revision
-            self._templates = {symbol: max(rows.values(), key=lambda r: r['limit_price'])
-                               for symbol, rows in groups.items()}
-        if status != 'valid' or not payload.get('signal_ready'):
+            templates = {symbol: max(rows.values(), key=lambda r: r['limit_price'])
+                         for symbol, rows in groups.items()}
+            if templates != self._templates:
+                self._templates = templates
+        if not ready:
             self._dual_templates = {}
-            self._templates = {}
+            if self._templates:
+                self._templates = {}
             self._dual_last_signal_revision = -1  # Revalidate same bytes after a transient gate.
         follow_templates = {r['symbol']: r for r in self._dual_follow_targets.values()}
-        self.market.events.set_policy(dict(follow_templates, **self._templates),
+        follow_key = tuple(sorted((s, r['limit_price']) for s, r in follow_templates.items()))
+        if (self._dual_policy_template_source is not self._templates
+                or self._dual_policy_follow_key != follow_key):
+            # QuoteQueue detects limit changes by mapping identity. A fresh
+            # equal dict on every tick re-ranked the entire backlog under the
+            # receiver's queue lock, even when no strategy state had changed.
+            self._dual_queue_templates = dict(follow_templates, **self._templates)
+            self._dual_policy_template_source = self._templates
+            self._dual_policy_follow_key = follow_key
+        self.market.events.set_policy(self._dual_queue_templates,
             {r['symbol'] for r in (*self.tracked.values(), *self.positions.values())})
         return payload, status
 
@@ -258,6 +274,7 @@ class DualTrade(DualFollowMixin, DirectTrade):
             row['order_id'] = str(result['orderId'])
             self._remember_oid(row['symbol'], cid, row['order_id'])
         if status in TERMINAL:
+            self.session_entries.timings.mark(cid, 'terminal')
             self.tracked.pop(cid)
             following = bool(row.get('signal_follow'))
             self.ledger.state['dual_entry_outcomes'][row['plan_key']] = dict(cid=cid, status=status,
@@ -281,8 +298,16 @@ class DualTrade(DualFollowMixin, DirectTrade):
             return
         ambiguous = submit_error_is_ambiguous(error) or cid in self.positions
         self.session_entries.timings.mark(cid,'owner_ack')
-        self.session_entries.timings.outcome(cid,status='UNKNOWN' if ambiguous else 'SUBMIT_REJECTED',
-            **submission_diagnostic(error,rejected=not ambiguous))
+        absent = (not ambiguous and isinstance(error, EntrySendGateRejection)
+                  and error.reason == 'confirmed_absent_before_retry')
+        diagnostic = (dict(submit_error_category='confirmed_absent',
+            submit_error_reason='confirmed_absent_before_retry',
+            submit_error='原委托结果不明，经重复交易所查询及更新后的账户流确认不存在；允许重试')
+            if absent else submission_diagnostic(error,rejected=not ambiguous))
+        self.session_entries.timings.outcome(cid,status='CONFIRMED_ABSENT' if absent else (
+            'UNKNOWN' if ambiguous else 'SUBMIT_REJECTED'), **diagnostic)
+        if absent:
+            self.session_entries.timings.mark(cid, 'terminal')
         row.update(fate_unknown=ambiguous, last_status='UNKNOWN' if ambiguous else 'REJECTED',
                    submit_error=str(error), submit_failed_at_epoch=time.time())
         if not ambiguous:
@@ -293,7 +318,8 @@ class DualTrade(DualFollowMixin, DirectTrade):
                 signal_follow=bool(row.get('signal_follow')))
             self.ledger.forget(symbol=row['symbol'], client_order_id=cid, order_id=row.get('order_id'))
         self.ledger.save()
-        LOG.warning('dual entry leg=%s cid=%s unknown=%s error=%s', row['strategy_leg'], cid, ambiguous, error)
+        LOG.warning('dual entry leg=%s cid=%s unknown=%s error=%s',
+                    row['strategy_leg'], cid, ambiguous, diagnostic['submit_error'])
 
     def _cancel_entry(self, cid, reason):
         row = self.tracked.get(cid)
@@ -304,7 +330,19 @@ class DualTrade(DualFollowMixin, DirectTrade):
             return
         if time.time() < float(row.get('cancel_retry_after') or 0):
             return
+        first_request = not row.get('cancel_requested')
+        reason = row.get('cancel_reason') or reason
         row.update(cancel_requested=True, cancel_reason=reason, cancel_retry_after=time.time()+5.)
+        if first_request:
+            payload, status = self._io_signal
+            row.update(cancel_requested_epoch_ms=time.time()*1000,
+                       cancel_signal_status=status, cancel_signal_ready=bool(payload.get('signal_ready')))
+            self.session_entries.timings.mark(cid, 'cancel_requested')
+            LOG.info('dual entry cancel requested symbol=%s leg=%s cid=%s follow=%s reason=%s '
+                     'bar=%s due=%s signal_status=%s signal_ready=%s qty=%s price=%s',
+                     row['symbol'], row['strategy_leg'], cid, bool(row.get('signal_follow')), reason,
+                     row['order_bar_open_ms'], row['exit_due_epoch'], status,
+                     bool(payload.get('signal_ready')), row['qty'], row['submitted_limit_price'])
         self.session_entries.timings.outcome(cid,cancel_reason=reason)
         self.ledger.save()
         def complete(value, error):
@@ -661,17 +699,22 @@ class DualTrade(DualFollowMixin, DirectTrade):
         if not self._dual_active:
             return super().on_tick(tick)
         started = time.perf_counter_ns()
+        self._quote_mark, self._quote_segments = started, {}
         try:
             now = time.time()
             with self.ledger.batch_saves():
                 self._drain_network()
+                self._quote_checkpoint('network_callbacks')
                 self._load_dual_signal(now)
+                self._quote_checkpoint('signal_queue_policy')
                 self._enforce_position_cap()
                 prices = self._risk_prices()
                 self._check_exits(prices, now)
+                self._quote_checkpoint('risk_exits')
                 return bool(tick.valid and self._admit_symbol(tick.symbol, tick, now))
         finally:
-            self._owner_work.finish('quote',started,{})
+            self._quote_checkpoint('entry_admission')
+            self._owner_work.finish('quote',started,self._quote_segments)
 
     def step(self, *, now=None):
         if not self._dual_active:
@@ -680,10 +723,13 @@ class DualTrade(DualFollowMixin, DirectTrade):
                 self._activate_dual()
             return result
         started = time.perf_counter_ns()
+        self._maintenance_mark, self._maintenance_segments = started, {}
         try:
             return self._dual_step(now=now)
         finally:
-            self._owner_work.finish('maintenance',started,{})
+            self._maintenance_checkpoint('remaining')
+            self._owner_work.finish('maintenance',started,self._maintenance_segments)
+            self._maintenance_mark = None
 
     def _dual_step(self, *, now=None):
         now = time.time() if now is None else now
@@ -693,23 +739,31 @@ class DualTrade(DualFollowMixin, DirectTrade):
             self._account_deadline = (now+cfg.ACCOUNT_STREAM_MAX_AGE_SECONDS-float(health.get('age_seconds', 0))
                                       if health.get('fresh') else 0.)
             self._refresh_precision_readiness()
+            self._maintenance_checkpoint('callbacks_account_metadata')
             payload, status = self._load_dual_signal(now)
             self.session_entries.observe_signal(payload,status=status,now=now)
             self.session_entries.observe_owned_state(self.positions,self.tracked)
+            self._maintenance_checkpoint('signal_session')
             self._reconcile_dual(now)
+            self._maintenance_checkpoint('exact_reconcile')
             self._external_flats(now)
             self._update_risk()
             self._enforce_position_cap()
+            self._maintenance_checkpoint('risk_capacity')
             self._maintain_dual_follows(now)
+            self._maintenance_checkpoint('follow_orders')
             for cid, row in list(self.tracked.items()):
                 if row.get('signal_follow'):
                     continue  # Active exact Signal targets govern follow lifetime.
-                if (now*1000 >= row['order_bar_open_ms']+cfg.BAR_MS
-                        or status != 'valid' or not payload.get('signal_ready')
-                        or not self._plan_retained(row)):
-                    self._cancel_entry(cid, 'bar_expired_or_signal_withdrawn')
+                reason = ('order_bar_expired' if now*1000 >= row['order_bar_open_ms']+cfg.BAR_MS
+                    else 'dual_signal_invalid' if status != 'valid'
+                    else 'dual_signal_not_ready' if not payload.get('signal_ready')
+                    else 'dual_plan_withdrawn' if not self._plan_retained(row) else None)
+                if reason:
+                    self._cancel_entry(cid, reason)
             self._check_exits(self._risk_prices(), now)
             self._publish_entry_gate()
+            self._maintenance_checkpoint('entry_cancels_exits_gate')
         if now-self._dual_last_feedback >= 3 or self.once:
             # Terminal history is diagnostic; unresolved orders/retired closes
             # are never pruned. Bound snapshots and restart JSON over time.
@@ -749,6 +803,7 @@ class DualTrade(DualFollowMixin, DirectTrade):
                 signal_follow_cancel_order_count=sum(bool(r.get('signal_follow') and r.get('cancel_requested'))
                                                     for r in self.tracked.values()),
                 pending_cap_unit='symbol_entry_bar',total_entry_order_leg_count=len(self.tracked))
+            self._maintenance_checkpoint('feedback_comparison')
             ws = self.market.metrics()
             ws.update(runtime=self._runtime_source,entry_latency=self.session_entries.timings.summary(),
                 owner_work=self._owner_work.snapshot(),
@@ -800,4 +855,5 @@ class DualTrade(DualFollowMixin, DirectTrade):
                 network_io=self._network_io.health() if self._network_io else dict(enabled=False))
             self._write_feedback_payload(feedback)
             self.view.render(force=self.once, **feedback)
+            self._maintenance_checkpoint('feedback_diagnostics_publish')
             self._dual_last_feedback = now

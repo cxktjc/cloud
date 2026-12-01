@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import time
 
 from .. import config as cfg
 from .dual_book import MAX_FOLLOW_ORDERS
@@ -66,11 +67,19 @@ class DualFollowMixin:
                 count += 1
                 self.ledger.save()
         follows_seen = 0
+        payload, status = self._io_signal
         for cid, row in list(self.tracked.items()):
             follows_seen += bool(row.get('signal_follow'))
-            if row.get('signal_follow') and (not self._follow_plan_retained(row)
-                    or now >= row['exit_due_epoch'] or follows_seen > MAX_FOLLOW_ORDERS):
-                self._cancel_entry(cid, 'signal_follow_ended_or_due')
+            if not row.get('signal_follow'):
+                continue
+            reason = ('signal_follow_due' if now >= row['exit_due_epoch']
+                else 'dual_signal_invalid' if status != 'valid'
+                else 'dual_signal_not_ready' if not payload.get('signal_ready')
+                else 'signal_follow_target_ended' if row.get('plan_key') not in self._dual_follow_targets
+                else 'signal_follow_target_changed' if not self._follow_plan_retained(row)
+                else 'signal_follow_overflow' if follows_seen > MAX_FOLLOW_ORDERS else None)
+            if reason:
+                self._cancel_entry(cid, reason)
         if not self._account_send_allowed() or not self._precision_ready:
             return
         for target in sorted(self._dual_follow_targets.values(),
@@ -99,7 +108,10 @@ class DualFollowMixin:
                 row.update(qualify_quote(quote, row['limit_price'], None, following=True),
                            entry_quote_policy='tiered_admission')
                 cid = row['client_order_id']
-                self.session_entries.timings.register(symbol, cid, row,
+                context = dict(quote.get('timing') or {}, decision_epoch_ms=now*1000,
+                    _decision_ns=time.monotonic_ns(), admission_price=price,
+                    evaluation_source='follow_maintenance')
+                self.session_entries.timings.register(symbol, cid, dict(row,_entry_timing_context=context),
                     session_id=self._io_signal[0].get('signal_session_id', ''))
                 self.session_entries.timings.mark(cid, 'registered')
                 self.ledger.save()

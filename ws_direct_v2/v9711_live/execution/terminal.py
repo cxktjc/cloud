@@ -36,6 +36,13 @@ ENTRY_END_REASONS = {'order_bar_expired': '入场bar结束', 'entry_gap_too_far'
                      'position_cap_reached': '实际持仓或退出锁达到4仓限制',
                      'actual_gross_cap_reached': '实际持仓敞口已达到3倍权益',
                      'signal_follow_ended_or_due': 'Signal该腿已结束、到期或补挂名额超额',
+                     'dual_signal_invalid': 'Signal文件无效或已过期',
+                     'dual_signal_not_ready': 'Signal暂未就绪',
+                     'dual_plan_withdrawn': 'Signal撤回或变更本bar该腿计划',
+                     'signal_follow_due': '补挂到达该腿原定退出时间',
+                     'signal_follow_target_ended': '有效Signal中已无该笔持仓目标',
+                     'signal_follow_target_changed': 'Signal目标的身份、入场bar或限价变化',
+                     'signal_follow_overflow': '独立补挂委托超过3张',
                      'signal_follow_ended': 'signal持仓结束'}
 
 
@@ -606,6 +613,18 @@ class TradeTerminalView:
                                          + (f' 成交量={qty}' if qty is not None else '')
                                          + (f' 撤销/终结原因={ENTRY_END_REASONS.get(reason, reason)}' if reason else ''))
                             error = group.get('last_error')
+                            history = group.get('recent_attempts') or []
+                            if len(history) > 1:
+                                block.append('        逐次委托（最近6次；撤单请求/终态确认均为本机时间）：')
+                                for attempt in history:
+                                    why = attempt.get('cancel_reason') or ''
+                                    block.append(f'          {attempt["client_order_id"]} '
+                                        f'发送={iso_ms(attempt.get("send_epoch_ms"))} '
+                                        f'撤单请求={iso_ms(attempt.get("cancel_requested_epoch_ms"))} '
+                                        f'终态确认={iso_ms(attempt.get("terminal_epoch_ms"))} '
+                                        f'状态={attempt.get("status") or "待确认"} '
+                                        f'限价={attempt.get("order_limit_price")} '
+                                        f'原因={ENTRY_END_REASONS.get(why,why) or "无"}')
                             if error:
                                 block.append(f'        最近异常={iso_ms(error.get("submit_error_epoch_ms"))} '
                                              f'{entry_error_line(error)} 单号={error["client_order_id"]}')
@@ -673,7 +692,9 @@ class TradeTerminalView:
                 lines.insert(-1, f'交易连接启动预热: 就绪={warmup.get("ready", 0)} '
                              f'进行中={warmup.get("pending", 0)} 失败={warmup.get("failed", 0)}')
         pacing = io.get('entry_cancel_pacing') or {}
-        if pacing:
+        if dual:
+            lines.insert(-1, '入场撤单：当前dual按精确CID异步发送，未使用普通撤单统一1.5s间隔；不阻塞入场/平仓。')
+        elif pacing:
             active = ', '.join(pacing.get('active', ())) or '(空)'
             queued = pacing.get('queued') or []
             lines.insert(-1, f'入场撤单队列: 执行中={active} 等待={len(queued)}；'

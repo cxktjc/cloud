@@ -43,6 +43,7 @@ LABELS = {
     'awaiting_result': '已发送，等待确认',
     'awaiting_send': '已登记，未见发送记录',
     'no_evidence': '未见匹配委托，原因未记录',
+    'confirmed_absent': '原委托结果不明，后续查询确认不存在（不等同于未发送）',
 }
 REASONS = {
     'tradfi_agreement_required': '账户未签署 TradFi 合约协议',
@@ -79,12 +80,15 @@ REASONS = {
     'dual_reservation_unavailable': '双腿名额、资金或当前持仓条件不满足，尚未登记',
     'dual_quantity_or_precision_changed': '发送前实际数量或价格精度已变化',
     'dual_entry_gate_changed': '发送前双腿计划、账户或预留许可已变化',
+    'confirmed_absent_before_retry': '重复查询并复核账户流后确认原委托不存在，允许重试',
 }
 
 
 def unfilled_diagnosis(attempts):
     latest, skip = attempts.get('latest') or {}, attempts.get('last_skip')
     status = latest.get('status')
+    if status == 'CONFIRMED_ABSENT':
+        return 'confirmed_absent'
     error_category = latest.get('submit_error_category')
     if status == 'REJECTED':
         return 'exchange_rejected'
