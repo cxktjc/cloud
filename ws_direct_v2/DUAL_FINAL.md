@@ -59,18 +59,19 @@ Trade当前挂单下方增加“双挂单逐腿判断”：优先显示已有挂
 
 ## 本地warmup与远端需求
 
-远端仍只读现有96根已完成3m，以及一个约7KB的分位数JSON。没有新增长历史MySQL扫描，不增加K线保留时间；numpy仅用于本地导出。
-当前交付 `config/dual_warmup.json` 支持 **202611**，训练月份为202506至202610共17个月：NEW q08=13524.1141581，BASE q20=61087.9677693。
+远端仍只读现有96根已完成3m，以及一个约9KB的分位数JSON。没有新增长历史MySQL扫描，不增加K线保留时间；numpy仅用于本地导出。
+当前交付 `config/dual_warmup.json` 支持 **202611、202612**。12月训练月份为202506至202611共18个月：NEW q08=13365.25319824，BASE q20=61878.6080436。11月原配置完整保留：NEW q08=13524.1141581，BASE q20=61087.9677693。
 
-Windows本地导出示例，在 `ws_direct_v2` 内运行：
+Windows本地导出示例，在 `ws_direct_v2` 内运行（原参考目录只有部分11月池；这里使用已重建完整11月池的本地目录）：
 
 ```powershell
-$referenceRoot = 'D:/0606/deliverables/v20106_independent_long_short_20261028/e802_config_c_mysql_20261112/dual_final_code_only_20261130'
-& D:\program\python.exe -B -m scripts.build_dual_warmup --pool-dir "$referenceRoot/pool_cache" --pool-registration "$referenceRoot/results_engine_compare/registration.json" --start-month 202506 --through-month 202610 --out config/dual_warmup.json
+$localBuild = 'var/validation_v2/warmup_202612'
+& D:\program\python.exe -B -m scripts.build_dual_warmup --pool-dir "$localBuild/pool_cache" --pool-registration "$localBuild/registration.json" --start-month 202506 --through-month 202611 --out "$localBuild/december_only.json"
 ```
 
 每个UTC月结束后，先用参考的数据流程重新生成完整的刚结束月份touch pool及其登记JSON，再将 `--through-month` 改为该月份，导出供下个月使用的JSON并同步到服务器。
-当前参考登记的数据只到2026-11-30 07:33 UTC，不足以支持202612 warmup；日历跨月也不能直接把这份部分11月缓存当作完整样本。
+2026-12-01已从本机MySQL重新读取完整11月及两天特征预热，确认最后真实bar为11月30日23:57 UTC、收盘边界12月1日00:00 UTC，全市场时间格无整根缺失；生成新的11月BASE/NEW池后与原17个月池合并计算12月阈值。原参考目录的部分11月池未覆盖。来源和验证见 `VALIDATION_DUAL_WARMUP_202612.md`。
+导出脚本每次只输出一个目标月份；须把该月份合并到现有JSON的 `months`，保留历史月份，再验证 `DualWarmup.for_bar`。上面的命令只写临时文件，避免直接覆盖现有配置。
 导出检查 `end_exclusive_utc`、月份截止、数组和哈希，并拒绝数据覆盖不足或尚未结束的月份。登记文件必须来自对应的新样本构建，不能只改日期。
 缺少当月warmup时暂停新开仓，保留持仓与退出管理；不会自动沿用上月阈值。远端不自动生成月度池。
 
