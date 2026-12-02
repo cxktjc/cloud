@@ -156,8 +156,9 @@ def pair_lines(data):
 def rotation_lines(data):
     if not data:
         return []
-    lines = ['普通挂单距离换组: 已启用；任意组数改善≥0.30个百分点，≥5组时≥0.22个百分点，'
-             '≥5组且旧组距离相近时≥0.10个百分点；新组直接batch，换单旧组单独待撤，不等撤单确认。']
+    lines = ['普通挂单距离换组: 已启用；先补满8组，未满按1.85%新增，不因比较撤旧；'
+             '满8组改善≥0.22个百分点，旧组距离相近时≥0.10个百分点；'
+             '新组直接batch，换单旧组单独待撤，不等撤单确认。']
     pending = data.get('pending')
     if pending:
         lines.append(f'  换组进行中: {pending["victim"]} → {pending["challenger"]} '
@@ -171,7 +172,9 @@ def rotation_lines(data):
         challenger_not_executable='新候选数量、仓位或风控检查未通过',
         victim_filled='旧组成交，取消换组预留',challenger_plan_changed='新候选计划已变化',
         signal_unavailable='Signal不可用',order_bar_expired='原入场bar到期',
-        reserved='换组预留已登记',replacement_registered='新组已登记发送')
+        reserved='换组预留已登记',replacement_registered='新组已登记发送',
+        fill_vacancies_first='未满8组，优先新增，不比较撤旧',
+        rotation_requires_full_capacity='旧版未满8组换单许可已失效，原委托继续精确核对')
     if last:
         line = f'  最近比较: {last.get("victim", "-")} → {last.get("challenger", "-")}：'+labels.get(last['reason'],last['reason'])
         for key,label in (('victim_gap','旧组'),('challenger_gap','新组'),('minimum_improvement','所需改善')):

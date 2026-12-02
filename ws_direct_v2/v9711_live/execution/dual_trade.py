@@ -58,7 +58,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_reservation_log = ReservationLog(LOG)
         self._dual_sync_cancel_after = float('-inf')
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261202-dual-rotation-direct-v14'
+        self._runtime_source['build'] = '20261202-dual-fill-eight-before-rotation-v15'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
