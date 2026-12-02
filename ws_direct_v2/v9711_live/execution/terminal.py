@@ -353,6 +353,13 @@ class TradeTerminalView:
                          f'接收侧远价完成={ws.get("screened_far", 0)} '
                          f'过载丢弃={ws.get("overload_discarded", 0)} '
                          f'当前丢弃={ws.get("discarded_per_second", 0):.0f}/s')
+            if dual and ws.get('dual_opportunity_bars'):
+                ordered = sorted(ws['dual_opportunity_bars'].items())[-2:]
+                for index, (bar_ms, row) in enumerate(ordered):
+                    blocked = ','.join(f'{key}={value}' for key, value in sorted(row.get('blocked', {}).items())) or '无'
+                    label = '候选bar阶段' if index == len(ordered)-1 else '上一bar候选阶段'
+                    lines.insert(-1, f'{label}: {iso_ms(int(bar_ms))} owner事件={row.get("owner_events", 0)} '
+                                 f'登记腿={row.get("registered", 0)} 拦截={blocked}')
             work = ws.get('owner_work') or {}
             latency = ws.get('entry_latency') or {}
             trigger_latency = latency.get('trigger') or {}

@@ -33,6 +33,8 @@ class DualOpportunityPathTests(unittest.TestCase):
         for leg in ('NEW','BASE'):
             self.assertEqual(self.attempts(leg)['sent'],1)
             self.assertEqual(self.attempts(leg)['latest']['status'],'NEW')
+        stages = self.trade._dual_opportunity_snapshot(self.h.case.now)[self.h.case.bar]
+        self.assertEqual((stages['owner_events'], stages['registered']), (1, 2))
 
     def test_far_screening_preserves_crossing_but_rebound_can_fail_final_send_check(self):
         stamp = int(self.h.case.now*1000)
@@ -78,6 +80,9 @@ class DualOpportunityPathTests(unittest.TestCase):
             self.assertEqual(detail['pending_groups'],0)
             self.assertAlmostEqual(detail['selected'],1.0195)
             self.assertAlmostEqual(detail['rotation']['challenger_gap'],.0195)
+        stages = self.trade._dual_opportunity_snapshot(self.h.case.now)[self.h.case.bar]
+        self.assertEqual(stages['owner_events'], 1)
+        self.assertEqual(stages['blocked']['dual_admission_distance_rejected'], 2)
         self.trade.step(now=self.h.case.now)
         feedback = json.loads(cfg.EXECUTION_FEEDBACK_FILE.read_text(encoding='utf-8'))
         feedback['session_entry_stats']['recent_unfilled_entries'] = [dict(symbol='N0USDT',
@@ -87,6 +92,9 @@ class DualOpportunityPathTests(unittest.TestCase):
         self.assertIn('本次报价未通过首次准入或相对换单条件',text)
         self.assertIn('该原因首次准入检查=',text)
         self.assertIn('普通组=0/8',text)
+        self.assertIn('候选bar阶段:',text)
+        self.assertIn('owner事件=1',text)
+        self.assertIn('dual_admission_distance_rejected=2',text)
 
     def test_account_unavailable_before_registration_is_recorded_without_financial_snapshot(self):
         with patch.object(self.trade,'_account_send_allowed',return_value=False):

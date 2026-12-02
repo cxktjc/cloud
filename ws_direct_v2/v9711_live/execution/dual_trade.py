@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 
 from .. import config as cfg
@@ -57,8 +58,10 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_external_barriers = {}
         self._dual_reservation_log = ReservationLog(LOG)
         self._dual_sync_cancel_after = float('-inf')
+        self._dual_opportunity_bars = OrderedDict()
+        self._dual_admission_blocked_this_turn = False
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261202-dual-admission-evidence-v16'
+        self._runtime_source['build'] = '20261202-dual-opportunity-stage-v17'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -824,6 +827,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         allocate IDs, prepare quantities, or persist a market-frame history.
         """
         quote = quote or {}
+        self._dual_admission_blocked_this_turn = True
         for candidate in self._dual_templates.get(symbol,{}).values():
             if any(r.get('plan_key') == candidate['plan_key']
                    for r in (*self.tracked.values(),*self.positions.values())):
@@ -842,10 +846,35 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                               and rotation.get('challenger') == symbol else {}))
             evidence = self.session_entries.timings.skipped(symbol,candidate,
                 self._io_signal[0].get('signal_session_id',''),reason,details_factory=details)
+            self._count_dual_opportunity(candidate, 'blocked:'+reason)
             if evidence is not None:
                 self._dual_reservation_log.record(evidence,now=time.time())
 
+    def _count_dual_opportunity(self, candidate, key, amount=1):
+        """Keep bounded owner-stage counts for current Signal candidates only."""
+        bar = int(candidate.get('order_bar_open_ms') or 0)
+        if not bar:
+            return
+        row = self._dual_opportunity_bars.setdefault(bar, {'owner_events': 0, 'registered': 0, 'blocked': {}})
+        if key.startswith('blocked:'):
+            reason = key[8:]
+            row['blocked'][reason] = row['blocked'].get(reason, 0) + amount
+        else:
+            row[key] = row.get(key, 0) + amount
+        self._dual_opportunity_bars.move_to_end(bar)
+        while len(self._dual_opportunity_bars) > 60:
+            self._dual_opportunity_bars.popitem(last=False)
+
+    def _dual_opportunity_snapshot(self, now):
+        current = int(now * 1000) // cfg.BAR_MS * cfg.BAR_MS
+        return {bar: dict(row, blocked=dict(row['blocked']))
+                for bar, row in self._dual_opportunity_bars.items()
+                if current - 59 * cfg.BAR_MS <= bar <= current}
+
     def _record_dual_reservation_failure(self, candidate, prices):
+        self._dual_admission_blocked_this_turn = True
+        self._count_dual_opportunity(candidate, 'blocked:reservation_'+
+            str(self.dual_book.last_entry_check.get('reason') or 'unknown'))
         evidence = self.session_entries.timings.skipped(
             candidate['symbol'],candidate,self._io_signal[0].get('signal_session_id',''),
             'dual_reservation_unavailable:'+self.dual_book.last_entry_check['reason'],
@@ -870,7 +899,17 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 self._check_exits(prices, now)
                 self._quote_checkpoint('risk_exits')
                 self._continue_dual_rotation(now)
-                return bool(tick.valid and self._admit_symbol(tick.symbol, tick, now))
+                candidates = tuple(self._dual_templates.get(tick.symbol, {}).values())
+                if tick.valid and candidates:
+                    self._count_dual_opportunity(candidates[0], 'owner_events')
+                self._dual_admission_blocked_this_turn = False
+                admitted = bool(tick.valid and self._admit_symbol(tick.symbol, tick, now))
+                if admitted:
+                    for candidate in candidates:
+                        self._count_dual_opportunity(candidate, 'registered')
+                elif tick.valid and candidates and not self._dual_admission_blocked_this_turn:
+                    self._count_dual_opportunity(candidates[0], 'blocked:owner_no_registration_reason')
+                return admitted
         finally:
             self._quote_checkpoint('entry_admission')
             self._owner_work.finish('quote',started,self._quote_segments)
@@ -975,6 +1014,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             ws = self.market.metrics()
             ws.update(runtime=self._runtime_source,entry_latency=self.session_entries.timings.summary(),
                 owner_work=self._owner_work.snapshot(),
+                dual_opportunity_bars=self._dual_opportunity_snapshot(now),
                 request_activity=self.client.request_activity.snapshot(queue_peaks=self.market.events.bar_peaks(),
                     market_load=self.market.diagnostics_bar_load()))
             if self.ledger._background is not None:
