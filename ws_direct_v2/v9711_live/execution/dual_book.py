@@ -94,9 +94,17 @@ class DualBook:
         return len(self.positions)+len(locks)
 
     def pending_groups(self):
-        # Cancel-requested and fate-unknown orders retain their group until
-        # exact terminal evidence arrives. A partial fill also holds a position.
+        # An explicitly rotated-out group releases admission capacity while
+        # its original exact identities stay tracked. A partly marked pair
+        # still counts; other cancels/unknowns retain their original slot.
+        return {pending_group_key(row) for row in self.orders.values() if not row.get('signal_follow')
+                and not (row.get('rotation_retiring') and row.get('cancel_requested'))}
+
+    def physical_pending_groups(self):
         return {pending_group_key(row) for row in self.orders.values() if not row.get('signal_follow')}
+
+    def rotation_retiring_groups(self):
+        return self.physical_pending_groups()-self.pending_groups()
 
     def follow_count(self):
         return sum(bool(row.get('signal_follow')) for row in self.orders.values())

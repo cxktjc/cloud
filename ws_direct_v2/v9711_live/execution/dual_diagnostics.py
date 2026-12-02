@@ -8,8 +8,8 @@ from ..dual_model import OFFSETS, GROSS_CAP
 
 RISK_LABELS = {
     'position_slots_full':'4个持仓名额已被实际持仓或退出锁占满',
-    'pending_groups_full':'8笔挂单名额已满（同币同bar NEW+BASE算1笔；待撤仍占用）',
-    'rotation_slot_reserved':'换单名额已保留给更近候选，等待原组精确终态及最新报价复核',
+    'pending_groups_full':'8笔挂单名额已满（同币同bar NEW+BASE算1笔；换单待撤不占，其他待撤仍占用）',
+    'rotation_slot_reserved':'换单名额已保留给更近候选，等待报价、账户或发送条件复核',
     'follow_orders_full':'独立3笔补挂单名额已满（不占普通挂单名额）',
     'external_flat_unconfirmed':'当前外部平仓证据待核对', 'reopen_cooldown':'当前重新开仓冷却中',
     'four_slots_reserved':'4槽已被持仓、挂单或退出锁占满', 'same_bar_exit_lock':'同bar退出后禁止重开',
@@ -73,12 +73,14 @@ def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
             blocked = feature.get('blocked',{}).get(leg,[])
             if current:
                 kind = '已补挂单（独立3张名额，不占普通8笔）' if current.get('signal_follow') else '已挂单（普通）'
+                if current.get('rotation_retiring'):
+                    kind = '换单旧组（独立待撤，不占普通8组）'
                 reason = kind+('，等待撤单确认' if current.get('cancel_requested') else '')
                 wait = float(current.get('cancel_not_before_epoch') or 0)-now
                 if current.get('cancel_requested') and wait > 0:
                     reason = kind+f'，未满15秒最短保留，{wait:.1f}秒后可撤'
                 if current.get('fate_unknown'):
-                    reason = '委托结果未知，按原CID核对中'
+                    reason = (kind+'，' if current.get('rotation_retiring') else '')+'委托结果未知，按原CID核对中'
             elif position:
                 reason = '已持有该腿'
             elif status == 'signal_reader_stale':
@@ -155,7 +157,7 @@ def rotation_lines(data):
     if not data:
         return []
     lines = ['普通挂单距离换组: 已启用；任意组数改善≥0.30个百分点，≥5组时≥0.22个百分点，'
-             '≥5组且旧组距离相近时≥0.10个百分点；整组撤换，待撤仍占8组名额。']
+             '≥5组且旧组距离相近时≥0.10个百分点；新组直接batch，换单旧组单独待撤，不等撤单确认。']
     pending = data.get('pending')
     if pending:
         lines.append(f'  换组进行中: {pending["victim"]} → {pending["challenger"]} '

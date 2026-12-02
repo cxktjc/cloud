@@ -58,7 +58,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_reservation_log = ReservationLog(LOG)
         self._dual_sync_cancel_after = float('-inf')
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261202-dual-distance-rotation-v13'
+        self._runtime_source['build'] = '20261202-dual-rotation-direct-v14'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -926,6 +926,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 signal_follow_order_count=self.dual_book.follow_count())
             comparison['actual'].update(pending_counts)
             comparison['capacity'].update(pending_counts, pending_group_count=len(groups),
+                physical_pending_group_count=len(self.dual_book.physical_pending_groups()),
+                rotation_retiring_group_count=len(self.dual_book.rotation_retiring_groups()),
                 pending_order_leg_count=len(ordinary),
                 pending_cancel_leg_count=sum(bool(r.get('cancel_requested')) for r in ordinary),
                 signal_follow_max_pending_orders=MAX_FOLLOW_ORDERS,signal_follow_position_stop=MAX_LEGS,
@@ -980,6 +982,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 close_history=self.ledger.state['dual_close_history'],
                 reserved_legs=self.dual_book.reserved_slots(), max_position_legs=MAX_LEGS,
                 pending_group_count=len(self.dual_book.pending_groups()),max_pending_groups=MAX_PENDING_GROUPS,
+                physical_pending_group_count=len(self.dual_book.physical_pending_groups()),
+                rotation_retiring_group_count=len(self.dual_book.rotation_retiring_groups()),
                 follow_order_count=self.dual_book.follow_count(),max_follow_orders=MAX_FOLLOW_ORDERS,
                 gross_reserved=self.dual_book.exposure(self._dual_prices()), gross_cap=GROSS_CAP,
                 gross_exposure=self.dual_book.exposure(self._dual_prices()),

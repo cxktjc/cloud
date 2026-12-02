@@ -265,7 +265,9 @@ class TradeTerminalView:
             (f'4仓/8笔普通挂单/3笔补挂/{f.get("gross_cap", 3):g}x限制: signal目标={capacity["signal_target_count"]} '
              f'trade持仓腿={capacity["actual_position_count"]}/4 '
              f'普通挂单={capacity.get("pending_group_count", 0)}/8 '
-             f'（委托{capacity.get("pending_order_leg_count", 0)}张，待撤{capacity.get("pending_cancel_leg_count", 0)}张） '
+             f'（物理{capacity.get("physical_pending_group_count", capacity.get("pending_group_count", 0))}组，'
+             f'换单待撤{capacity.get("rotation_retiring_group_count", 0)}组，'
+             f'委托{capacity.get("pending_order_leg_count", 0)}张，待撤{capacity.get("pending_cancel_leg_count", 0)}张） '
              f'补挂单={capacity.get("signal_follow_order_count", 0)}/3 '
              f'（含待撤{capacity.get("signal_follow_cancel_order_count", 0)}张） '
              f'持仓及退出锁={f.get("reserved_legs", 0)}/4 '
@@ -279,7 +281,7 @@ class TradeTerminalView:
             f'signal应挂单={capacity["signal_desired_count"]} '
             f'有价可评估={capacity["priced_desired_count"]} '
             f'近阈值={capacity["near_place_count"]}'),
-            ('双挂规则: 同币同bar NEW+BASE算1笔普通挂单，BASE单挂算1笔；待撤保留名额；成交后逐腿计仓。'
+            ('双挂规则: 同币同bar NEW+BASE算1笔普通挂单，BASE单挂算1笔；换单旧组独立待撤，新组直接batch；其他待撤保留名额；成交后逐腿计仓。'
              '补挂独立3笔不占普通8笔，沿用Signal原入场限价，挂出后固定数量；未成交挂单不计敞口，部分成交只计已成量。' if dual else
              f'补挂规则: signal原入场限价，挂出后固定数量，不随仓数变化撤改；最多额外{cfg.SIGNAL_FOLLOW_MAX_PENDING_ORDERS}单；'
             f'trade持仓≥{cfg.SIGNAL_FOLLOW_POSITION_STOP}时撤补挂单；普通挂单数不含补挂单。'),

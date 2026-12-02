@@ -82,10 +82,6 @@ class DualRotationMixin:
             if symbol != pending['challenger']:
                 return .0185 if at_most(gap,.0185) else None
             ceiling = min(POLICY.cancel_gap,pending['victim_gap']-pending['minimum_improvement'])
-            if not pending['victim_terminal'] and len(self.dual_book.pending_groups()) >= MAX_PENDING_GROUPS:
-                self._rotation_note('await_exact_group_terminal',**{
-                    k:pending[k] for k in ('victim','challenger','victim_gap','challenger_gap','minimum_improvement')})
-                return None
             if not at_most(gap,ceiling):
                 self._rotation_note('challenger_rebounded',victim=pending['victim'],challenger=symbol,
                     victim_gap=pending['victim_gap'],challenger_gap=gap,
@@ -96,8 +92,9 @@ class DualRotationMixin:
         if not at_most(gap,policy.cancel_gap):
             return None
         grouped = {}
+        active_groups = self.dual_book.pending_groups()
         for row in self.tracked.values():
-            if not row.get('signal_follow'):
+            if not row.get('signal_follow') and pending_group_key(row) in active_groups:
                 grouped.setdefault(pending_group_key(row),[]).append(row)
         # Another ordinary cancellation/unknown outcome already owns its slot.
         # Do not start a competing reservation against that exact identity.
@@ -154,26 +151,26 @@ class DualRotationMixin:
                  ','.join(r['client_order_id'] for r in rows))
         with self.entry_cancel_plan():
             for row in rows:
+                row['rotation_retiring'] = True
                 self._cancel_entry(row['client_order_id'],'replaced_by_closer')
-        # A real free group can carry the replacement while its exact victim
-        # rests/cancels. The victim still counts; full eight must await ACKs.
-        return min(policy.cancel_gap,old_gap-improvement) if len(grouped) < MAX_PENDING_GROUPS else None
+        # The entire marked victim group is now a separate cancel backlog.
+        # Its physical identity survives, but the challenger sends immediately.
+        return min(policy.cancel_gap,old_gap-improvement)
 
     def _continue_dual_rotation(self, now):
         pending = self._advance_dual_rotation(now)
         payload,status = self._io_signal
-        if (pending and (pending['victim_terminal'] or len(self.dual_book.pending_groups()) < MAX_PENDING_GROUPS)
-                and status == 'valid'
-                and payload.get('signal_ready')):
-            self._admit_symbol(pending['challenger'],None,now)
-        pending = self.ledger.state.get('dual_pending_rotation')
         if pending:
             # Covers a crash after durable reservation but before either cancel
             # was marked. Reuse the original exact CIDs and ACK-based timers.
             due = []
+            marked = False
             for victim in pending['victims']:
                 cid = victim['client_order_id']
                 row = self.tracked.get(cid)
+                if row is not None and not row.get('rotation_retiring'):
+                    row['rotation_retiring'] = True
+                    marked = True
                 if row is not None and (not row.get('cancel_requested') or now >= max(
                         float(row.get('cancel_not_before_epoch') or 0),float(row.get('cancel_retry_after') or 0))):
                     if self._network_io is None or not self._network_io.contains(('cancel',row['symbol'],cid)):
@@ -184,6 +181,11 @@ class DualRotationMixin:
                 with self.entry_cancel_plan():
                     for cid in due:
                         self._cancel_entry(cid,'replaced_by_closer')
+            if marked:
+                self.ledger.save()
+                self._publish_entry_gate()
+            if status == 'valid' and payload.get('signal_ready'):
+                self._admit_symbol(pending['challenger'],None,now)
 
     def _consume_dual_rotation(self, symbol, entries):
         pending = self.ledger.state.get('dual_pending_rotation')
@@ -204,7 +206,9 @@ class DualRotationMixin:
             improvement=POLICY.improvement,crowded_improvement=POLICY.crowded_improvement,
             similar_improvement=POLICY.similar_order_improvement,
             pending=dict(pending) if pending else None,last=getattr(self,'_dual_rotation_last',{}),
-            cancel_terminal_before_slot_reuse=True,max_groups=MAX_PENDING_GROUPS)
+            cancel_terminal_before_slot_reuse=False,max_groups=MAX_PENDING_GROUPS,
+            retiring_groups=len(self.dual_book.rotation_retiring_groups()),
+            physical_groups=len(self.dual_book.physical_pending_groups()))
 
     def _restore_dual_rotation(self, rejected):
         origin = rejected.get('rotation_origin')
