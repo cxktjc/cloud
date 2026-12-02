@@ -40,11 +40,12 @@ HANA全bar885条聚合成交、总量15215323；LYN全bar464条、总量5380715�
 
 HANA在公开市场上有明显提前进入范围的时段，不能把本笔直接归因于毫秒急跌。LYN的成交价进入范围后很快触价，但同样不能只靠公开成交推断服务器没有收到更早的bookTicker。现有面板两笔均没有精确登记/发单记录，必须继续核对当时Signal候选、账户/元数据、WS健康、有效报价、普通组/实际持仓和相对换组条件；不能直接指定一个历史拦截原因。
 
-生产最小查询：
+生产最小查询（分开两个窗口，只保留本币分组的断开/恢复，不能在两个窗口末尾共用 `tail`）：
 
 ```bash
 cd /opt/v9711-live/cloud/ws_direct_v2
-grep -aE '2026-12-02 15:(09|1[0-2]|2[4-7]):.*(HANAUSDT|LYNUSDT|dual reservation rejected summary=|dual Signal|market stream=.*(disconnected|DATA READY)|WS failure context)' var/state/trade.log | tail -n 160
+grep -aE '^2026-12-02 15:(09|10|11):.*(LYNUSDT|dual reservation rejected summary=|dual Signal|market stream=(aggTrade|bookTicker) group=4 (disconnected|DATA READY))' var/state/trade.log
+grep -aE '^2026-12-02 15:(24|25|26):.*(HANAUSDT|dual reservation rejected summary=|dual Signal|market stream=(aggTrade|bookTicker) group=3 (disconnected|DATA READY))' var/state/trade.log
 ```
 
 核对SONIC交易所精确NEW时间，以分解REST回包慢发生在接单前还是接单后：
@@ -90,3 +91,40 @@ grep -aE '2026-12-02 15:(09|1[0-2]|2[4-7]):.*(HANAUSDT|LYNUSDT|dual reservation 
 - 本机只修改代码、测试和文档；未部署、重启或下单。生效需要操作人更新并重启Trade，Signal无需因此重启。
 
 公开成交接口及时间字段来源：<https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data>。
+
+## 后续生产断线窗口复核
+
+用户随后提供上述旧查询的160行输出。其实际范围仅为 `15:25:52.998–15:27:58.025 UTC`，约125秒；旧命令共用的 `tail -n 160` 截掉了全部LYN入场窗口及HANA首次公开进入范围的 `15:25:48.548`。本段纠正查询截取方式，不把缺失日志当作未发生检查。
+
+对附件全部160行重新计数：
+
+| 项目 | 结果 |
+| --- | --- |
+| bookTicker异常断开 | 50次，涉及全部7组 |
+| aggTrade异常断开 | 3次，均为第3组 |
+| 异常文字 | 52次无关闭帧，1次握手超时 |
+| bookTicker连接存续时间中位数 | 13.133秒（包括1次零秒握手失败） |
+| 故障上下文快照 | 54条；其中最早一条对应的断开行已被截去 |
+| 故障快照队列长度 | 最大2，通常0；只是采样，不能反证整个窗口未发生积压 |
+| 快照中的10秒请求峰值 | 最大1次/秒；仅见一次LYN平仓请求，没有请求风暴证据 |
+| 快照中的循环延迟最大值 | 48.061ms；不是HANA/LYN某条行情的确切排队耗时 |
+
+第3组由两路共同的符号分组确定，HANA属于该组；LYN属于第4组。HANA相关已观察连接时序：
+
+| UTC | 记录 |
+| --- | --- |
+| 15:25:57.698 | 第3组aggTrade断开 |
+| 15:25:59.727 | 第3组aggTrade收到首条有效数据，首币FIGHT |
+| 15:26:03.347–03.348 | 公开HANA成交触及重建BASE限价 |
+| 15:26:04.682 | 第3组bookTicker断开 |
+| 15:26:06.684 | 第3组bookTicker收到首条有效数据，首币HANA |
+
+两段已知断开/首包区间均未覆盖公开触价时刻，但“分组DATA READY”只证明组内出现首条有效数据，不证明HANA当时已有满足150ms本机时效的准入报价。日志中的 `15:26:03.342` 恢复属于第4组，不能误认成HANA第3组恢复。断开日志记录的是程序观察到故障的时刻，也不能独自证明此前每一帧都完整及时到达。因此仍不能将本笔完全未登记定因为断线或队列丢失。
+
+复查实际运行的 `DualMarket._locked_quote_price`：它检查报价自己的组、代次、静默和时效；`DualMarket`覆盖了基类的全组健康方法，两路任一路有效即可参与入场。不存在“其他任意分组断开，就全局禁用HANA入场”的上述直接路径。Signal的candidate_templates由完成K线和warmup生成，tick镜像只用于展示/desired筛选，不能把镜像总体error直接等同于Trade没有候选。
+
+这些数秒到数十秒的断开不是程序设置的定期主动轮换：当前Trade未配置主动轮换或行情读取超时，程序在观察到连接故障后重连，并没有设置13秒主动关闭；库的ping/pong超时保护仍然存在。`no close frame received or sent`表示底层连接结束而没有完成WS关闭握手，无法只凭这一行指定网络节点、TLS关闭理由、限流或本地调度为根因。官方异常解释：<https://websockets.readthedocs.io/en/15.0/faq/common.html>。
+
+仓库已有早期同服务器独立Python/curl、心跳及TLS对照证据，见 `VALIDATION_WS_DISCONNECT_DIAGNOSTICS.md`；当时停止Trade后也复现过连接提前结束。这是历史旁证，不能替代本次15:26窗口的逐帧证据，也不应再次把增加ping或缩减分组当作已验证修复。
+
+本次仅更新审计和查询命令，没有改变队列、150ms准入报价时效、500ms队列预算、下单容忍度、订阅/重连或策略逻辑；未操作生产。v16的新增原因记录仍只对更新并重启后的观察生效，无法补写此前未知的HANA/LYN原因。上述15:27附近LYN平仓请求也没有精确腿/bar身份，不能用于补齐15:09的BASE委托记录。
