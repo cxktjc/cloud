@@ -106,7 +106,7 @@ class DualBook:
             float(p['quantity'])*(float(prices.get(p['symbol']) or p['entry_price'])-float(p['entry_price']))
             for p in self.positions.values())
 
-    def check_entry(self, candidate, *, prices, prepare, paired=False):
+    def check_entry(self, candidate, *, prices, prepare, paired=False, ignore_pending_capacity=False):
         """Read-only sizing/risk assessment shared by reservation and diagnostics."""
         symbol, leg, bar_ms = candidate['symbol'], candidate['strategy_leg'], int(candidate['order_bar_open_ms'])
         state = self.ledger.state
@@ -122,9 +122,13 @@ class DualBook:
         groups = self.pending_groups()
         if candidate.get('signal_follow') and self.follow_count() >= MAX_FOLLOW_ORDERS:
             return dict(ok=False,reason='follow_orders_full')
-        if (not candidate.get('signal_follow') and pending_group_key(candidate) not in groups
-                and len(groups) >= MAX_PENDING_GROUPS):
-            return dict(ok=False,reason='pending_groups_full')
+        if (not ignore_pending_capacity and not candidate.get('signal_follow')
+                and pending_group_key(candidate) not in groups):
+            rotation = state.get('dual_pending_rotation')
+            reserved = bool(rotation and (rotation['victim'],rotation['victim_bar_open_ms']) not in groups
+                and pending_group_key(candidate) != (rotation['challenger'],rotation['order_bar_open_ms']))
+            if len(groups)+reserved >= MAX_PENDING_GROUPS:
+                return dict(ok=False,reason='rotation_slot_reserved' if reserved else 'pending_groups_full')
         if time.time() < state.get('dual_entry_block_until', {}).get(symbol, 0):
             return dict(ok=False,reason='same_bar_exit_lock')
         if any(r['symbol'] == symbol and r.get('exit_reason') for r in occupied.values()):

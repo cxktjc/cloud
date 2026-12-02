@@ -1,0 +1,221 @@
+"""Restore distance comparison for exact ordinary NEW/BASE order groups."""
+import logging
+
+from .. import config as cfg
+from ..entry_policy import GapPolicy, at_most
+from .dual_book import pending_group_key, MAX_PENDING_GROUPS
+
+LOG = logging.getLogger('v9711.dual.trade')
+TERMINAL = {'FILLED','CANCELED','CANCELLED','EXPIRED','EXPIRED_IN_MATCH','REJECTED'}
+POLICY = GapPolicy()
+
+
+class DualRotationMixin:
+    def _rotation_plans(self, symbol, now):
+        plans = self._dual_templates.get(symbol, {})
+        return plans if plans and len({r['order_bar_open_ms'] for r in plans.values()}) == 1 and all(r['order_bar_open_ms'] <= now*1000 <
+            r['order_bar_open_ms']+cfg.BAR_MS for r in plans.values()) else {}
+
+    def _rotation_note(self, reason, **details):
+        self._dual_rotation_last = dict(reason=reason, **details)
+
+    @staticmethod
+    def _rotation_plan_signature(plans):
+        return [dict(plan_key=r['plan_key'],limit_price=r['limit_price'],exit_due_epoch=r['exit_due_epoch'])
+                for r in sorted(plans.values(),key=lambda r:r['plan_key'])]
+
+    def _advance_dual_rotation(self, now):
+        pending = self.ledger.state.get('dual_pending_rotation')
+        if not pending:
+            return None
+        payload,status = self._io_signal
+        plans = self._rotation_plans(pending['challenger'],now)
+        reason = None
+        if now*1000 >= pending['expires_at_ms']:
+            reason = 'order_bar_expired'
+        elif ((status != 'valid' and not self._dual_retention_only)
+              or not payload.get('signal_ready')):
+            reason = 'signal_unavailable'
+        elif self._rotation_plan_signature(plans) != pending['challenger_plans']:
+            reason = 'challenger_plan_changed'
+        terminal = []
+        for victim in pending['victims']:
+            cid = victim['client_order_id']
+            row = self.tracked.get(cid)
+            past = self.ledger.state['dual_entry_outcomes'].get(victim['plan_key']) or {}
+            if (cid in self.positions or (row and float(row.get('confirmed_filled_qty') or
+                    row.get('accounted_entry_qty') or 0) > 0)
+                    or past.get('cid') == cid and float(past.get('executed_qty') or 0) > 0):
+                reason = 'victim_filled'
+            terminal.append(not row and past.get('cid') == cid and past.get('status') in TERMINAL
+                            and float(past.get('executed_qty') or 0) == 0)
+        if reason:
+            self._rotation_note(reason,victim=pending['victim'],challenger=pending['challenger'])
+            self.ledger.state['dual_pending_rotation'] = None
+            self.ledger.save()
+            LOG.info('dual rotation cleared victim=%s challenger=%s reason=%s',
+                     pending['victim'],pending['challenger'],reason)
+            return None
+        ready = all(terminal)
+        if pending.get('victim_terminal') != ready:
+            pending['victim_terminal'] = ready
+            self.ledger.save()
+        return pending
+
+    def _rotation_preflight(self, plans, prices):
+        paired = 'NEW' in plans and 'BASE' in plans
+        checks = [self.dual_book.check_entry(r,prices=prices,prepare=self.client.prepare_limit,
+                    paired=paired,ignore_pending_capacity=True) for r in plans.values()]
+        blockers = [c for c in checks if not c['ok'] and c['reason'] != 'filled_plus_entry_gross_cap']
+        allowed = not blockers and any(c['ok'] for c in checks)
+        if not allowed:
+            self._rotation_note('challenger_not_executable',challenger=next(iter(plans.values()))['symbol'],
+                blocking_reason=(blockers or checks)[0]['reason'])
+        return allowed
+
+    def _dual_admission_ceiling(self, symbol, plans, quote, prices, now):
+        """Compare at most eight incumbents; no pool scan, network or new identity."""
+        anchor = plans.get('NEW') or plans['BASE']
+        gap = quote['selected']/anchor['limit_price']-1
+        pending = self._advance_dual_rotation(now)
+        if pending:
+            if symbol != pending['challenger']:
+                return .0185 if at_most(gap,.0185) else None
+            ceiling = min(POLICY.cancel_gap,pending['victim_gap']-pending['minimum_improvement'])
+            if not pending['victim_terminal'] and len(self.dual_book.pending_groups()) >= MAX_PENDING_GROUPS:
+                self._rotation_note('await_exact_group_terminal',**{
+                    k:pending[k] for k in ('victim','challenger','victim_gap','challenger_gap','minimum_improvement')})
+                return None
+            if not at_most(gap,ceiling):
+                self._rotation_note('challenger_rebounded',victim=pending['victim'],challenger=symbol,
+                    victim_gap=pending['victim_gap'],challenger_gap=gap,
+                    minimum_improvement=pending['minimum_improvement'],ceiling=ceiling)
+                return None
+            return ceiling
+        policy = POLICY
+        if not at_most(gap,policy.cancel_gap):
+            return None
+        grouped = {}
+        for row in self.tracked.values():
+            if not row.get('signal_follow'):
+                grouped.setdefault(pending_group_key(row),[]).append(row)
+        # Another ordinary cancellation/unknown outcome already owns its slot.
+        # Do not start a competing reservation against that exact identity.
+        if not grouped or any(r.get('cancel_requested') or r.get('fate_unknown') or
+                not r.get('entry_ack_observed') for rows in grouped.values() for r in rows):
+            return .0185 if at_most(gap,.0185) else None
+        ranked = []
+        for key,rows in grouped.items():
+            old_anchor = next((r for r in rows if r['strategy_leg']=='NEW'),rows[0])
+            # Match legacy _rank_price: resting orders use valid local OR
+            # prices; only the NEW send quote uses the stricter 150ms budget.
+            old_price = prices.get(key[0])
+            if old_price is None:
+                self._rotation_note('incumbent_quote_unavailable',victim=key[0],challenger=symbol)
+                return .0185 if at_most(gap,.0185) else None
+            old_gap = old_price/old_anchor['limit_price']-1
+            eligible = all(self._plan_retained(r) and r['client_order_id'] not in self.positions
+                and float(r.get('accounted_entry_qty') or 0) == 0
+                and float(r.get('confirmed_filled_qty') or 0) == 0 for r in rows)
+            members = {cid for r in rows for cid in (r.get('pair_members') or [r['client_order_id']])}
+            eligible = eligible and not any(cid in self.ledger.state.get('dual_slot_locks',{})
+                or cid in self.ledger.state['dual_external_history'] for cid in members)
+            # A filled sibling may already have left the ordinary order map.
+            eligible = eligible and not any(pending_group_key(p)==key for p in self.positions.values())
+            ranked.append((old_gap,key,rows,eligible))
+        victims = [r for r in ranked if r[3] and r[1][0] != symbol]
+        if not victims:
+            return .0185 if at_most(gap,.0185) else None
+        old_gap,key,rows,_ = max(victims,key=lambda r:(r[0],r[1]))
+        improvement,similar = policy.rotation_improvement(old_gap,len(grouped),
+            [r[0] for r in ranked if r[1] != key])
+        self._rotation_note('insufficient_improvement',victim=key[0],challenger=symbol,
+            victim_gap=old_gap,challenger_gap=gap,minimum_improvement=improvement,
+            similar_order_rule=similar)
+        if (not policy.replacement_allowed(old_gap,gap,ceiling=policy.cancel_gap,
+                count=len(grouped),minimum_improvement=improvement)
+                or not self._rotation_preflight(plans,prices)):
+            return .0185 if at_most(gap,.0185) else None
+        pending = dict(victim=key[0],victim_bar_open_ms=key[1],
+            victims=[dict(client_order_id=r['client_order_id'],plan_key=r['plan_key']) for r in rows],
+            challenger=symbol,challenger_plan_keys=sorted(r['plan_key'] for r in plans.values()),
+            challenger_plans=self._rotation_plan_signature(plans),
+            order_bar_open_ms=anchor['order_bar_open_ms'],expires_at_ms=anchor['order_bar_open_ms']+cfg.BAR_MS,
+            original_group_count=len(grouped),victim_gap=old_gap,challenger_gap=gap,
+            minimum_improvement=improvement,similar_order_rule=similar,
+            requested_at_epoch=now,victim_terminal=False)
+        self.ledger.state['dual_pending_rotation'] = pending
+        self.ledger.save()  # Reservation survives ACK loss and restart before either cancel.
+        self._rotation_note('reserved',**{k:pending[k] for k in
+            ('victim','challenger','victim_gap','challenger_gap','minimum_improvement','similar_order_rule')})
+        LOG.info('dual group rotation reserved victim=%s challenger=%s groups=%s old_gap=%.6f '
+                 'new_gap=%.6f minimum_improvement=%.6f similar=%s cids=%s',
+                 key[0],symbol,len(grouped),old_gap,gap,improvement,similar,
+                 ','.join(r['client_order_id'] for r in rows))
+        with self.entry_cancel_plan():
+            for row in rows:
+                self._cancel_entry(row['client_order_id'],'replaced_by_closer')
+        # A real free group can carry the replacement while its exact victim
+        # rests/cancels. The victim still counts; full eight must await ACKs.
+        return min(policy.cancel_gap,old_gap-improvement) if len(grouped) < MAX_PENDING_GROUPS else None
+
+    def _continue_dual_rotation(self, now):
+        pending = self._advance_dual_rotation(now)
+        payload,status = self._io_signal
+        if (pending and (pending['victim_terminal'] or len(self.dual_book.pending_groups()) < MAX_PENDING_GROUPS)
+                and status == 'valid'
+                and payload.get('signal_ready')):
+            self._admit_symbol(pending['challenger'],None,now)
+        pending = self.ledger.state.get('dual_pending_rotation')
+        if pending:
+            # Covers a crash after durable reservation but before either cancel
+            # was marked. Reuse the original exact CIDs and ACK-based timers.
+            due = []
+            for victim in pending['victims']:
+                cid = victim['client_order_id']
+                row = self.tracked.get(cid)
+                if row is not None and (not row.get('cancel_requested') or now >= max(
+                        float(row.get('cancel_not_before_epoch') or 0),float(row.get('cancel_retry_after') or 0))):
+                    if self._network_io is None or not self._network_io.contains(('cancel',row['symbol'],cid)):
+                        due.append(cid)
+            if due:
+                # Waiting 15s does not refresh scheduler metadata on every WS
+                # event; the existing owner timer wakes the actual due work.
+                with self.entry_cancel_plan():
+                    for cid in due:
+                        self._cancel_entry(cid,'replaced_by_closer')
+
+    def _consume_dual_rotation(self, symbol, entries):
+        pending = self.ledger.state.get('dual_pending_rotation')
+        if pending and pending['challenger'] == symbol and entries:
+            for row in entries:
+                row['rotation_origin'] = dict(pending)
+            self.ledger.state['dual_pending_rotation'] = None
+            self._rotation_note('replacement_registered',victim=pending['victim'],challenger=symbol,
+                victim_gap=pending['victim_gap'],challenger_gap=pending['challenger_gap'],
+                minimum_improvement=pending['minimum_improvement'])
+            self.ledger.save()
+            LOG.info('dual group rotation replacement registered victim=%s challenger=%s cids=%s',
+                     pending['victim'],symbol,','.join(r['client_order_id'] for r in entries))
+
+    def _dual_rotation_feedback(self):
+        pending = self.ledger.state.get('dual_pending_rotation')
+        return dict(enabled=True,comparison='signed_gap_to_NEW_anchor_or_BASE_only',
+            improvement=POLICY.improvement,crowded_improvement=POLICY.crowded_improvement,
+            similar_improvement=POLICY.similar_order_improvement,
+            pending=dict(pending) if pending else None,last=getattr(self,'_dual_rotation_last',{}),
+            cancel_terminal_before_slot_reuse=True,max_groups=MAX_PENDING_GROUPS)
+
+    def _restore_dual_rotation(self, rejected):
+        origin = rejected.get('rotation_origin')
+        if not origin or self.ledger.state.get('dual_pending_rotation'):
+            return
+        members = rejected.get('pair_members') or [rejected['client_order_id']]
+        outcomes = {row['cid']:row for key in origin['challenger_plan_keys']
+                    if (row := self.ledger.state['dual_entry_outcomes'].get(key)) and row.get('cid') in members}
+        if any(cid in self.tracked or cid in self.positions or not outcomes.get(cid,{}).get('retry')
+               or outcomes[cid].get('status') != 'REJECTED' for cid in members):
+            return  # Accepted, unknown and filled siblings must never be resent.
+        self.ledger.state['dual_pending_rotation'] = dict(origin)
+        self.ledger.save()
+        LOG.info('dual rotation restored after locally rejected replacement challenger=%s',origin['challenger'])

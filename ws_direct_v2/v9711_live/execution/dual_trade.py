@@ -21,6 +21,7 @@ from ..local_poll import CachedJsonFile
 from .dual_book import DualBook, MAX_PENDING_GROUPS, MAX_FOLLOW_ORDERS
 from .dual_follow import DualFollowMixin
 from .dual_fill_evidence import DualFillEvidenceMixin
+from .dual_rotation import DualRotationMixin
 from .dual_diagnostics import pair_diagnostics
 from .reservation_log import ReservationLog
 from .cancel_pacing import ENTRY_CANCEL_MIN_AGE_SECONDS, ENTRY_CANCEL_INTERVAL_SECONDS
@@ -37,7 +38,7 @@ LOG = logging.getLogger('v9711.dual.trade')
 TERMINAL = {'FILLED', 'CANCELED', 'CANCELLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED'}
 
 
-class DualTrade(DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
+class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
     def __init__(self, **kwargs):
         self._dual_active = False
         self._dual_fill_price_ready = True
@@ -57,7 +58,7 @@ class DualTrade(DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
         self._dual_reservation_log = ReservationLog(LOG)
         self._dual_sync_cancel_after = float('-inf')
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261202-dual-fill-evidence-v12'
+        self._runtime_source['build'] = '20261202-dual-distance-rotation-v13'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -71,6 +72,7 @@ class DualTrade(DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
         self.ledger.state.setdefault('dual_retired_closes', {})
         self.ledger.state.setdefault('dual_external_history', {})
         self.ledger.state.setdefault('dual_external_flat_seen', {})
+        self.ledger.state.setdefault('dual_pending_rotation', None)
         self.session_entries.leg_aware = True
         self._publish_entry_gate()
 
@@ -382,6 +384,7 @@ class DualTrade(DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
                 cid=cid, status='REJECTED', retry=retry, retry_after=time.time()+.25,error=str(error),
                 signal_follow=bool(row.get('signal_follow')))
             self.ledger.forget(symbol=row['symbol'], client_order_id=cid, order_id=row.get('order_id'))
+            self._restore_dual_rotation(row)
         self.ledger.save()
         LOG.warning('dual entry leg=%s cid=%s unknown=%s error=%s',
                     row['strategy_leg'], cid, ambiguous, diagnostic['submit_error'])
@@ -698,13 +701,15 @@ class DualTrade(DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
             return False
         quote = self.market.admission_quote(symbol, event=tick)
         price = quote.get('selected')
-        plans = self._dual_templates[symbol]
+        plans = self._rotation_plans(symbol,now)
+        if not plans:
+            return False
         plan_bar = next(iter(plans.values()))['order_bar_open_ms']
         if any(t['symbol'] == symbol and t['entry_bar_open_ms'] != plan_bar
                for t in self._dual_follow_targets.values()):
             return False  # Active Signal legs follow their original entry, not a newer bar.
         anchor = plans.get('NEW') or plans.get('BASE')
-        if price is None or (price-anchor['limit_price'])/anchor['limit_price'] > .0185+1e-12:
+        if price is None:
             return False
         prices = self._dual_prices()
         prices[symbol] = price
@@ -724,6 +729,16 @@ class DualTrade(DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
             if any(past and (not past.get('retry') or now < past.get('retry_after',0))
                    for r in candidates for past in (self.ledger.state['dual_entry_outcomes'].get(r['plan_key']),)):
                 return False
+        elif any(r.get('plan_key') == anchor['plan_key']
+                 for r in (*self.tracked.values(),*self.positions.values())):
+            return False
+        else:
+            past = self.ledger.state['dual_entry_outcomes'].get(anchor['plan_key'])
+            if past and (not past.get('retry') or now < past.get('retry_after',0)):
+                return False
+        ceiling = self._dual_admission_ceiling(symbol,plans,quote,prices,now)
+        if ceiling is None:
+            return False
         entries = []
         with self.ledger.dispatch_group():
             pair_rows = {}
@@ -755,20 +770,22 @@ class DualTrade(DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
                     continue
                 # Paired BASE uses the same NEW-anchor selection envelope;
                 # each request still carries and rechecks its own fixed limit.
-                ceiling = (anchor['limit_price']*(1+.0185)-row['limit_price'])/row['limit_price']
-                row.update(qualify_quote(quote, row['limit_price'], ceiling), entry_quote_policy='tiered_admission')
+                leg_ceiling = (anchor['limit_price']*(1+ceiling)-row['limit_price'])/row['limit_price']
+                row.update(qualify_quote(quote, row['limit_price'], leg_ceiling), entry_quote_policy='tiered_admission')
                 context = dict(quote.get('timing') or {})
                 context.update(decision_epoch_ms=now*1000, _decision_ns=time.monotonic_ns(),
-                    event_received_epoch_ms=tick.received_epoch_ms, _event_received_ns=tick.received_ns,
                     dequeued_epoch_ms=now*1000, _dequeued_ns=time.monotonic_ns(),
-                    trigger_source=tick.source, trigger_symbol=symbol,
-                    trigger_price=float(tick.price), trigger_exchange_time_ms=tick.exchange_ms,
-                    admission_price=price, evaluation_source='ws_event')
+                    admission_price=price, evaluation_source='ws_event' if tick is not None else 'rotation_maintenance')
+                if tick is not None:
+                    context.update(event_received_epoch_ms=tick.received_epoch_ms, _event_received_ns=tick.received_ns,
+                        trigger_source=tick.source, trigger_symbol=symbol,
+                        trigger_price=float(tick.price), trigger_exchange_time_ms=tick.exchange_ms)
                 self.session_entries.timings.register(symbol, row['client_order_id'],
                     dict(row, _entry_timing_context=context), session_id=payload.get('signal_session_id', ''))
                 self.session_entries.timings.mark(row['client_order_id'], 'registered')
                 entries.append(row)
                 self.ledger.save()
+            self._consume_dual_rotation(symbol,entries)
             fields = ('symbol', 'client_order_id', 'limit_price', 'notional', 'order_bar_open_ms')
             if len(entries) == 2:
                 requests = [dict({k: r[k] for k in fields}, strategy_leg=r['strategy_leg']) for r in entries]
@@ -815,6 +832,7 @@ class DualTrade(DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
                 prices = self._risk_prices()
                 self._check_exits(prices, now)
                 self._quote_checkpoint('risk_exits')
+                self._continue_dual_rotation(now)
                 return bool(tick.valid and self._admit_symbol(tick.symbol, tick, now))
         finally:
             self._quote_checkpoint('entry_admission')
@@ -870,6 +888,7 @@ class DualTrade(DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
                     if row.get('cancel_requested'):
                         self._cancel_entry(cid, row['cancel_reason'])
             self._check_exits(self._risk_prices(), now)
+            self._continue_dual_rotation(now)
             self._publish_entry_gate()
             self._maintenance_checkpoint('entry_cancels_exits_gate')
         if now-self._dual_last_feedback >= 3 or self.once:
@@ -957,6 +976,7 @@ class DualTrade(DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
                 equity=self.dual_book.equity(self._dual_prices()),
                 positions=self.positions, open_orders=orders,
                 pending_fill_evidence=pending_fill_prices,
+                dual_rotation=self._dual_rotation_feedback(),
                 close_history=self.ledger.state['dual_close_history'],
                 reserved_legs=self.dual_book.reserved_slots(), max_position_legs=MAX_LEGS,
                 pending_group_count=len(self.dual_book.pending_groups()),max_pending_groups=MAX_PENDING_GROUPS,

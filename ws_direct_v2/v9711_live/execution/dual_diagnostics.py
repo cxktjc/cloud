@@ -9,6 +9,7 @@ from ..dual_model import OFFSETS, GROSS_CAP
 RISK_LABELS = {
     'position_slots_full':'4个持仓名额已被实际持仓或退出锁占满',
     'pending_groups_full':'8笔挂单名额已满（同币同bar NEW+BASE算1笔；待撤仍占用）',
+    'rotation_slot_reserved':'换单名额已保留给更近候选，等待原组精确终态及最新报价复核',
     'follow_orders_full':'独立3笔补挂单名额已满（不占普通挂单名额）',
     'external_flat_unconfirmed':'当前外部平仓证据待核对', 'reopen_cooldown':'当前重新开仓冷却中',
     'four_slots_reserved':'4槽已被持仓、挂单或退出锁占满', 'same_bar_exit_lock':'同bar退出后禁止重开',
@@ -147,4 +148,34 @@ def pair_lines(data):
         lines.append('  暂无逐币明细，等待Signal特征发布')
     if data.get('total_symbols',0)>len(data.get('rows',[])):
         lines.append(f'  本屏{len(data["rows"])} / 全池{data["total_symbols"]}币对')
+    return lines
+
+
+def rotation_lines(data):
+    if not data:
+        return []
+    lines = ['普通挂单距离换组: 已启用；任意组数改善≥0.30个百分点，≥5组时≥0.22个百分点，'
+             '≥5组且旧组距离相近时≥0.10个百分点；整组撤换，待撤仍占8组名额。']
+    pending = data.get('pending')
+    if pending:
+        lines.append(f'  换组进行中: {pending["victim"]} → {pending["challenger"]} '
+            f'发起时原组距离={pending["victim_gap"]:+.4%} 新组距离={pending["challenger_gap"]:+.4%} '
+            f'所需改善={pending["minimum_improvement"]:.4%} '
+            f'旧组全部零成交终态={pending["victim_terminal"]}；遵守15秒保留及逐张撤单1.5秒间隔。')
+    last = data.get('last') or {}
+    labels = dict(incumbent_quote_unavailable='旧组缺有效报价，暂不能比较',
+        insufficient_improvement='距离改善未达换组门槛',await_exact_group_terminal='等待旧组全部精确终态',
+        challenger_rebounded='新候选反弹，当前距离不再满足原换组门槛',
+        challenger_not_executable='新候选数量、仓位或风控检查未通过',
+        victim_filled='旧组成交，取消换组预留',challenger_plan_changed='新候选计划已变化',
+        signal_unavailable='Signal不可用',order_bar_expired='原入场bar到期',
+        reserved='换组预留已登记',replacement_registered='新组已登记发送')
+    if last:
+        line = f'  最近比较: {last.get("victim", "-")} → {last.get("challenger", "-")}：'+labels.get(last['reason'],last['reason'])
+        for key,label in (('victim_gap','旧组'),('challenger_gap','新组'),('minimum_improvement','所需改善')):
+            if key in last:
+                line += f' {label}={last[key]:+.4%}'
+        if last.get('blocking_reason'):
+            line += '：'+RISK_LABELS.get(last['blocking_reason'],last['blocking_reason'])
+        lines.append(line)
     return lines
