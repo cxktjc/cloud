@@ -831,8 +831,13 @@ class ExchangeClient(BatchEntryMixin):
     def _fast_unknown_since(self, ledger: OwnershipLedger, *, symbol: str,
                             client_order_id: str, order_id: Any,
                             now: float) -> float | None:
-        """Only actionable, unacknowledged entry/close attempts use fast queries."""
+        """Unacknowledged attempts and positively filled, unpriced receipts use fast queries."""
         intent = ledger.intents.get(f'c:{client_order_id}') or {}
+        for section,field,pending_key in (('tracked_orders','client_order_id','entry_fill_pending'),
+                ('owned_positions','close_client_order_id','close_fill_pending')):
+            pending = exact_slot(ledger,section,symbol,client_order_id,field).get(pending_key)
+            if pending and 0 < _finite(pending.get('first_seen_epoch')) <= now:
+                return _finite(pending['first_seen_epoch'])
         if intent.get('kind') == 'entry' and self._can_confirm_unacknowledged_absence(
                 ledger, symbol=symbol, client_order_id=client_order_id,
                 order_id=order_id, now=now):
@@ -951,9 +956,13 @@ class ExchangeClient(BatchEntryMixin):
             pass
         intent = ledger.intents.get(f'c:{client_order_id}') or {}
         tracked = exact_slot(ledger, 'tracked_orders', symbol, client_order_id, 'client_order_id')
+        closing = exact_slot(ledger,'owned_positions',symbol,client_order_id,'close_client_order_id')
+        pricing_pending = tracked.get('entry_fill_pending') or closing.get('close_fill_pending')
         def valid_evidence(result):
             if not matches_order_identity(result, symbol=symbol,
                                           client_order_id=client_order_id, order_id=order_id):
+                return False
+            if pricing_pending and _finite(result.get('executedQty'))+1e-10 < pricing_pending['quantity']:
                 return False
             # A pre-upgrade reused CID may still be awaiting its new ACK.
             # Its older terminal stream/cache must not retire this attempt.
@@ -1036,14 +1045,14 @@ class ExchangeClient(BatchEntryMixin):
             ledger, symbol=symbol, client_order_id=client_order_id, now=now)
         fast_since = queue_due if queue_due is not None else (self._fast_unknown_since(
             ledger, symbol=symbol, client_order_id=client_order_id,
-            order_id=order_id, now=now) if not payload else None)
+            order_id=order_id, now=now) if not payload or pricing_pending else None)
         if fast_since is not None:
             seed = fast_since
         started = ledger.unknown_since(key, now=seed)
         grace = (cfg.ORDER_UNKNOWN_FALLBACK_SECONDS if fast_since is not None
                  else cfg.ORDER_REST_FALLBACK_SECONDS)
         grace_start = fast_since if fast_since is not None else started
-        if (payload and queue_due is None and updated > 0
+        if (payload and not pricing_pending and queue_due is None and updated > 0
                 and -2 <= now - updated < cfg.ORDER_REST_FALLBACK_SECONDS):
             return payload, True
         if now - grace_start < grace or not self.enabled or self.dry_run:
@@ -1079,8 +1088,8 @@ class ExchangeClient(BatchEntryMixin):
             # Cache broker evidence across a missing terminal stream event.
             # Do not query again each cycle when the local row stays old NEW.
             state['failures'] = state['not_found'] = 0
-            state['next_query_epoch'] = now + (ORDER_QUERY_RETRY_SECONDS
-                if queue_due is not None else ORDER_QUERY_MAX_RETRY_SECONDS)
+            state['next_query_epoch'] = now + (cfg.ORDER_UNKNOWN_QUERY_INTERVAL_SECONDS if pricing_pending else
+                ORDER_QUERY_RETRY_SECONDS if queue_due is not None else ORDER_QUERY_MAX_RETRY_SECONDS)
             state['confirmed_snapshot'] = dict(result)
             if complete_terminal(result):
                 state['confirmed_terminal'] = dict(result)

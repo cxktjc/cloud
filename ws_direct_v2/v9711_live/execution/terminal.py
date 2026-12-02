@@ -503,6 +503,11 @@ class TradeTerminalView:
                          f'signal导入版本={sync.get("signal_revision", "-")} '
                          f'导入仓位={sync.get("imported_position_count", 0)}；不自动重新同步')
         if diagnostics:
+            for pending in f.get('pending_fill_evidence') or []:
+                lines.insert(-1, f'成交均价待核对: {pending["symbol"]}[{pending["strategy_leg"]}] '
+                    f'{pending["phase"]} CID={pending["client_order_id"]} '
+                    f'已报告成交量={pending["quantity"]} 状态={pending["status"]}；'
+                    '保留原订单身份，暂停新入场，继续精确成交核对及已有持仓退出。')
             lines.insert(-1, 'Entry plan: status={desired_status} signal_ready={signal_ready} '
                          'plan_ready={plan_ready} published={published} executable={priced_executable}'
                          .format(**dict(diagnostics, published=diagnostics.get('template_total', diagnostics['published']))))

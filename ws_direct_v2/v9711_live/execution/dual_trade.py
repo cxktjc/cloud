@@ -20,6 +20,7 @@ from ..dual_signal import EXECUTION_MODE
 from ..local_poll import CachedJsonFile
 from .dual_book import DualBook, MAX_PENDING_GROUPS, MAX_FOLLOW_ORDERS
 from .dual_follow import DualFollowMixin
+from .dual_fill_evidence import DualFillEvidenceMixin
 from .dual_diagnostics import pair_diagnostics
 from .reservation_log import ReservationLog
 from .cancel_pacing import ENTRY_CANCEL_MIN_AGE_SECONDS, ENTRY_CANCEL_INTERVAL_SECONDS
@@ -36,9 +37,10 @@ LOG = logging.getLogger('v9711.dual.trade')
 TERMINAL = {'FILLED', 'CANCELED', 'CANCELLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED'}
 
 
-class DualTrade(DualFollowMixin, DirectTrade):
+class DualTrade(DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
     def __init__(self, **kwargs):
         self._dual_active = False
+        self._dual_fill_price_ready = True
         self._dual_last_feedback = 0.
         self._dual_risk = CachedJsonFile(cfg.STATE_DIR/'dual_risk_bars.json')
         self._dual_risk_revision = -1
@@ -55,7 +57,7 @@ class DualTrade(DualFollowMixin, DirectTrade):
         self._dual_reservation_log = ReservationLog(LOG)
         self._dual_sync_cancel_after = float('-inf')
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261201-dual-cancel-pacing-v11'
+        self._runtime_source['build'] = '20261202-dual-fill-evidence-v12'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -188,9 +190,10 @@ class DualTrade(DualFollowMixin, DirectTrade):
         prices = self._dual_prices()
         equity = self.dual_book.equity(prices)
         gross = self.dual_book.exposure(prices)
+        self._dual_fill_price_ready = not self._pending_fill_prices()
         capacity_ok = (equity > 0
             and all(row['symbol'] in prices for row in self.positions.values())
-            and gross <= GROSS_CAP*equity+1e-10)
+            and gross <= GROSS_CAP*equity+1e-10 and self._dual_fill_price_ready)
         allowed = {cid for cid, row in rows.items()
                             if not row.get('cancel_requested') and
                             gross+self.dual_book.remaining_entry_notional(row,prices) <= GROSS_CAP*equity+1e-10 and
@@ -209,7 +212,8 @@ class DualTrade(DualFollowMixin, DirectTrade):
             else:
                 allowed.difference_update(members)
         allowed = frozenset(allowed)
-        gate = dict(dual_contract=True, ready=status == 'valid' and bool(payload.get('signal_ready')),
+        gate = dict(dual_contract=True, ready=status == 'valid' and bool(payload.get('signal_ready'))
+                    and self._dual_fill_price_ready,
             signal_status=status, expires=float(payload.get('expires_at_epoch') or 0),
             account_deadline=self._account_deadline, capacity_ok=capacity_ok,
             reserved_legs=self.dual_book.reserved_slots(), allowed=allowed,
@@ -287,15 +291,22 @@ class DualTrade(DualFollowMixin, DirectTrade):
             raise RuntimeError('dual entry evidence identity conflict; reservation retained')
         status = str(result.get('status') or '').upper()
         qty = float(result.get('executedQty') or 0.)
-        avg = float(result.get('avgPrice') or 0.)
         accounted = float(row.get('accounted_entry_qty') or 0.)
+        if not math.isfinite(qty) or qty < 0 or qty > row['qty']+1e-8:
+            raise RuntimeError('dual entry cumulative quantity conflict; reservation retained')
+        result = self._priced_fill_result(row,result,phase='entry')
+        if result is None:
+            return
+        status = str(result.get('status') or '').upper()
+        avg = float(result.get('avgPrice') or 0.)
         if not math.isfinite(qty) or qty < accounted-1e-10 or qty > row['qty']+1e-8:
             raise RuntimeError('dual entry cumulative quantity conflict; reservation retained')
         if qty > 0:
             if not math.isfinite(avg) or avg <= 0:
                 raise RuntimeError('dual fill lacks exact average price; reservation retained')
-            notional = qty*avg
-            fee = self._fee(result, notional)
+            notional = float(row['accounted_entry_notional']) if result.get('_reuse_accounted_cost') else qty*avg
+            fee = (float(row.get('accounted_entry_fees') or 0.)
+                   if result.get('_reuse_accounted_fee') else self._fee(result,notional))
             delta = qty-accounted
             delta_cost = notional-float(row.get('accounted_entry_notional') or 0.)
             delta_fee = fee-float(row.get('accounted_entry_fees') or 0.)
@@ -349,7 +360,8 @@ class DualTrade(DualFollowMixin, DirectTrade):
         if error is None:
             self._entry_result(cid, value)
             return
-        ambiguous = submit_error_is_ambiguous(error) or cid in self.positions
+        ambiguous = (submit_error_is_ambiguous(error) or cid in self.positions
+                     or float(row.get('confirmed_filled_qty') or 0.) > 0)
         self.session_entries.timings.mark(cid,'owner_ack')
         absent = (not ambiguous and isinstance(error, EntrySendGateRejection)
                   and error.reason == 'confirmed_absent_before_retry')
@@ -458,15 +470,22 @@ class DualTrade(DualFollowMixin, DirectTrade):
         cid, symbol = pos['close_client_order_id'], pos['symbol']
         if not matches_order_identity(result, symbol=symbol, client_order_id=cid, order_id=pos.get('close_order_id')):
             raise RuntimeError('dual close identity conflict; original close retained')
-        qty, avg = float(result.get('executedQty') or 0.), float(result.get('avgPrice') or 0.)
+        qty = float(result.get('executedQty') or 0.)
         accounted = float(pos.get('close_accounted_qty') or 0.)
+        if not math.isfinite(qty) or qty < 0 or qty > pos['close_quantity']+1e-8:
+            raise RuntimeError('dual close cumulative quantity conflict')
+        result = self._priced_fill_result(pos,result,phase='close')
+        if result is None:
+            return
+        avg = float(result.get('avgPrice') or 0.)
         if not math.isfinite(qty) or qty < accounted-1e-10 or qty > pos['close_quantity']+1e-8:
             raise RuntimeError('dual close cumulative quantity conflict')
         if qty > 0:
             if not math.isfinite(avg) or avg <= 0:
                 raise RuntimeError('dual close fill lacks average price')
-            notional = qty*avg
-            fee = self._fee(result, notional)
+            notional = float(pos['close_accounted_notional']) if result.get('_reuse_accounted_cost') else qty*avg
+            fee = (float(pos.get('close_accounted_fees') or 0.)
+                   if result.get('_reuse_accounted_fee') else self._fee(result,notional))
             delta, delta_cost = qty-accounted, notional-float(pos.get('close_accounted_notional') or 0.)
             delta_fee = fee-float(pos.get('close_accounted_fees') or 0.)
             self.ledger.state['realized_balance'] += delta_cost-delta*pos['entry_price']-delta_fee
@@ -497,6 +516,7 @@ class DualTrade(DualFollowMixin, DirectTrade):
                     pos.pop(field, None)
                 pos['close_retry_after'] = time.time()+.25
         self.ledger.save()
+        self._publish_entry_gate()
 
     def _request_exit(self, key, reason):
         pos = self.positions.get(key)
@@ -524,7 +544,7 @@ class DualTrade(DualFollowMixin, DirectTrade):
                 return
             if error is None:
                 self._close_result(key, value)
-            elif submit_error_is_ambiguous(error):
+            elif submit_error_is_ambiguous(error) or current.get('close_fill_pending'):
                 current.update(close_status='UNKNOWN', close_submit_failed_at_epoch=time.time(), close_error=str(error))
                 self.ledger.save()
             else:
@@ -909,6 +929,10 @@ class DualTrade(DualFollowMixin, DirectTrade):
                 blockers=[] if status=='valid' and payload.get('signal_ready') else [
                     status if status!='valid' else payload.get('readiness_reason') or status],
                 selected_to_place=[r['symbol']+'['+r['strategy_leg']+']' for r in self.tracked.values()])
+            pending_fill_prices = self._pending_fill_prices()
+            if pending_fill_prices:
+                diagnostics['plan_ready'] = False
+                diagnostics['blockers'].append('fill_price_pending')
             orders = {key:dict(row,quantity=row['qty'],mark_price=prices.get(row['symbol']),
                               entry_timing=self.session_entries.timings.order(key)) for key,row in self.tracked.items()}
             closes = {p['symbol']+'['+p['strategy_leg']+']':dict(phase=p.get('close_phase'),status=p.get('close_status'),
@@ -932,6 +956,7 @@ class DualTrade(DualFollowMixin, DirectTrade):
                 realized_balance=self.ledger.state['realized_balance'],
                 equity=self.dual_book.equity(self._dual_prices()),
                 positions=self.positions, open_orders=orders,
+                pending_fill_evidence=pending_fill_prices,
                 close_history=self.ledger.state['dual_close_history'],
                 reserved_legs=self.dual_book.reserved_slots(), max_position_legs=MAX_LEGS,
                 pending_group_count=len(self.dual_book.pending_groups()),max_pending_groups=MAX_PENDING_GROUPS,

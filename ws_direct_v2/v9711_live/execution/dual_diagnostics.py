@@ -101,7 +101,8 @@ def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
                 if past and (not past.get('retry') or now < past.get('retry_after',0)):
                     reason = f'本bar该腿已处理 status={past.get("status")}；'+str(past.get('error') or '不重复发单')
                 elif not trade._account_send_allowed():
-                    reason = '账户快照或交易连接尚未允许发单'
+                    reason = ('精确订单已有成交量，均价待核对，暂停新入场'
+                              if trade._pending_fill_prices() else '账户快照或交易连接尚未允许发单')
                 elif not trade._precision_ready:
                     reason = '交易精度尚未就绪'
                 elif valuation_missing:
