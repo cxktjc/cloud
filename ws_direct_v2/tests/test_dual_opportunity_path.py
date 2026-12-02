@@ -1,0 +1,115 @@
+"""Distinguish queue loss, admission refusal and final ingress rebound rejection."""
+from copy import deepcopy
+import json
+import unittest
+from unittest.mock import patch
+
+from tests import test_dual_trade as fixtures
+from v9711_live import config as cfg
+from v9711_live.execution.terminal import TradeTerminalView
+
+
+class DualOpportunityPathTests(unittest.TestCase):
+    def setUp(self):
+        self.h = fixtures.DualTradeTests('test_same_symbol_pair_is_one_batch_with_two_recoverable_identities')
+        self.h.setUp()
+        self.addCleanup(self.h.doCleanups)
+        self.trade = self.h.trade
+        self.market = self.trade.market
+        self.trade._load_dual_signal(self.h.case.now)
+        self.market.events.enable_ingress_screening()
+        self.market.coalesce_equal_trades = True
+
+    def attempts(self, leg='NEW'):
+        return self.trade.session_entries.timings.attempts_for(dict(symbol='N0USDT',strategy_leg=leg,
+            entry_bar_open_ms=self.h.case.bar,signal_session_id='dual-test',position_id=''))
+
+    def test_qualifying_event_reaches_owner_and_sends_both_exact_legs(self):
+        before = self.market.counts['decided']
+        self.h.event(price=1.017)
+        self.assertGreater(self.market.counts['decided'],before)
+        self.assertEqual(len(self.h.batches),1)
+        self.assertEqual(len(self.h.batches[0]),2)
+        for leg in ('NEW','BASE'):
+            self.assertEqual(self.attempts(leg)['sent'],1)
+            self.assertEqual(self.attempts(leg)['latest']['status'],'NEW')
+
+    def test_far_screening_preserves_crossing_but_rebound_can_fail_final_send_check(self):
+        stamp = int(self.h.case.now*1000)
+        for price in ('1.04','1.017','1.04'):
+            self.market.update('N0USDT',price,stamp)
+        seen = []
+        def owner(tick):
+            seen.append(tick.price)
+            return self.trade.on_tick(tick)
+        while not self.market.events.empty():
+            tick = self.market.events.get_nowait()
+            try:
+                if tick is not None:
+                    self.market.decide(tick,owner)
+            finally:
+                self.market.events.task_done()
+        self.assertEqual(seen,['1.017','1.04'])
+        self.assertEqual(self.market.counts['screened_far'],1)
+        self.assertFalse(self.h.batches)
+        for leg in ('NEW','BASE'):
+            attempt = self.attempts(leg)
+            self.assertEqual((attempt['registered'],attempt['sent']),(1,0))
+            self.assertEqual(attempt['latest']['status'],'SUBMIT_REJECTED')
+            self.assertAlmostEqual(attempt['latest']['admission_price'],1.017)
+            self.assertIn('neither tick nor bid0 qualifies',attempt['last_error']['submit_error'])
+
+    def test_near_queue_event_outside_initial_admission_records_both_legs_without_ids(self):
+        before = deepcopy(self.trade.ledger.state)
+        with patch('v9711_live.execution.dual_trade.LOG.info') as log:
+            self.h.event(price=1.0195)
+            for _ in range(20):
+                self.h.event(price=1.0195)
+            self.assertEqual(log.call_count,1)
+        self.assertFalse(self.h.batches)
+        self.assertEqual(self.trade.ledger.state,before)
+        self.assertFalse(self.trade.ledger.intents)
+        for leg in ('NEW','BASE'):
+            attempt = self.attempts(leg)
+            self.assertEqual(attempt['last_skip'],'dual_admission_distance_rejected')
+            self.assertEqual(attempt['registered'],0)
+            detail = attempt['last_skip_detail']
+            self.assertEqual(detail['stage'],'admission')
+            self.assertEqual(detail['pending_groups'],0)
+            self.assertAlmostEqual(detail['selected'],1.0195)
+            self.assertAlmostEqual(detail['rotation']['challenger_gap'],.0195)
+        self.trade.step(now=self.h.case.now)
+        feedback = json.loads(cfg.EXECUTION_FEEDBACK_FILE.read_text(encoding='utf-8'))
+        feedback['session_entry_stats']['recent_unfilled_entries'] = [dict(symbol='N0USDT',
+            strategy_leg='NEW',entry_bar_open_ms=self.h.case.bar,entry_available_ms=self.h.case.bar+180000,
+            signal_active=False,unfilled_reason='local_not_sent',order_attempts=self.attempts())]
+        text = TradeTerminalView()._format(feedback)
+        self.assertIn('本次报价未通过首次准入或相对换单条件',text)
+        self.assertIn('该原因首次准入检查=',text)
+        self.assertIn('普通组=0/8',text)
+
+    def test_account_unavailable_before_registration_is_recorded_without_financial_snapshot(self):
+        with patch.object(self.trade,'_account_send_allowed',return_value=False):
+            self.h.event(price=1.017)
+        for leg in ('NEW','BASE'):
+            attempt = self.attempts(leg)
+            self.assertEqual(attempt['last_skip'],'account_not_ready_before_registration')
+            self.assertNotIn('equity',attempt['last_skip_detail'])
+        self.assertFalse(self.trade.tracked)
+        self.assertFalse(self.trade.ledger.intents)
+
+    def test_missing_metadata_and_unavailable_quotes_have_distinct_pre_id_evidence(self):
+        self.trade._precision_ready = False
+        self.h.event(price=1.017)
+        self.assertEqual(self.attempts()['last_skip'],'dual_metadata_not_ready')
+        self.trade._precision_ready = True
+        with patch.object(self.market,'admission_quote',return_value=dict(selected=None,
+                tick=None,bid0=None,reason='admission_quote_expired')):
+            self.trade._admit_symbol('N0USDT',None,self.h.case.now)
+        self.assertEqual(self.attempts()['last_skip'],'admission_quote_expired')
+        self.assertEqual(len(self.attempts()['reservation_rejections']),2)
+        self.assertFalse(self.h.batches)
+
+
+if __name__ == '__main__':
+    unittest.main()

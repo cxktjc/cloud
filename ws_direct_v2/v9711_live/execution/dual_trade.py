@@ -58,7 +58,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_reservation_log = ReservationLog(LOG)
         self._dual_sync_cancel_after = float('-inf')
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261202-dual-fill-eight-before-rotation-v15'
+        self._runtime_source['build'] = '20261202-dual-admission-evidence-v16'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -696,8 +696,13 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
 
     def _admit_symbol(self, symbol, tick, now):
         payload, status = self._io_signal
-        if (status != 'valid' or not payload.get('signal_ready') or not self._account_send_allowed()
-                or not self._precision_ready or not self._dual_templates.get(symbol)):
+        if status != 'valid' or not payload.get('signal_ready') or not self._dual_templates.get(symbol):
+            return False
+        if not self._account_send_allowed():
+            self._record_dual_admission_failure(symbol,'account_not_ready_before_registration')
+            return False
+        if not self._precision_ready:
+            self._record_dual_admission_failure(symbol,'dual_metadata_not_ready')
             return False
         quote = self.market.admission_quote(symbol, event=tick)
         price = quote.get('selected')
@@ -707,13 +712,16 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         plan_bar = next(iter(plans.values()))['order_bar_open_ms']
         if any(t['symbol'] == symbol and t['entry_bar_open_ms'] != plan_bar
                for t in self._dual_follow_targets.values()):
+            self._record_dual_admission_failure(symbol,'dual_other_bar_follow_active',quote)
             return False  # Active Signal legs follow their original entry, not a newer bar.
         anchor = plans.get('NEW') or plans.get('BASE')
         if price is None:
+            self._record_dual_admission_failure(symbol,quote.get('reason') or 'dual_no_admission_quote',quote)
             return False
         prices = self._dual_prices()
         prices[symbol] = price
         if any(row['symbol'] not in prices for row in self.positions.values()):
+            self._record_dual_admission_failure(symbol,'dual_position_valuation_unavailable',quote)
             return False  # No new risk while an existing leg cannot be valued.
         paired = 'NEW' in plans and 'BASE' in plans
         if paired:
@@ -738,6 +746,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 return False
         ceiling = self._dual_admission_ceiling(symbol,plans,quote,prices,now)
         if ceiling is None:
+            self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
             return False
         entries = []
         with self.ledger.dispatch_group():
@@ -807,6 +816,34 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         if entries and self._network_io is not None:
             time.sleep(0)
         return bool(entries)
+
+    def _record_dual_admission_failure(self, symbol, reason, quote=None):
+        """First per-plan evidence for owner decisions that precede reservation.
+
+        Does not invent evidence for ingress-screened/never-received quotes,
+        allocate IDs, prepare quantities, or persist a market-frame history.
+        """
+        quote = quote or {}
+        for candidate in self._dual_templates.get(symbol,{}).values():
+            if any(r.get('plan_key') == candidate['plan_key']
+                   for r in (*self.tracked.values(),*self.positions.values())):
+                continue
+            def details():
+                rotation = getattr(self,'_dual_rotation_last',{})
+                return dict(stage='admission',reason=reason,symbol=symbol,
+                    strategy_leg=candidate['strategy_leg'],order_bar_open_ms=candidate['order_bar_open_ms'],
+                    signal_limit_price=candidate['limit_price'],
+                    tick=quote.get('tick'),bid0=quote.get('bid0'),selected=quote.get('selected'),
+                    quote_reason=quote.get('reason'),quote_time_ms=(quote.get('timing') or {}).get('exchange_time_ms'),
+                    quote_received_ms=(quote.get('timing') or {}).get('received_epoch_ms'),
+                    pending_groups=len(self.dual_book.pending_groups()),pending_group_cap=MAX_PENDING_GROUPS,
+                    follow_orders=self.dual_book.follow_count(),follow_order_cap=MAX_FOLLOW_ORDERS,
+                    rotation=(dict(rotation) if reason == 'dual_admission_distance_rejected'
+                              and rotation.get('challenger') == symbol else {}))
+            evidence = self.session_entries.timings.skipped(symbol,candidate,
+                self._io_signal[0].get('signal_session_id',''),reason,details_factory=details)
+            if evidence is not None:
+                self._dual_reservation_log.record(evidence,now=time.time())
 
     def _record_dual_reservation_failure(self, candidate, prices):
         evidence = self.session_entries.timings.skipped(

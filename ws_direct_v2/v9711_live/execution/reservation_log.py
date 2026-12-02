@@ -23,6 +23,9 @@ class ReservationLog:
             'reserved_slots', 'slot_cap', 'pending_groups', 'pending_group_cap',
             'pending_order_legs', 'follow_orders', 'follow_order_cap',
             'gross_exposure', 'gross_cap')}
+        if evidence.get('stage') == 'admission':
+            bucket['state'].update({field:evidence.get(field) for field in
+                ('stage','tick','bid0','selected','quote_reason','quote_time_ms','quote_received_ms','rotation')})
         self._emit(key, bucket, now=now)
         if self.logger.isEnabledFor(logging.DEBUG):
             self.logger.debug('dual reservation rejected snapshot=%s',

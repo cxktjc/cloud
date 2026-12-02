@@ -576,7 +576,18 @@ class TradeTerminalView:
                                  if attempts.get('sent') else '最近一次登记前拦截')
                         block.append(f'      {label}：{reason}')
                     detail = attempts.get('last_skip_detail')
-                    if detail:
+                    if detail and detail.get('stage') == 'admission':
+                        block.append(f'      该原因首次准入检查={iso_ms(detail["checked_at_epoch"]*1000)} '
+                                     f'tick={detail.get("tick")} bid0={detail.get("bid0")} '
+                                     f'选用报价={detail.get("selected")} '
+                                     f'普通组={detail["pending_groups"]}/{detail["pending_group_cap"]} '
+                                     f'补挂={detail["follow_orders"]}/{detail["follow_order_cap"]}')
+                        rotation = detail.get('rotation') or {}
+                        if rotation:
+                            block.append(f'        距离判断={rotation.get("reason")} '
+                                         f'新组距离={rotation.get("challenger_gap")} '
+                                         f'改善门槛={rotation.get("minimum_improvement")}')
+                    if detail and detail.get('stage') != 'admission':
                         block.append(f'      该原因首次拦截快照={iso_ms(detail["checked_at_epoch"]*1000)} '
                                      f'{"持仓及退出锁" if "position_legs" in detail else "历史合并槽位"}={detail["reserved_slots"]}/{detail["slot_cap"]} '
                                      f'普通挂单={detail.get("pending_groups", "历史未记录")}/{detail.get("pending_group_cap", 8)} '
