@@ -81,9 +81,29 @@ class DualRotationMixin:
         gap = quote['selected']/anchor['limit_price']-1
         pending = self._advance_dual_rotation(now)
         if pending:
-            if symbol != pending['challenger']:
-                return .0185 if at_most(gap,.0185) else None
             ceiling = min(POLICY.cancel_gap,pending['victim_gap']-pending['minimum_improvement'])
+            if symbol != pending['challenger']:
+                if (anchor['order_bar_open_ms'] == pending['order_bar_open_ms']
+                        and gap < float(pending['challenger_gap'])
+                        and at_most(gap,ceiling)
+                        and self._rotation_preflight(plans,prices)):
+                    previous = pending['challenger']
+                    pending.update(challenger=symbol,
+                        challenger_plan_keys=sorted(r['plan_key'] for r in plans.values()),
+                        challenger_plans=self._rotation_plan_signature(plans),
+                        challenger_gap=gap)
+                    self.ledger.save()
+                    self._rotation_note('challenger_replaced',victim=pending['victim'],
+                        previous_challenger=previous,challenger=symbol,
+                        victim_gap=pending['victim_gap'],challenger_gap=gap,
+                        minimum_improvement=pending['minimum_improvement'])
+                    LOG.info('dual group rotation challenger replaced victim=%s previous=%s challenger=%s '
+                             'old_gap=%.6f new_gap=%.6f minimum_improvement=%.6f cids=%s',
+                             pending['victim'],previous,symbol,pending['victim_gap'],gap,
+                             pending['minimum_improvement'],
+                             ','.join(v['client_order_id'] for v in pending['victims']))
+                    return ceiling
+                return .0185 if at_most(gap,.0185) else None
             if not at_most(gap,ceiling):
                 self._rotation_note('challenger_rebounded',victim=pending['victim'],challenger=symbol,
                     victim_gap=pending['victim_gap'],challenger_gap=gap,

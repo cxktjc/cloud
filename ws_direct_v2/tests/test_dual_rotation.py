@@ -250,6 +250,27 @@ class DualRotationTests(unittest.TestCase):
         check = self.trade.dual_book.check_entry(plan,prices=self.trade._dual_prices(),prepare=self.trade.client.prepare_limit)
         self.assertEqual(check['reason'],'rotation_slot_reserved')
 
+    def test_closer_executable_challenger_takes_over_waiting_rotation_reservation(self):
+        pending = self.reserve()
+        self.trade.market.reject_entry_quotes('N8USDT')
+        self.h.event('BUSDT',price=1.014)
+        self.assertIsNone(self.pending())
+        self.assertEqual(len(self.h.batches),9)
+        self.assertEqual(len(self.h.batches[-1]),2)
+        self.assertTrue(all(r['symbol']=='BUSDT' for r in self.h.batches[-1]))
+        origin = next(r['rotation_origin'] for r in self.trade.tracked.values() if r['symbol']=='BUSDT')
+        self.assertEqual(origin['challenger'],'BUSDT')
+        self.assertEqual(origin['victims'],pending['victims'])
+        self.assertTrue(all(self.trade.tracked[v['client_order_id']]['cancel_requested']
+                            for v in pending['victims']))
+
+    def test_worse_challenger_cannot_take_over_reserved_rotation(self):
+        pending = self.reserve()
+        self.trade.market.reject_entry_quotes('N8USDT')
+        self.h.event('BUSDT',price=1.016)
+        self.assertEqual(self.pending()['challenger'],pending['challenger'])
+        self.assertEqual(len(self.h.batches),8)
+
     def test_both_zero_fill_terminals_allow_one_new_batch_without_exceeding_eight(self):
         pending = self.reserve()
         self.terminal(pending)

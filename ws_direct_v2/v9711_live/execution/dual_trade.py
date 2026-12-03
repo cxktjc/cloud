@@ -192,7 +192,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
 
     def _dual_prices(self):
         symbols = {r['symbol'] for r in (*self.tracked.values(), *self.positions.values())}
-        return self.market.entry_prices(symbols)
+        price_view = getattr(self.market, 'risk_prices', self.market.entry_prices)
+        return price_view(symbols)
 
     def _risk_prices(self):
         return {symbol: quote['selected'] for symbol in {p['symbol'] for p in self.positions.values()}

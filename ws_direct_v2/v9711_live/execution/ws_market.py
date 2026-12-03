@@ -824,6 +824,18 @@ class DualMarket(DirectMarket):
                         entries[symbol] = value
         return entries
 
+    def risk_prices(self, symbols=None):
+        symbols = self.symbols if symbols is None else symbols
+        clock, prices = self._quote_clock(), {}
+        for feed in (self, self.book):
+            with feed._lock:
+                for symbol in symbols:
+                    tick = feed.quote_tick(symbol, feed.processed.get(symbol))
+                    value = self._locked_quote_price(feed, tick, clock)
+                    if value is not None and (symbol not in prices or value < prices[symbol]):
+                        prices[symbol] = value
+        return prices
+
     def entry_timing(self, symbol, source):
         feed = self.book if source == 'bid0' else self
         with feed._lock:

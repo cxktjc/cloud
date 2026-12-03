@@ -83,6 +83,22 @@ class DualMarketTests(unittest.TestCase):
         self.market.book.group_connected(1)
         compare({})
 
+    def test_risk_marks_ignore_entry_retry_cutoffs_but_still_require_fresh_quotes(self):
+        self.quote()
+        watermarks = self.market.send_quote('XUSDT')['observed_watermarks']
+        self.market.reject_entry_quotes('XUSDT', watermarks)
+        self.assertEqual(self.market.entry_prices({'XUSDT'}), {})
+        self.assertEqual(self.market.risk_prices({'XUSDT'}), {'XUSDT': 1.01})
+
+        self.quote(tick=None, bid=1.02, update_id=2)
+        self.assertEqual(self.market.entry_prices({'XUSDT'}), {'XUSDT': 1.02})
+        self.assertEqual(self.market.risk_prices({'XUSDT'}), {'XUSDT': 1.02})
+
+        self.market.book.group_failed(1, 'disconnected')
+        self.assertEqual(self.market.risk_prices({'XUSDT'}), {'XUSDT': 1.03})
+        self.market.group_failed(1, 'disconnected')
+        self.assertEqual(self.market.risk_prices({'XUSDT'}), {})
+
     def test_single_feed_disconnect_does_not_block_the_other(self):
         self.quote()
         self.market.group_failed(1, 'tick disconnected')
