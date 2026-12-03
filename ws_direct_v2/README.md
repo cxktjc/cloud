@@ -1,5 +1,10 @@
 # v9711 WS-DIRECT v2：dual_final 双挂单
 
+一次性只清空Trade本地仓位（交易所仓位保留）：停止Trade后运行
+`python -B -m scripts.clear_trade_positions --apply`；不加 `--apply` 只预览。
+自动备份，余额、收益历史、挂单、退出锁、Signal及其他状态保持；正常交易的新成交仍会记仓。
+命令与恢复说明见[本地仓位清空工具](VALIDATION_CLEAR_TRADE_POSITIONS_20261203.md)。
+
 2026-12-03容量等待修正：单腿订单预留失败时保留容量等待记录，只有实际登记成功才移除，
 避免逐条行情重复打印 `dual capacity waiter added`，并保留名额释放后的无新行情重试。
 验证见[容量等待记录修复](VALIDATION_CAPACITY_WAITER_20261203.md)。
