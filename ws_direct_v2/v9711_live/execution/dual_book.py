@@ -127,6 +127,8 @@ class DualBook:
         slots = len(self.positions)+sum(due > time.time() for due in state.get('dual_slot_locks', {}).values())
         if slots >= MAX_LEGS:
             return dict(ok=False,reason='position_slots_full')
+        if paired and slots + 2 > MAX_LEGS:
+            return dict(ok=False,reason='position_slots_full',required_slots=2,available_slots=MAX_LEGS-slots)
         groups = self.pending_groups()
         if candidate.get('signal_follow') and self.follow_count() >= MAX_FOLLOW_ORDERS:
             return dict(ok=False,reason='follow_orders_full')

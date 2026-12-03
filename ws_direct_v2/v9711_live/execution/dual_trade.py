@@ -11,7 +11,7 @@ import json
 import logging
 import math
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 
 from .. import config as cfg
@@ -59,6 +59,11 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_reservation_log = ReservationLog(LOG)
         self._dual_sync_cancel_after = float('-inf')
         self._dual_opportunity_bars = OrderedDict()
+        self._dual_capacity_wait = OrderedDict()
+        self._dual_capacity_retry_queue = deque()
+        self._dual_capacity_release_seq = 0
+        self._dual_capacity_last_slots = MAX_LEGS
+        self._dual_capacity_available = 0
         self._dual_admission_blocked_this_turn = False
         super().__init__(**kwargs)
         self._runtime_source['build'] = '20261202-dual-opportunity-stage-v17'
@@ -70,6 +75,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
     def _activate_dual(self):
         self.dual_book = DualBook(self.ledger)
         self._dual_active = True
+        self._dual_capacity_last_slots = self.dual_book.reserved_slots()
         self.ledger.state.setdefault('dual_entry_outcomes', {})
         self.ledger.state.setdefault('dual_close_history', {})
         self.ledger.state.setdefault('dual_retired_closes', {})
@@ -149,6 +155,14 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                     continue
                 groups.setdefault(row['symbol'], {})[row['strategy_leg']] = dict(row)
             self._dual_templates = groups
+            self._dual_capacity_wait = OrderedDict(
+                (symbol, waiter) for symbol, waiter in self._dual_capacity_wait.items()
+                if symbol in groups and all(
+                    int(row['order_bar_open_ms']) == waiter['bar_open_ms']
+                    for row in groups[symbol].values()))
+            active_waiters = set(self._dual_capacity_wait)
+            self._dual_capacity_retry_queue = deque(
+                symbol for symbol in self._dual_capacity_retry_queue if symbol in active_waiters)
             self._dual_last_signal_revision = self._desired_reader.revision
             templates = {symbol: max(rows.values(), key=lambda r: r['limit_price'])
                          for symbol, rows in groups.items()}
@@ -156,6 +170,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 self._templates = templates
         if not ready:
             self._dual_templates = {}
+            self._dual_capacity_wait.clear()
+            self._dual_capacity_retry_queue.clear()
             if self._templates:
                 self._templates = {}
             self._dual_last_signal_revision = -1  # Revalidate same bytes after a transient gate.
@@ -300,6 +316,11 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         accounted = float(row.get('accounted_entry_qty') or 0.)
         if not math.isfinite(qty) or qty < 0 or qty > row['qty']+1e-8:
             raise RuntimeError('dual entry cumulative quantity conflict; reservation retained')
+        if qty < accounted-1e-10:
+            LOG.warning('dual stale entry cumulative quantity ignored symbol=%s leg=%s cid=%s '
+                        'reported=%s accounted=%s status=%s', row['symbol'], row['strategy_leg'],
+                        cid, qty, accounted, status)
+            return
         result = self._priced_fill_result(row,result,phase='entry')
         if result is None:
             return
@@ -370,6 +391,10 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             self.session_entries.timings.outcome(cid, quote_history=history)
         if error is None:
             self._entry_result(cid, value)
+            LOG.info('dual entry ack symbol=%s leg=%s cid=%s status=%s executed_qty=%s '
+                     'order_id=%s transport=%s', row['symbol'], row['strategy_leg'], cid,
+                     str(value.get('status') or '').upper(), value.get('executedQty') or 0,
+                     value.get('orderId') or '', timing.get('transport') or 'unknown')
             return
         ambiguous = (submit_error_is_ambiguous(error) or cid in self.positions
                      or float(row.get('confirmed_filled_qty') or 0.) > 0)
@@ -486,6 +511,11 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         accounted = float(pos.get('close_accounted_qty') or 0.)
         if not math.isfinite(qty) or qty < 0 or qty > pos['close_quantity']+1e-8:
             raise RuntimeError('dual close cumulative quantity conflict')
+        if qty < accounted-1e-10:
+            LOG.warning('dual stale close cumulative quantity ignored symbol=%s leg=%s cid=%s '
+                        'reported=%s accounted=%s status=%s', symbol, pos['strategy_leg'], cid,
+                        qty, accounted, str(result.get('status') or '').upper())
+            return
         result = self._priced_fill_result(pos,result,phase='close')
         if result is None:
             return
@@ -805,6 +835,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 entries.append(row)
                 self.ledger.save()
             self._consume_dual_rotation(symbol,entries)
+            self._dual_capacity_wait.pop(symbol, None)
             fields = ('symbol', 'client_order_id', 'limit_price', 'notional', 'order_bar_open_ms')
             if len(entries) == 2:
                 requests = [dict({k: r[k] for k in fields}, strategy_leg=r['strategy_leg']) for r in entries]
@@ -826,6 +857,69 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         if entries and self._network_io is not None:
             time.sleep(0)
         return bool(entries)
+
+    def _remember_dual_capacity_wait(self, candidate):
+        symbol = candidate['symbol']
+        existing = self._dual_capacity_wait.get(symbol)
+        if existing and existing['bar_open_ms'] == candidate['order_bar_open_ms']:
+            return
+        self._dual_capacity_wait[symbol] = dict(
+            bar_open_ms=int(candidate['order_bar_open_ms']),
+            release_seq=self._dual_capacity_release_seq)
+        self._dual_capacity_wait.move_to_end(symbol)
+        LOG.info('dual capacity waiter added symbol=%s bar=%s waiters=%s',
+                 symbol, candidate['order_bar_open_ms'], len(self._dual_capacity_wait))
+
+    def _retry_dual_capacity_waiters(self, now):
+        """Retry capacity-blocked current-bar candidates only after a real slot release."""
+        slots = self.dual_book.reserved_slots()
+        previous = self._dual_capacity_last_slots
+        self._dual_capacity_last_slots = slots
+        if slots < previous:
+            self._dual_capacity_release_seq += 1
+            self._dual_capacity_available += previous - slots
+            self._dual_capacity_retry_queue = deque(
+                symbol for symbol, waiter in self._dual_capacity_wait.items()
+                if waiter['release_seq'] < self._dual_capacity_release_seq)
+        elif slots > previous:
+            self._dual_capacity_available = max(0, self._dual_capacity_available-(slots-previous))
+        self._dual_capacity_available = min(self._dual_capacity_available, MAX_LEGS-slots)
+        if slots >= MAX_LEGS or self._dual_capacity_available <= 0 or not self._dual_capacity_wait:
+            self._dual_capacity_retry_queue.clear()
+            return
+
+        payload, status = self._io_signal
+        if status != 'valid' or not payload.get('signal_ready'):
+            self._dual_capacity_wait.clear()
+            self._dual_capacity_retry_queue.clear()
+            self._dual_capacity_available = 0
+            return
+
+        scanned = 0
+        while self._dual_capacity_retry_queue and scanned < 16:
+            symbol = self._dual_capacity_retry_queue.popleft()
+            waiter = self._dual_capacity_wait.get(symbol)
+            if waiter is None:
+                continue
+            plans = self._dual_templates.get(symbol) or {}
+            if (not plans or any(int(row['order_bar_open_ms']) != waiter['bar_open_ms']
+                                 for row in plans.values())
+                    or now * 1000 >= waiter['bar_open_ms'] + cfg.BAR_MS):
+                self._dual_capacity_wait.pop(symbol, None)
+                continue
+            waiter['release_seq'] = self._dual_capacity_release_seq
+            scanned += 1
+            if self._dual_capacity_available < 2 and len(plans) > 1:
+                continue
+            admitted = self._admit_symbol(symbol, None, now)
+            if admitted:
+                admitted_plans = self._rotation_plans(symbol, now)
+                self._dual_capacity_available = max(0, self._dual_capacity_available-len(admitted_plans))
+            # Rejections do not consume a released slot. Work in small batches
+            # so a large full-capacity queue cannot stall the market owner.
+            if self._dual_capacity_available <= 0 or self.dual_book.reserved_slots() >= MAX_LEGS:
+                self._dual_capacity_retry_queue.clear()
+                break
 
     def _record_dual_admission_failure(self, symbol, reason, quote=None):
         """First per-plan evidence for owner decisions that precede reservation.
@@ -882,8 +976,14 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
 
     def _record_dual_reservation_failure(self, candidate, prices):
         self._dual_admission_blocked_this_turn = True
-        self._count_dual_opportunity(candidate, 'blocked:reservation_'+
-            str(self.dual_book.last_entry_check.get('reason') or 'unknown'))
+        reason = str(self.dual_book.last_entry_check.get('reason') or 'unknown')
+        if reason == 'position_slots_full':
+            slots = self.dual_book.reserved_slots()
+            if slots > self._dual_capacity_last_slots:
+                self._dual_capacity_available = max(0, self._dual_capacity_available-(slots-self._dual_capacity_last_slots))
+            self._dual_capacity_last_slots = slots
+            self._remember_dual_capacity_wait(candidate)
+        self._count_dual_opportunity(candidate, 'blocked:reservation_'+reason)
         evidence = self.session_entries.timings.skipped(
             candidate['symbol'],candidate,self._io_signal[0].get('signal_session_id',''),
             'dual_reservation_unavailable:'+self.dual_book.last_entry_check['reason'],
@@ -906,6 +1006,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 self._enforce_position_cap()
                 prices = self._risk_prices()
                 self._check_exits(prices, now)
+                self._retry_dual_capacity_waiters(now)
                 self._quote_checkpoint('risk_exits')
                 self._continue_dual_rotation(now)
                 candidates = tuple(self._dual_templates.get(tick.symbol, {}).values())
@@ -973,6 +1074,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                     if row.get('cancel_requested'):
                         self._cancel_entry(cid, row['cancel_reason'])
             self._check_exits(self._risk_prices(), now)
+            self._retry_dual_capacity_waiters(now)
             self._continue_dual_rotation(now)
             self._publish_entry_gate()
             self._maintenance_checkpoint('entry_cancels_exits_gate')

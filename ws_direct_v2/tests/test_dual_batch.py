@@ -32,6 +32,23 @@ class DualBatchTests(unittest.TestCase):
             self.assertIsNone(error)
             self.assertEqual(value['clientOrderId'], row['client_order_id'])
 
+    def test_quote_preflight_log_is_emitted_before_batch_request(self):
+        order = []
+        self.client._entry_send_check = Mock(return_value=dict(
+            entry_qualified_by='depth', entry_tick=None, entry_bid0=98.,
+            entry_tick_gap=None, entry_depth_gap=.01, entry_gap_ceiling=.0185))
+        self.client._post_batch_orders.side_effect = lambda orders: (
+            order.append('request') or [dict(symbol=o['symbol'], clientOrderId=o['newClientOrderId'],
+                orderId=i+1, status='NEW', executedQty='0') for i,o in enumerate(orders)])
+        from unittest.mock import patch
+        original = self.client._log_entry_quote
+        def logged(symbol, cid, detail):
+            order.append('quote_log')
+            original(symbol, cid, detail)
+        with patch.object(type(self.client), '_log_entry_quote', side_effect=logged):
+            self.client.place_dual_limit_pair(self.rows)
+        self.assertEqual(order, ['quote_log', 'quote_log', 'request'])
+
     def test_legacy_batch_still_rejects_duplicate_symbols(self):
         with self.assertRaises(ConfirmedSubmitRejection):
             self.client.place_limit_batch(self.rows)

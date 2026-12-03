@@ -185,6 +185,18 @@ class DualBookTests(unittest.TestCase):
         restored = OwnershipLedger(self.ledger.path,self.ledger.state_path)
         self.assertEqual(set(restored.state['tracked_orders']),set(rows[0]['pair_members']))
 
+    def test_pair_requires_two_available_position_slots(self):
+        self.book.positions.update({str(i):dict(symbol=f'H{i}',strategy_leg='NEW',
+            entry_bar_open_ms=self.bar,quantity=1.,entry_price=1.) for i in range(3)})
+        prepare = lambda *args:self.fail('full pair must be rejected before sizing')
+        rows = self.book.reserve_pair([self.row('NEW'),self.row('BASE')],prices={},prepare=prepare)
+        self.assertIsNone(rows)
+        self.assertEqual(self.book.last_entry_check['reason'],'position_slots_full')
+        self.assertEqual(self.book.last_entry_check['required_slots'],2)
+        self.assertEqual(self.book.last_entry_check['available_slots'],1)
+        self.assertFalse(self.book.orders)
+        self.assertFalse(self.ledger.intents)
+
     def test_pair_invalid_other_quantity_never_allocates_or_sends_a_singleton(self):
         def prepare(symbol,limit,amount):
             return dict(ok=True,price=str(limit),qty='.5') if limit==97.5 else dict(ok=False,reason='invalid filter')

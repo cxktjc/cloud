@@ -63,6 +63,35 @@ class DualFillEvidenceTests(unittest.TestCase):
         self.assertAlmostEqual(self.trade.positions[self.cid]['entry_price'],.99)
         self.assertFalse(self.trade._pending_fill_prices())
 
+    def test_stale_entry_cumulative_quantity_is_ignored(self):
+        self.trade._entry_result(self.cid,self.result(qty=5,status='PARTIALLY_FILLED',price=.99))
+        self.trade._entry_result(self.cid,self.result(qty=0,status='NEW',price=0))
+        self.assertEqual(self.trade.positions[self.cid]['quantity'],5.)
+        self.assertEqual(self.trade.tracked[self.cid]['accounted_entry_qty'],5.)
+
+    def test_stale_close_cumulative_quantity_is_ignored_and_later_fill_applies(self):
+        self.h.fill('NEW')
+        requested = self.trade.positions[self.cid]['quantity']
+        partial = requested/2
+        def partial_close(**kw):
+            return dict(symbol=kw['symbol'],clientOrderId=kw['client_order_id'],orderId='close123',
+                        status='PARTIALLY_FILLED',executedQty=str(partial),avgPrice='1.01')
+        self.trade.client.place_market_close = Mock(side_effect=partial_close)
+        self.trade._request_exit(self.cid,'hard_stop_25')
+        pos = self.trade.positions[self.cid]
+        close_id = pos['close_client_order_id']
+        balance = self.trade.ledger.state['realized_balance']
+        self.trade._close_result(self.cid,dict(symbol='N0USDT',clientOrderId=close_id,orderId='close123',
+            status='NEW',executedQty='0',avgPrice='0'))
+        self.assertEqual(pos['close_accounted_qty'],partial)
+        self.assertEqual(pos['quantity'],requested-partial)
+        self.assertEqual(pos['close_client_order_id'],close_id)
+        self.assertEqual(self.trade.ledger.state['realized_balance'],balance)
+        self.trade._close_result(self.cid,dict(symbol='N0USDT',clientOrderId=close_id,orderId='close123',
+            status='FILLED',executedQty=str(requested),avgPrice='1.02'))
+        self.assertNotIn(self.cid,self.trade.positions)
+        self.assertEqual(self.trade.ledger.state['dual_close_history'][close_id]['quantity'],requested)
+
     def test_same_accounted_quantity_reuses_exact_cost_and_actual_fee(self):
         fill=dict(qty='10',commission='0.00198',commissionAsset='USDT')
         self.trade._entry_result(self.cid,self.result(status='PARTIALLY_FILLED',price=.99,_user_fills=[fill]))

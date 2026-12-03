@@ -130,6 +130,45 @@ class DualTradeTests(unittest.TestCase):
         self.assertEqual((len(self.batches),len(self.trade.tracked)),(1,2))
         self.assertTrue(all(r['pair_admitted_by']==['NEW'] for r in self.trade.tracked.values()))
 
+    def test_full_position_capacity_waiter_retries_pair_after_one_slot_releases(self):
+        from unittest.mock import patch
+        self.publish(symbols=('N0USDT','N1USDT'))
+        self.trade._load_dual_signal(self.case.now)
+        for i in range(4):
+            self.trade.ledger.state.setdefault('dual_slot_locks', {})[f'held-{i}'] = self.case.now+600
+        self.trade._retry_dual_capacity_waiters(self.case.now)
+        self.assertEqual(self.trade.dual_book.reserved_slots(),4)
+
+        prices = {'N1USDT':1.01}
+        quote = dict(selected=1.01,tick=1.01,bid0=None,source='tick',timing={},missing_reason=None)
+        with patch.object(self.trade,'_dual_prices',return_value=prices), \
+                patch.object(self.trade.market,'admission_quote',return_value=quote):
+            self.assertFalse(self.trade._admit_symbol('N1USDT',None,self.case.now))
+            self.assertIn('N1USDT',self.trade._dual_capacity_wait)
+            self.assertFalse(self.batches)
+
+            self.trade.ledger.state['dual_slot_locks'].pop('held-0')
+            self.trade._retry_dual_capacity_waiters(self.case.now)
+            self.assertFalse(self.batches)
+            self.assertIn('N1USDT',self.trade._dual_capacity_wait)
+
+            self.trade.ledger.state['dual_slot_locks'].pop('held-1')
+            self.trade._retry_dual_capacity_waiters(self.case.now)
+        self.assertEqual(len(self.batches),1)
+        self.assertEqual(len(self.batches[0]),2)
+        self.assertEqual({row['strategy_leg'] for row in self.trade.tracked.values()},{'NEW','BASE'})
+        self.assertNotIn('N1USDT',self.trade._dual_capacity_wait)
+
+    def test_capacity_waiter_expires_at_bar_end_without_sending(self):
+        self.publish(symbols=('N0USDT','N1USDT'))
+        self.trade._load_dual_signal(self.case.now)
+        candidate = self.trade._dual_templates['N1USDT']['NEW']
+        self.trade._remember_dual_capacity_wait(candidate)
+        self.trade._dual_capacity_last_slots = 1
+        self.trade._retry_dual_capacity_waiters(self.case.now+180.)
+        self.assertNotIn('N1USDT',self.trade._dual_capacity_wait)
+        self.assertFalse(self.batches)
+
     def test_pending_orders_do_not_consume_gross_but_actual_fills_revoke_send_permission(self):
         from v9711_live.execution.dual_gate import check_dual_gate
         from v9711_live.execution.submit_errors import EntrySendGateRejection

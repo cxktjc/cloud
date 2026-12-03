@@ -193,6 +193,10 @@ class BatchEntryMixin:
                 return {cid:(None,exc) for cid in ids}
         if not current:
             return outcome
+        # This records quote preflight, not an exchange ACK.
+        for row, _ in current:
+            cid = str(row['client_order_id'])
+            self._log_entry_quote(str(row['symbol']).upper(), cid, quotes[cid])
         if len(current)==1:
             row,wire=current[0]
             cid=str(row['client_order_id'])
@@ -230,7 +234,6 @@ class BatchEntryMixin:
                     activity.finish(attempt, error=failure)
         for i,(row,wire) in enumerate(current):
             cid=wire['newClientOrderId']
-            self._log_entry_quote(wire['symbol'], cid, quotes[cid])
             try:
                 if not isinstance(replies,list):
                     raise RuntimeError('batch response is not a list; exact fate unknown')
