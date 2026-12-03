@@ -859,7 +859,11 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 entries.append(row)
                 self.ledger.save()
             self._consume_dual_rotation(symbol,entries)
-            self._dual_capacity_wait.pop(symbol, None)
+            if entries:
+                # Failed single-leg reservation may just have queued this
+                # candidate. Keep it for slot-release retry and avoid adding
+                # the same waiter again on every subsequent quote.
+                self._dual_capacity_wait.pop(symbol, None)
             fields = ('symbol', 'client_order_id', 'limit_price', 'notional', 'order_bar_open_ms')
             if len(entries) == 2:
                 requests = [dict({k: r[k] for k in fields}, strategy_leg=r['strategy_leg']) for r in entries]

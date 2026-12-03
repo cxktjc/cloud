@@ -169,6 +169,37 @@ class DualTradeTests(unittest.TestCase):
         self.assertNotIn('N1USDT',self.trade._dual_capacity_wait)
         self.assertFalse(self.batches)
 
+    def test_single_leg_capacity_waiter_survives_repeated_quotes_and_retries_once(self):
+        from unittest.mock import patch
+        self.payload['candidate_templates'] = [row for row in self.payload['candidate_templates']
+                                                if row['strategy_leg'] == 'BASE']
+        atomic_write_json(cfg.DESIRED_FILE, self.payload)
+        self.trade.ledger.state['dual_slot_locks'] = {
+            f'held-{i}': self.case.now+600 for i in range(4)}
+        self.trade.client.place_limit_for_bar = Mock(side_effect=lambda **kw:
+            dict(symbol=kw['symbol'], clientOrderId=kw['client_order_id'], orderId='1',
+                 status='NEW', executedQty='0', avgPrice='0'))
+        with patch('v9711_live.execution.dual_trade.LOG.info') as log:
+            for _ in range(20):
+                self.event()
+            added = [call for call in log.call_args_list
+                     if call.args[0] == 'dual capacity waiter added symbol=%s bar=%s waiters=%s']
+            self.assertEqual(len(added), 1)
+            self.assertEqual(list(self.trade._dual_capacity_wait), ['N0USDT'])
+            self.trade.client.place_limit_for_bar.assert_not_called()
+            self.assertFalse(self.trade.tracked)
+            self.assertFalse(self.batches)
+
+            self.trade.ledger.state['dual_slot_locks'].pop('held-0')
+            self.trade._retry_dual_capacity_waiters(self.case.now)
+        self.trade.client.place_limit_for_bar.assert_called_once()
+        self.assertNotIn('N0USDT', self.trade._dual_capacity_wait)
+        self.assertEqual(len(self.trade.tracked), 1)
+        self.assertEqual(next(iter(self.trade.tracked.values()))['strategy_leg'], 'BASE')
+        self.trade._retry_dual_capacity_waiters(self.case.now)
+        self.event()
+        self.trade.client.place_limit_for_bar.assert_called_once()
+
     def test_pending_orders_do_not_consume_gross_but_actual_fills_revoke_send_permission(self):
         from v9711_live.execution.dual_gate import check_dual_gate
         from v9711_live.execution.submit_errors import EntrySendGateRejection
