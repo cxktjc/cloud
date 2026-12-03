@@ -26,6 +26,9 @@ class ReservationLog:
         if evidence.get('stage') == 'admission':
             bucket['state'].update({field:evidence.get(field) for field in
                 ('stage','tick','bid0','selected','quote_reason','quote_time_ms','quote_received_ms','rotation')})
+            quote_history = evidence.get('quote_history') or []
+            if quote_history:
+                bucket['state']['quote_history'] = quote_history[-24:]
         self._emit(key, bucket, now=now)
         if self.logger.isEnabledFor(logging.DEBUG):
             self.logger.debug('dual reservation rejected snapshot=%s',

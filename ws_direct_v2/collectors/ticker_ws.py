@@ -311,7 +311,8 @@ async def consume_group(
                         reject('non_um_symbol_type')
                         continue
                     try:
-                        stamp = int(data.get("T", data.get("E", 0)))
+                        event_stamp = int(data.get("E", 0))
+                        stamp = int(data.get("T", event_stamp))
                     except (ValueError, TypeError, OverflowError):
                         reject('invalid_timestamp')
                         continue
@@ -324,8 +325,12 @@ async def consume_group(
                     if hasattr(state, '_last_wire_ns'):
                         state._last_wire_ns = wire_ns
                     try:
-                        accepted = (state.update_book(symbol, data.get('b'), data.get('B'), stamp, data.get('u'))
-                                    if stream_kind == 'bookTicker' else state.update(symbol, str(data.get('p', '')), stamp))
+                        accepted = (state.update_book(symbol, data.get('b'), data.get('B'), stamp,
+                                    data.get('u'), event_time_ms=event_stamp, ask=data.get('a'),
+                                    ask_quantity=data.get('A'))
+                                    if stream_kind == 'bookTicker' else state.update(
+                                        symbol, str(data.get('p', '')), stamp,
+                                        event_time_ms=event_stamp, trade_qty=data.get('q')))
                     except BufferError as exc:
                         # Local overload is NOT a failed socket. The market
                         # revoked its old generation and blocks until drained.

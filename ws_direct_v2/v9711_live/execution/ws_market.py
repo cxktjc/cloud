@@ -38,6 +38,67 @@ class Tick:
     quantity: str | None = None
     received_epoch_ms: float = 0.
     receive_seq: int = 0
+    event_ms: int = 0
+    trade_qty: str | None = None
+    ask: str | None = None
+    ask_quantity: str | None = None
+
+
+class QuoteHistory:
+    """Bounded process-local history of market messages near active limits."""
+    def __init__(self, *, per_symbol=256, max_symbols=128, window_seconds=10.):
+        from collections import OrderedDict, deque
+        self._deque, self._ordered = deque, OrderedDict
+        self.per_symbol, self.max_symbols = int(per_symbol), int(max_symbols)
+        self.window_ns = int(float(window_seconds)*1e9)
+        self.rows, self.lock = self._ordered(), threading.Lock()
+        self.limits = {}
+
+    def set_limits(self, templates):
+        limits = {}
+        for symbol, row in templates.items():
+            try:
+                price = float(row.get('limit_price') or 0)
+                if price > 0 and math.isfinite(price):
+                    limits[symbol] = price
+            except (TypeError, ValueError, OverflowError):
+                continue
+        with self.lock:
+            self.limits = limits
+
+    def add(self, tick):
+        limit = self.limits.get(tick.symbol)
+        try:
+            if limit is None or abs(float(tick.price)/limit-1) > .06:
+                return
+        except (TypeError, ValueError, OverflowError):
+            return
+        with self.lock:
+            ring = self.rows.get(tick.symbol)
+            if ring is None:
+                if len(self.rows) >= self.max_symbols:
+                    self.rows.popitem(last=False)
+                ring = self.rows[tick.symbol] = self._deque(maxlen=self.per_symbol)
+            ring.append(tick)
+            self.rows.move_to_end(tick.symbol)
+
+    def snapshot(self, symbol, *, since_ns=None, until_ns=None, limit=256):
+        with self.lock:
+            ring = tuple(self.rows.get(symbol, ()))
+        if since_ns is not None:
+            ring = tuple(t for t in ring if t.received_ns >= since_ns)
+        if until_ns is not None:
+            ring = tuple(t for t in ring if t.received_ns <= until_ns)
+        if limit > 0:
+            ring = ring[-limit:]
+        return [dict(source=t.source, price=t.price, quantity=t.quantity, trade_qty=t.trade_qty,
+                     bid=t.price if t.source == 'bid0' else None,
+                     bid_quantity=t.quantity if t.source == 'bid0' else None,
+                     ask=t.ask, ask_quantity=t.ask_quantity, event_time_ms=t.event_ms,
+                     exchange_time_ms=t.exchange_ms, receive_time_epoch_ms=t.received_epoch_ms,
+                     receive_time_monotonic_ns=t.received_ns, receive_seq=t.receive_seq,
+                     side=t.source)
+                for t in ring]
 
 
 class DirectMarket:
@@ -85,6 +146,7 @@ class DirectMarket:
         self.socket_failures = 0
         self._volume_bar = self._volume_bar_base = 0
         self._volume_bars = {}
+        self.quote_history = QuoteHistory() if source == 'tick' else None
 
     def _wake(self):
         self.events.notify_owner()
@@ -152,7 +214,8 @@ class DirectMarket:
     def group_received(self, index):
         pass  # update() validates/marks receipt before making its event visible
 
-    def update(self, symbol, price, exchange_time_ms, *, valid=True, quantity=None):
+    def update(self, symbol, price, exchange_time_ms, *, valid=True, quantity=None,
+               event_time_ms=None, trade_qty=None, ask=None, ask_quantity=None):
         received_ns = self._last_wire_ns or time.monotonic_ns()
         self._last_wire_ns = 0
         clock_ns = time.monotonic_ns()
@@ -182,12 +245,18 @@ class DirectMarket:
                 self._volume_bar, self._volume_bar_base = bar, self.counts['received']
             self.counts['received'] += 1
             tick = Tick(symbol, str(price), stamp, received_ns, group, generation, self.source, valid, quantity,
-                        received_epoch_ms, self.counts['received'])
+                        received_epoch_ms, self.counts['received'], int(event_time_ms or stamp),
+                        None if trade_qty is None else str(trade_qty),
+                        None if ask is None else str(ask),
+                        None if ask_quantity is None else str(ask_quantity))
             unchanged = (old is not None and old.generation == generation and old.valid == valid
                          and old.price == tick.price)
             if not unchanged:
                 self._price_run_start[symbol] = tick.receive_seq
             self.latest_ingress[symbol] = tick
+            history = self.quote_history or getattr(getattr(self, 'root_market', None), 'quote_history', None)
+            if history is not None:
+                history.add(tick)
             if group in self._overflow_groups:
                 # The explicit overflow has revoked ALL queued prices of this
                 # generation. Keep the socket draining, but admit no old work.
@@ -514,6 +583,7 @@ class DualMarket(DirectMarket):
         super().__init__(symbols, output, **kwargs)
         self.book = DirectMarket(symbols, output, source='bid0', dedupe_unchanged=True, **kwargs)
         self.book.events = self.events  # one owner, distinct per-feed generations
+        self.book.root_market = self
         self.events.refresh_quotes['bid0'] = self.book.quote_tick
         self.book.update_book = self.update_book
         self._book_ids = {}
@@ -547,7 +617,8 @@ class DualMarket(DirectMarket):
                     return None
         return price
 
-    def update_book(self, symbol, bid, quantity, stamp, update_id):
+    def update_book(self, symbol, bid, quantity, stamp, update_id, *, event_time_ms=None,
+                    ask=None, ask_quantity=None):
         try:
             bid, quantity, update_id = float(bid), float(quantity), int(update_id)
         except (ValueError, TypeError, OverflowError):
@@ -560,7 +631,9 @@ class DualMarket(DirectMarket):
         if old and key[0] == old[0] and key[1] <= old[1]:
             return False
         valid = bid > 0 and quantity > 0
-        accepted = self.book.update(symbol, str(bid if valid else 0), stamp, valid=valid, quantity=str(quantity))
+        accepted = self.book.update(symbol, str(bid), stamp, valid=valid,
+                                    quantity=str(quantity), event_time_ms=event_time_ms or stamp,
+                                    ask=ask, ask_quantity=ask_quantity)
         if accepted:
             self._book_ids[symbol] = key
         return accepted

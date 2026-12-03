@@ -169,6 +169,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             self._dual_queue_templates = dict(follow_templates, **self._templates)
             self._dual_policy_template_source = self._templates
             self._dual_policy_follow_key = follow_key
+            self.market.quote_history.set_limits(self._dual_queue_templates)
         self.market.events.set_policy(self._dual_queue_templates,
             {r['symbol'] for r in (*self.tracked.values(), *self.positions.values())})
         return payload, status
@@ -362,6 +363,11 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         row = self.tracked.get(cid)
         if row is None:
             return
+        timing = self.session_entries.timings.order(cid)
+        history = self.market.quote_history.snapshot(row['symbol'],
+            since_ns=timing.get('quote_history_start_ns'), limit=96)
+        if history:
+            self.session_entries.timings.outcome(cid, quote_history=history)
         if error is None:
             self._entry_result(cid, value)
             return
@@ -788,6 +794,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 context.update(decision_epoch_ms=now*1000, _decision_ns=time.monotonic_ns(),
                     dequeued_epoch_ms=now*1000, _dequeued_ns=time.monotonic_ns(),
                     admission_price=price, evaluation_source='ws_event' if tick is not None else 'rotation_maintenance')
+                context['quote_history_start_ns'] = time.monotonic_ns()-self.market.quote_history.window_ns
                 if tick is not None:
                     context.update(event_received_epoch_ms=tick.received_epoch_ms, _event_received_ns=tick.received_ns,
                         trigger_source=tick.source, trigger_symbol=symbol,
@@ -842,6 +849,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                     quote_received_ms=(quote.get('timing') or {}).get('received_epoch_ms'),
                     pending_groups=len(self.dual_book.pending_groups()),pending_group_cap=MAX_PENDING_GROUPS,
                     follow_orders=self.dual_book.follow_count(),follow_order_cap=MAX_FOLLOW_ORDERS,
+                    quote_history=self.market.quote_history.snapshot(symbol,
+                        since_ns=time.monotonic_ns()-self.market.quote_history.window_ns, limit=96),
                     rotation=(dict(rotation) if reason == 'dual_admission_distance_rejected'
                               and rotation.get('challenger') == symbol else {}))
             evidence = self.session_entries.timings.skipped(symbol,candidate,

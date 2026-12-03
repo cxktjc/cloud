@@ -50,6 +50,26 @@ class DualMarketTests(unittest.TestCase):
         self.assertEqual(float(self.market.snapshot()['prices']['XUSDT']['price']), 1.03)
         self.assertEqual(self.market.entry_quote('XUSDT')['bid_quantity'], 2)
 
+    def test_candidate_quote_history_is_bounded_and_retains_both_stream_fields(self):
+        from v9711_live.execution.ws_market import QuoteHistory
+        history = QuoteHistory(per_symbol=2, max_symbols=1, window_seconds=10)
+        history.set_limits({'XUSDT': {'limit_price': 1.}})
+        self.market.quote_history = history
+        stamp = int(time.time()*1000)
+        self.market.update('XUSDT', '1.02', stamp, event_time_ms=stamp-3, trade_qty='12')
+        self.market.update_book('XUSDT', '1.01', '4', stamp, 1,
+                                event_time_ms=stamp-2, ask='1.03', ask_quantity='5')
+        rows = history.snapshot('XUSDT')
+        self.assertEqual([row['source'] for row in rows], ['tick','bid0'])
+        self.assertEqual(rows[0]['trade_qty'], '12')
+        self.assertEqual(rows[0]['event_time_ms'], stamp-3)
+        self.assertEqual((rows[1]['bid'],rows[1]['ask'],rows[1]['bid_quantity'],rows[1]['ask_quantity']),
+                         ('1.01','1.03','4.0','5'))
+        for index in range(2,5):
+            self.market.update('XUSDT', str(1+index/1000), stamp+index,
+                               event_time_ms=stamp+index-1, trade_qty=str(index))
+        self.assertEqual(len(history.snapshot('XUSDT')), 2)
+
     def test_small_incumbent_view_matches_full_after_reject_and_reconnect(self):
         def compare(expected):
             self.assertEqual(self.market.entry_prices({'XUSDT': {}}), expected)
@@ -85,6 +105,12 @@ class DualMarketTests(unittest.TestCase):
         self.quote(tick=None, bid=1, quantity=0, update_id=2)
         self.assertEqual(self.market.entry_quote('XUSDT')['source'], 'tick')
         self.assertIsNone(self.market.entry_quote('XUSDT')['bid0'])
+        history = self.market.quote_history
+        history.set_limits({'XUSDT': {'limit_price': 1.}})
+        self.market.update_book('XUSDT', '1.02', '0', int(time.time()*1000), 3)
+        rows = history.snapshot('XUSDT')
+        self.assertEqual(rows[-1]['bid'], '1.02')
+        self.assertEqual(rows[-1]['bid_quantity'], '0.0')
 
     def test_book_reconnect_rejects_queued_old_generation(self):
         self.quote()
@@ -550,16 +576,18 @@ class SubscribeReceiverTests(unittest.IsolatedAsyncioTestCase):
         for stream in ('aggTrade', 'bookTicker'):
             for combined in (False, True):
                 with self.subTest(stream=stream, combined=combined):
-                    stop, state, requests = asyncio.Event(), Mock(), []
-                    def accepted(*args):
+                    stop, state, requests, event_times = asyncio.Event(), Mock(), [], []
+                    def accepted(*args, **kwargs):
                         stop.set()
                         return True
                     state.update.side_effect = state.update_book.side_effect = accepted
                     async def server(socket):
                         requests.append((socket.request.path, json.loads(await socket.recv())))
                         await socket.send(json.dumps(dict(result=None, id=3)))
-                        data = dict(e=stream, s='XUSDT', p='1.01', b='1.01', B='4', u=7,
-                                    T=int(time.time()*1000))
+                        event_time = int(time.time()*1000)
+                        event_times.append(event_time)
+                        data = dict(e=stream, s='XUSDT', p='1.01', q='9', b='1.01', B='4',
+                                    a='1.02', A='5', u=7, E=event_time-2, T=event_time)
                         await socket.send(json.dumps(dict(data=data) if combined else data))
                         await socket.wait_closed()
                     async with ticker_ws.websockets.serve(server, '127.0.0.1', 0) as listener:
@@ -571,6 +599,12 @@ class SubscribeReceiverTests(unittest.IsolatedAsyncioTestCase):
                         params=[f'xusdt@{stream}', f'币安人生usdt@{stream}'], id=3))])
                     state.group_received.assert_called_once_with(3)
                     (state.update_book if stream == 'bookTicker' else state.update).assert_called_once()
+                    call = (state.update_book if stream == 'bookTicker' else state.update).call_args
+                    self.assertEqual(call.kwargs['event_time_ms'], event_times[0]-2)
+                    if stream == 'bookTicker':
+                        self.assertEqual((call.kwargs['ask'], call.kwargs['ask_quantity']), ('1.02', '5'))
+                    else:
+                        self.assertEqual(call.kwargs['trade_qty'], '9')
                     state.group_failed.assert_not_called()
 
     async def test_ack_without_data_does_not_mark_ready(self):
@@ -757,6 +791,8 @@ class BookReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parse_qs(urlparse(urls[0]).query)['streams'], ['xusdt@bookTicker'])
         self.assertEqual(state.update_book.call_args.args[:3], ('XUSDT', '1.01', '4'))
         self.assertEqual(state.update_book.call_args.args[-1], 7)
+        self.assertEqual(state.update_book.call_args.kwargs['ask'], '1.02')
+        self.assertEqual(state.update_book.call_args.kwargs['ask_quantity'], '5')
 
     async def test_timeout_reports_stream_endpoint_direct_mode_and_rejected_timestamps(self):
         stop, state = asyncio.Event(), Mock()
