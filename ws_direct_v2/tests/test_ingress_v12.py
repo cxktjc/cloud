@@ -68,7 +68,10 @@ class IngressTests(unittest.TestCase):
         self.market.update('XUSDT', '1.2', self.stamp)
         self.market.update('YUSDT', '1.2', self.stamp)
         self.market.update_book('XUSDT', '1.2', '0', self.stamp, 1)
-        self.assertEqual(self.drain(), [('tick', '1.2'), ('bid0', '0')])
+        invalid = self.market.book.latest_ingress['XUSDT']
+        self.assertFalse(invalid.valid)
+        self.assertEqual(float(invalid.quantity), 0.)
+        self.assertEqual(self.drain(), [('tick', '1.2'), ('bid0', '1.2')])
         self.assertEqual(self.market.committed['YUSDT'].price, '1.2')
         self.market.events.set_policy({'YUSDT': {'limit_price': 1.2}}, set())
         self.assertEqual(self.drain(), [('tick', '1.2')])
@@ -92,7 +95,9 @@ class IngressTests(unittest.TestCase):
         self.market.update_book('XUSDT', '1.04', '0', self.stamp, 2)
         self.market.events.set_policy({'XUSDT': {'limit_price': 1.04}}, set())
         result = self.drain()
-        self.assertEqual(result, [('bid0', '0')])
+        self.assertEqual(result, [('bid0', '1.04')])
+        self.assertFalse(self.market.book.latest_ingress['XUSDT'].valid)
+        self.assertIsNone(self.market.entry_price('XUSDT'))
         self.assertNotIn('XUSDT', self.market.book.processed)
 
     def test_replay_waits_when_bounded_queue_is_full_and_is_not_lost(self):

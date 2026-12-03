@@ -15,6 +15,7 @@ import json
 import logging
 import math
 import os
+import random
 import signal
 import tempfile
 import time
@@ -27,6 +28,7 @@ import websockets
 from websockets.exceptions import ConnectionClosed
 
 from . import binance_network
+from .ws_diagnostics import ConnectionDiagnostics, diagnosed_connection
 from v9711_live import config as live_cfg
 
 LOG = logging.getLogger("v9711.ticker_ws")
@@ -38,18 +40,18 @@ BOOK_WS_BASE = "wss://fstream.binance.com/public/stream"
 BOOK_COMBINED_WS_BASE = "wss://fstream.binance.com/stream"
 DEFAULT_WS_BASES = (WS_BASE, BOOK_WS_BASE, "wss://fstream.binance.com/stream")
 BOOK_SUBSCRIBE_WS_BASE = 'wss://fstream.binance.com/public/ws'
+MARKET_SUBSCRIBE_WS_BASE = 'wss://fstream.binance.com/market/ws'
 FIRST_DATA_TIMEOUT = 15.0
 MAX_SILENCE_SECONDS = 30.0
 STABLE_CONNECTION_SECONDS = 30.0
 
 
-def endpoint_candidates(base: str, stream_kind='aggTrade') -> tuple[str, ...]:
-    """Try alternatives only for Binance production paths, not custom hosts."""
-    if base in DEFAULT_WS_BASES:
-        if stream_kind == 'bookTicker':
-            # Batch SUBSCRIBE on /public/ws was validated live with 50 symbols.
-            return (BOOK_SUBSCRIBE_WS_BASE,)
-        return (base,) + tuple(value for value in DEFAULT_WS_BASES if value != base)
+def endpoint_candidates(base: str, stream_kind='aggTrade', *, subscribe=False) -> tuple[str, ...]:
+    """Normalize known Binance routes without crossing public/market families."""
+    if stream_kind == 'bookTicker' and base in (BOOK_WS_BASE, BOOK_SUBSCRIBE_WS_BASE, BOOK_COMBINED_WS_BASE):
+        return (BOOK_SUBSCRIBE_WS_BASE if subscribe else BOOK_WS_BASE,)
+    if stream_kind == 'aggTrade' and base in (WS_BASE, MARKET_SUBSCRIBE_WS_BASE):
+        return (MARKET_SUBSCRIBE_WS_BASE if subscribe else WS_BASE,)
     return (base,)
 
 
@@ -218,28 +220,33 @@ async def consume_group(
     group: list[str], state: SnapshotState, *, base: str, ping_interval: float,
     ping_timeout: float, read_timeout: float | None, reconnect_before: float | None,
     stop: asyncio.Event, group_index: int, stream_kind='aggTrade', subscribe=False,
-    startup_done: asyncio.Event | None = None,
+    startup_done: asyncio.Event | None = None, diagnostic_observer=None,
+    connect_kwargs=None, connect_limiter=None, retry_jitter=.25,
 ) -> None:
     retry = 1.0
-    endpoints = endpoint_candidates(base, stream_kind)
+    endpoints = endpoint_candidates(base, stream_kind, subscribe=subscribe)
     endpoint_index = 0
     allowed = set(group)
+    traces = set()
     while not stop.is_set():
         started = time.monotonic()
         selected_base = endpoints[endpoint_index % len(endpoints)]
         received = False
         connected_at = None
         raw_count = valid_count = 0
+        diagnostic = ConnectionDiagnostics(stream_kind, group_index, selected_base,
+            subscribe, len(group), state, diagnostic_observer, traces)
         try:
             url = selected_base if subscribe else stream_url(group, selected_base, stream_kind)
             LOG.info("market stream=%s group=%s connecting symbols=%s endpoint=%s proxy=disabled/direct subscription=%s",
                      stream_kind, group_index, len(group), selected_base, 'SUBSCRIBE' if subscribe else 'URL')
-            async with websockets.connect(
-                url, ping_interval=ping_interval, ping_timeout=ping_timeout,
+            options = dict(binance_network.websocket_connect_kwargs(), **(connect_kwargs or {}))
+            options['proxy'] = None
+            async with diagnosed_connection(websockets.connect,
+                url, diagnostic, connect_limiter, ping_interval=ping_interval, ping_timeout=ping_timeout,
                 open_timeout=15, close_timeout=3, max_queue=4096, compression=None,
-                **binance_network.websocket_connect_kwargs(),
+                **options,
             ) as socket:
-                state.group_connected(group_index)
                 LOG.info("market group=%s handshake complete; waiting for first valid %s endpoint=%s proxy=disabled/direct",
                          group_index, stream_kind, selected_base)
                 connected_at = time.monotonic()
@@ -250,6 +257,7 @@ async def consume_group(
                         timeout=FIRST_DATA_TIMEOUT)
                     LOG.info("market stream=%s group=%s SUBSCRIBE sent symbols=%d id=%s endpoint=%s",
                              stream_kind, group_index, len(group), group_index, selected_base)
+                    diagnostic.stage('SUBSCRIBE_SENT')
                 if startup_done is not None:
                     startup_done.set()  # Handshake + subscription send; not market-data readiness.
                 valid_count = 0
@@ -264,11 +272,13 @@ async def consume_group(
                             break
                     now_mono = time.monotonic()
                     if reconnect_before is not None and now_mono - connected_at >= reconnect_before:
+                        diagnostic.stage('SCHEDULED_RECONNECT')
                         state.group_failed(group_index, "scheduled reconnect")
                         break
                     if read_timeout is None:
                         # Trade: a quiet market is not a transport failure. The feed
                         # checks quote age separately; shutdown cancels this task.
+                        diagnostic.phase = 'RECEIVING'
                         raw = await socket.recv()
                     else:
                         deadline = (last_data_at + min(read_timeout, MAX_SILENCE_SECONDS)
@@ -277,6 +287,7 @@ async def consume_group(
                         if remaining <= 0:
                             raise TimeoutError(f"no valid {stream_kind}; received_messages={raw_count} valid={valid_count} rejected={rejected}")
                         try:
+                            diagnostic.phase = 'RECEIVING'
                             if hasattr(asyncio, 'timeout'):
                                 # Python 3.11+: avoid creating a separate Task for
                                 # every frame on high-rate bookTicker connections.
@@ -290,6 +301,8 @@ async def consume_group(
                                 f"valid={valid_count} rejected={rejected} waiting_for={'next_data' if received else 'first_data'}") from exc
                     wire_ns = time.monotonic_ns()
                     raw_count += 1
+                    diagnostic.wire(wire_ns)
+                    diagnostic.phase = 'PARSING'
                     message = json.loads(raw)
                     if not isinstance(message, dict):
                         raise ValueError("expected JSON object from combined stream")
@@ -301,6 +314,8 @@ async def consume_group(
                             raise ValueError(f"unexpected SUBSCRIBE result={str(message['result'])[:200]}")
                         LOG.info("market stream=%s group=%s SUBSCRIBE acknowledged id=%s; waiting for valid data",
                                  stream_kind, group_index, group_index)
+                        diagnostic.acked = True
+                        diagnostic.stage('SUBSCRIBE_ACK')
                         continue  # An ACK must not mark ready or refresh market-data freshness.
                     if not isinstance(data, dict) or data.get("e") != stream_kind:
                         if raw_count == 1:
@@ -313,6 +328,7 @@ async def consume_group(
                         reject('non_um_symbol_type')
                         continue
                     try:
+                        diagnostic.phase = 'PROCESSING'
                         event_stamp = int(data.get("E", 0))
                         stamp = int(data.get("T", event_stamp))
                     except (ValueError, TypeError, OverflowError):
@@ -337,8 +353,9 @@ async def consume_group(
                         # Local overload is NOT a failed socket. The market
                         # revoked its old generation and blocks until drained.
                         # Reading must continue so TCP/ping buffers can drain.
-                        LOG.warning('market stream=%s group=%s local overload; socket kept open: %s',
-                                    stream_kind, group_index, exc)
+                        diagnostic.overloads += 1
+                        if diagnostic.overloads == 1:
+                            diagnostic.stage('LOCAL_OVERLOAD', error=str(exc))
                         last_data_at = time.monotonic()
                         continue
                     if not accepted:
@@ -347,28 +364,33 @@ async def consume_group(
                     state.group_received(group_index)
                     last_data_at = time.monotonic()
                     valid_count += 1
+                    diagnostic.valid(wire_ns)
                     if not received:
                         received = True
                         LOG.info("market stream=%s group=%s DATA READY endpoint=%s first_symbol=%s latency=%.3fs",
                                  stream_kind, group_index, selected_base, symbol, last_data_at - started)
         except asyncio.CancelledError:
-            state.group_failed(group_index, "collector stopped")
+            if not diagnostic.invalidated:
+                state.group_failed(group_index, "collector stopped")
             raise
         except Exception as exc:
+            diagnostic.failure(exc)
             detail = f"{type(exc).__name__}: {exc}"[:700]
             lifetime = time.monotonic()-connected_at if connected_at is not None else 0.
             if lifetime >= STABLE_CONNECTION_SECONDS:
                 retry = 1.0
             slot = ((group_index - 1) * 2 + int(stream_kind != 'bookTicker')) % 32
-            delay = retry + slot / 32
+            delay = retry + slot / 32 + random.uniform(0., retry_jitter)
             LOG.warning("market stream=%s group=%s disconnected endpoint=%s proxy=disabled/direct "
                         "lifetime=%.3fs messages=%d valid=%d retry=%.1fs error=%s",
                         stream_kind, group_index, selected_base, lifetime, raw_count, valid_count, delay, detail)
-            state.group_failed(group_index, detail)
+            if not diagnostic.invalidated:
+                state.group_failed(group_index, detail)
             if startup_done is not None:
                 startup_done.set()  # A failed first attempt must not starve later groups.
             if not received:
                 endpoint_index += 1
+            diagnostic.stage('RECONNECTING', retry_seconds=delay)
             await asyncio.sleep(delay)
             retry = min(retry * 2.0, 30.0)
 

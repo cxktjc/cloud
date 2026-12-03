@@ -136,6 +136,28 @@ class DualMarketTests(unittest.TestCase):
         self.assertFalse(self.market.decide(stale, lambda event: self.fail('old book event used')))
         self.assertEqual(self.market.entry_quote('XUSDT')['source'], 'tick')
 
+    def test_book_generation_uses_book_group_mapping_after_reconnect(self):
+        symbols = ['AUSDT', 'BUSDT', 'CUSDT']
+        market = DualMarket(symbols, Path(self.tmp.name)/'groups.json',
+                            group_size=3, book_group_size=1)
+        for group in range(1, 4):
+            market.book.group_connected(group)
+        market.group_connected(1)
+        while not market.events.empty():
+            market.events.get_nowait()
+        stamp = int(time.time()*1000)
+        self.assertTrue(market.update_book('BUSDT', '1.01', '2', stamp, 7))
+        self.assertTrue(market.update_book('CUSDT', '1.01', '2', stamp, 7))
+        while not market.events.empty():
+            market.events.get_nowait()
+        market.book.group_connected(3)
+        while not market.events.empty():
+            market.events.get_nowait()
+        self.assertTrue(market.update_book('CUSDT', '1.02', '2', stamp+1, 7))
+        self.assertFalse(market.update_book('BUSDT', '1.02', '2', stamp+1, 7))
+        market.group_connected(1)  # aggTrade reconnect cannot reset book deduplication.
+        self.assertFalse(market.update_book('CUSDT', '1.03', '2', stamp+2, 7))
+
     def test_per_symbol_staleness_falls_back_then_expires_both(self):
         self.quote()
         with patch('time.time', return_value=time.time()+cfg.PRICE_EXCHANGE_MAX_AGE_SECONDS+6):
@@ -687,14 +709,20 @@ class SubscribeReceiverTests(unittest.IsolatedAsyncioTestCase):
 
 class BookReceiverTests(unittest.IsolatedAsyncioTestCase):
     async def test_book_retry_uses_batch_subscribe_endpoint(self):
-        self.assertEqual(ticker_ws.endpoint_candidates(ticker_ws.BOOK_WS_BASE, 'bookTicker'),
+        self.assertEqual(ticker_ws.endpoint_candidates(ticker_ws.BOOK_WS_BASE, 'bookTicker', subscribe=True),
                          (ticker_ws.BOOK_SUBSCRIBE_WS_BASE,))
         self.assertEqual(ticker_ws.endpoint_candidates(ticker_ws.WS_BASE, 'bookTicker'),
-                         (ticker_ws.BOOK_SUBSCRIBE_WS_BASE,))
+                         (ticker_ws.WS_BASE,))
         self.assertEqual(ticker_ws.endpoint_candidates(ticker_ws.BOOK_SUBSCRIBE_WS_BASE, 'bookTicker'),
-                         (ticker_ws.BOOK_SUBSCRIBE_WS_BASE,))
+                         (ticker_ws.BOOK_WS_BASE,))
+        self.assertEqual(ticker_ws.endpoint_candidates(ticker_ws.WS_BASE, 'aggTrade'),
+                         (ticker_ws.WS_BASE,))
+        self.assertEqual(ticker_ws.endpoint_candidates(ticker_ws.WS_BASE, 'aggTrade', subscribe=True),
+                         (ticker_ws.MARKET_SUBSCRIBE_WS_BASE,))
         custom = 'wss://example.invalid/test'
         self.assertEqual(ticker_ws.endpoint_candidates(custom, 'bookTicker'), (custom,))
+        combined = ticker_ws.stream_url(['XUSDT'], ticker_ws.WS_BASE, 'aggTrade')
+        self.assertIn('/market/stream?', combined)
 
     async def test_public_subscribe_endpoint_receives_ack_and_quote(self):
         stop, state, requests = asyncio.Event(), Mock(), []
@@ -750,7 +778,7 @@ class BookReceiverTests(unittest.IsolatedAsyncioTestCase):
                                   for symbol in group], symbols)
             self.assertTrue(all(b == ticker_ws.BOOK_SUBSCRIBE_WS_BASE and sub
                                 for s,g,b,sub in calls if s == 'bookTicker'))
-            self.assertTrue(all('/market/stream' in b and sub for s,g,b,sub in calls
+            self.assertTrue(all('/market/ws' in b and sub for s,g,b,sub in calls
                                 if s == 'aggTrade'))
 
     async def test_next_connection_waits_one_second_after_previous_subscription(self):
@@ -866,5 +894,5 @@ class BookReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('stream=bookTicker', text)
         self.assertIn('proxy=disabled/direct', text)
         self.assertIn("'stale_or_future_timestamp': 1", text)
-        self.assertIn('/public/ws', text)
+        self.assertIn('/public/stream', text)
         state.update_book.assert_not_called()

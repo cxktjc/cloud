@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 import json
 import queue
 import sys
@@ -33,6 +34,14 @@ class MarketOrderingTests(unittest.TestCase):
     def tick(self, price='1', stamp=None):
         self.assertTrue(self.market.update('TESTUSDT', price, stamp or int(time.time()*1000)))
         return self.market.events.get_nowait()
+
+    def test_direct_market_receiver_passes_subscription_mode(self):
+        feeds = []
+        async def capture(value):
+            feeds.extend(value)
+        with patch.object(self.market, '_receive_feeds', side_effect=capture):
+            asyncio.run(self.market._receive())
+        self.assertEqual(feeds, [(self.market, 'aggTrade', 'wss://fstream.binance.com/market/ws', True)])
 
     def test_decision_and_dispatch_happen_before_price_is_visible_to_writer(self):
         tick = self.tick()

@@ -172,15 +172,21 @@ signal 文件改为后台读取，行情判断不再逐条检查文件；读取�
 ## tick / bid0 双路挂单（2026-11-20；bookTicker 端点于 2026-12-03 更新）
 
 trade 同时订阅相同 `config/symbols.txt` 币池的 `aggTrade` 与逐币 `bookTicker`。
-bookTicker 从 `/public/ws` 的单条批量 `SUBSCRIBE` 读取 `b`（买一价）、`B`（买一量），只使用最优一档，不维护多档深度簿；aggTrade 仍使用 `/market/stream` 后发送 `SUBSCRIBE`。
+bookTicker 从 `/public/ws` 的单条批量 `SUBSCRIBE` 读取 `b`（买一价）、`B`（买一量），只使用最优一档，不维护多档深度簿；aggTrade 使用 `/market/ws` 后发送 `SUBSCRIBE`。
 两路独立分组、连接和重连代次，任意有效事件都进入同一状态线程触发判断。
 aggTrade 每连接最多 100 个币对；bookTicker 每连接最多 50 个币对，继续订阅完整币池；647 币时分别为 aggTrade 7 组、bookTicker 13 组。
-aggTrade 每组连接不带 `?streams=` 的原端点后发送一次 `SUBSCRIBE`，`params` 包含本组全部
+aggTrade 每组连接 `/market/ws` 后发送一次 `SUBSCRIBE`，`params` 包含本组全部
 `symbol@aggTrade`，每次重连重新发送。bookTicker 每组连接 `/public/ws` 后发送一条包含最多 50 个
 `symbol@bookTicker` 的 `SUBSCRIBE`，每次重连重新发送。订阅确认不代替首笔有效行情，不刷新行情时效。
 启动时先按组号逐个连接全部 depth，再逐个连接 tick；前组握手并发送订阅后等 1 秒再启动后组。
 首轮连接失败也会记录错误并等待 1 秒后继续后组，该组独立按原规则重试；不把失败当作行情就绪。
 该间隔只用于首次启动，已建立连接继续接收，不阻塞交易状态线程；启动中停止也会取消待启动组。
+单组握手/发送订阅最多等待35秒，超时后继续后组，该组独立恢复。所有行情组共享最多2个并发建连、
+建连开始至少间隔0.25秒；故障重试另加随机错峰，已连接的读取循环不受此限制。
+bookTicker 去重使用自己的50币分组代次，独立于 aggTrade 的100币分组。
+连接日志包含唯一ID、远端及本地端口、首次异常堆栈和原始/有效/已决策三类时间。
+只读原始接收与正式consumer对照命令、测速及未确认事项见
+[WS诊断与修复记录](VALIDATION_WS_DIAGNOSTICS_20261203.md)。
 更新后重启 trade 生效，signal 无需重启；独立 ticker collector 保留原 URL 订阅行为。
 
 - 普通单判断价取有效 tick/bid0 的较小值：`gap=(判断价-原入场限价)/原入场限价`。
@@ -210,7 +216,7 @@ aggTrade 每组连接不带 `?streams=` 的原端点后发送一次 `SUBSCRIBE`�
   登记日志、`entry admission retained` / `entry pre-send` 和挂单成功日志均带 `满足=...` 与精确 client ID，便于查 UNKNOWN 订单。
   补挂标注 `signal_follow`（不套普通距离门槛），更新前旧订单标注 `unknown`，不事后猜测其准入来源。
 - cloud 的两路行情均使用 `proxy=None` 显式关闭环境/系统代理发现，HTTP 同样禁用代理，不走 12334。
-  bookTicker 固定使用官方 `/public/ws` 批量订阅路线；aggTrade 仍用 `/market/stream`。
+  bookTicker 固定使用官方 `/public/ws` 批量订阅路线；aggTrade 使用 `/market/ws`，不向 public 端点回退。
   连接和断线日志区分 `stream=aggTrade/bookTicker`，记录端点和 `proxy=disabled/direct`；
   无有效报价超时时附收包数、有效数及时间戳过期、品种类型不符等过滤计数。
   面板保留两路有效币数、各自分组错误、depth 端点及直连状态，可区分没收包和收包后被过滤。
@@ -276,8 +282,8 @@ aggTrade 每组连接不带 `?streams=` 的原端点后发送一次 `SUBSCRIBE`�
   保持 WS 读取以排空网络缓冲；队列降至低水位后，仅由新报价经 owner 确认恢复。
   溢出恢复期间丢弃的事件计入 `overload_discarded`，不拿遗漏期间的报价补做交易。
   0.5s 事件积压保护继续生效；队列默认容量仍为 8192，没有靠扩容/放宽过期要求掩盖积压。
-+ Trade 的 tick/bid0 行情连接在首包前或行情静默时持续等待，不按连接年龄主动轮换；静默不刷新报价有效期。远端关闭、心跳失败或订阅错误才走故障重连。断线后按连接实际存活时长退避；只有连续存活满 30 秒才将重试间隔重置到约 1 秒，否则按 1/2/4/8/16/30 秒递增，另加分组错峰；
- 日志附连接存续时间、收包/有效数。Python 3.11+ 接收不再为每条报文创建额外 Task，
+- Trade 的 tick/bid0 行情连接在首包前或行情静默时持续等待，不按连接年龄主动轮换；静默不刷新报价有效期。远端关闭、心跳失败或订阅错误才走故障重连。断线后按连接实际存活时长退避；只有连续存活满 30 秒才将重试间隔重置到约 1 秒，否则按 1/2/4/8/16/30 秒递增，另加分组及随机错峰；
+  日志附连接存续时间、收包/有效数。Python 3.11+ 接收不再为每条报文创建额外 Task，
   并每 64 帧让出执行机会，避免单组缓冲持续占用事件循环；Python 3.10 保留兼容路径。
   面板显示接收/决策速率、队列/峰值、未变买一更新数、远价快速处理数与过载丢弃数。
 - 手动平仓对账：新仓保存精确入场订单的交易所成交时间，筛选后续平仓证据时不再以延迟的本地记账时间为起点。

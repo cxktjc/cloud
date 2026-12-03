@@ -47,7 +47,7 @@ class DataReadinessTests(unittest.TestCase):
 
 
 class EndpointRecoveryTests(unittest.IsolatedAsyncioTestCase):
-    async def test_silent_handshake_switches_endpoint_until_real_trade(self):
+    async def test_silent_handshake_retries_market_route_until_real_trade(self):
         with tempfile.TemporaryDirectory() as directory:
             state = ticker.SnapshotState(["BTCUSDT"], Path(directory)/"latest.json", 5, 1)
             stop = asyncio.Event()
@@ -73,7 +73,7 @@ class EndpointRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     ping_timeout=20,read_timeout=30,reconnect_before=3600,stop=stop,group_index=1)
             self.assertEqual(len(urls),2)
             self.assertIn("/market/stream?", urls[0])
-            self.assertIn("/public/stream?", urls[1])
+            self.assertEqual(urls[0], urls[1])
             self.assertEqual(state.ready_groups,{1})
             self.assertTrue(state.publish_if_due())
 

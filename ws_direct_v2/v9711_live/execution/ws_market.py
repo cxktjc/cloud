@@ -20,8 +20,10 @@ from pathlib import Path
 from .. import config as cfg
 from ..contracts import atomic_write_json, utc_now_iso
 from collectors import ticker_ws
+from collectors.ws_diagnostics import ConnectLimiter
 
 LOG = logging.getLogger('v9711.ws_direct.market')
+RECEIVER_STARTUP_TIMEOUT = 35.
 RECOVERED_ERROR_HIDE_SECONDS = 10 * 60
 
 
@@ -142,6 +144,9 @@ class DirectMarket:
         self._threads = []
         self._loop = self._async_stop = None
         self._last_wire_ns = 0
+        self._ws_connections = {}
+        self._last_decided_by_group = {}
+        self._ws_loop_lag_ms = 0.
         self.request_activity = None
         self.socket_failures = 0
         self._volume_bar = self._volume_bar_base = 0
@@ -406,6 +411,7 @@ class DirectMarket:
         elapsed = (time.monotonic_ns()-tick.received_ns)/1000
         with self._lock:
             self.counts['decided'] += 1
+            self._last_decided_by_group[tick.group] = tick.received_epoch_ms/1000 + elapsed/1e6
             self.latencies_us.append(elapsed)
             if admitted:
                 self.admission_latencies_us.append(elapsed)
@@ -476,10 +482,11 @@ class DirectMarket:
                         receive_to_decision_us_p99=percentile(.99),
                         receive_to_decision_us_max=values[-1] if values else None,
                         admission_dispatch_us_samples=admissions,
+                        connections=[row.snapshot() for row in tuple(self._ws_connections.values())],
                         note='includes decision+durable intent+dispatch, not exchange ACK; rolling samples')
 
     async def _receive(self):
-        await self._receive_feeds(((self, 'aggTrade', ticker_ws.WS_BASE),))
+        await self._receive_feeds(((self, 'aggTrade', ticker_ws.MARKET_SUBSCRIBE_WS_BASE, True),))
 
     async def _startup_pause(self):
         deadline = time.perf_counter()+1.
@@ -490,21 +497,55 @@ class DirectMarket:
         specs = [(feed, stream, base, subscribe, index, group)
                  for feed, stream, base, subscribe in feeds
                  for index, group in enumerate(feed.groups, 1)]
+        LOG.info('market receiver configuration total_connections=%s feeds=%s', len(specs),
+                 [dict(stream=stream, endpoint=base, subscribe=subscribe, groups=len(feed.groups),
+                       group_sizes=[len(g) for g in feed.groups]) for feed, stream, base, subscribe in feeds])
         for offset, (feed, stream, base, subscribe, index, group) in enumerate(specs):
             if self._async_stop.is_set():
                 break
             startup_done = asyncio.Event()
-            tasks.append(asyncio.create_task(ticker_ws.consume_group(group, feed,
-                base=base, stream_kind=stream, ping_interval=30, ping_timeout=20, read_timeout=None,
-                reconnect_before=None, stop=self._async_stop, group_index=index,
-                subscribe=subscribe, startup_done=startup_done)))
+            tasks.append(asyncio.create_task(self._supervise_receiver(feed, stream, base, subscribe,
+                index, group, startup_done)))
             await startup_done.wait()
             if offset+1 < len(specs) and not self._async_stop.is_set():
                 await self._startup_pause()
 
+    async def _supervise_receiver(self, feed, stream, base, subscribe, index, group, startup_done):
+        retry = 1.
+        while not self._async_stop.is_set():
+            attempt_done = asyncio.Event()
+            receiver = asyncio.create_task(ticker_ws.consume_group(group, feed,
+                base=base, stream_kind=stream, ping_interval=30, ping_timeout=20, read_timeout=None,
+                reconnect_before=None, stop=self._async_stop, group_index=index,
+                subscribe=subscribe, startup_done=attempt_done, connect_limiter=self._connect_limiter))
+            waiting = asyncio.create_task(attempt_done.wait())
+            try:
+                completed, _ = await asyncio.wait((receiver, waiting), timeout=RECEIVER_STARTUP_TIMEOUT,
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                if not completed:
+                    raise TimeoutError(f'receiver startup handshake/subscription exceeded {RECEIVER_STARTUP_TIMEOUT}s')
+                startup_done.set()
+                await receiver
+                if not self._async_stop.is_set():
+                    raise RuntimeError('market receiver exited unexpectedly')
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                feed.group_failed(index, f'receiver_task_failure: {type(exc).__name__}: {exc}')
+                LOG.exception('market receiver task failed stream=%s group=%s; independent restart', stream, index)
+            finally:
+                startup_done.set()  # A failed group must not block remaining groups.
+                receiver.cancel()
+                waiting.cancel()
+                await asyncio.gather(receiver, waiting, return_exceptions=True)
+            if not self._async_stop.is_set():
+                await asyncio.sleep(retry)
+                retry = min(retry*2, 30.)
+
     async def _receive_feeds(self, feeds):
         self._loop = asyncio.get_running_loop()
         self._async_stop = asyncio.Event()
+        self._connect_limiter = ConnectLimiter(concurrency=2, interval=.25)
         tasks = []
         if self._closing.is_set():
             self._async_stop.set()
@@ -527,11 +568,18 @@ class DirectMarket:
 
     async def _monitor_loop(self):
         # One probe per receiver loop, ten times/second, never per market frame.
+        samples = []
         while not self._async_stop.is_set():
             expected = time.monotonic()+.1
             await asyncio.sleep(.1)
+            lag = max(0., time.monotonic()-expected)
+            samples.append(lag)
+            del samples[:-100]
+            self._ws_loop_lag_ms = max(samples)*1000
+            if hasattr(self, 'book'):
+                self.book._ws_loop_lag_ms = self._ws_loop_lag_ms
             if self.request_activity is not None:
-                self.request_activity.observe_loop_lag(time.monotonic()-expected)
+                self.request_activity.observe_loop_lag(lag)
 
     def start(self):
         def receive():
@@ -625,9 +673,9 @@ class DualMarket(DirectMarket):
             bid, quantity, update_id = float(bid), float(quantity), int(update_id)
         except (ValueError, TypeError, OverflowError):
             return False
-        if symbol not in self.group_for or update_id <= 0 or not all(math.isfinite(v) for v in (bid, quantity)):
+        if symbol not in self.book.group_for or update_id <= 0 or not all(math.isfinite(v) for v in (bid, quantity)):
             return False
-        group = self.group_for[symbol]
+        group = self.book.group_for[symbol]
         key = (self.book.generation[group], update_id)
         old = self._book_ids.get(symbol)
         if old and key[0] == old[0] and key[1] <= old[1]:
@@ -900,6 +948,7 @@ class DualMarket(DirectMarket):
         with self.book._lock:
             result['depth_errors'] = dict(self.book.errors)
         result['proxy'] = 'disabled/direct'
+        result['connections'] += book_metrics.get('connections', [])
         result['depth_endpoint'] = ticker_ws.BOOK_SUBSCRIBE_WS_BASE
         result['recent_errors'] = sorted(self.recent_errors()+self.book.recent_errors(),
                                          key=lambda row: row['last_epoch'], reverse=True)[:5]
@@ -908,4 +957,4 @@ class DualMarket(DirectMarket):
 
     async def _receive(self):
         await self._receive_feeds(((self.book, 'bookTicker', ticker_ws.BOOK_SUBSCRIBE_WS_BASE, True),
-                                   (self, 'aggTrade', ticker_ws.WS_BASE, True)))
+                                   (self, 'aggTrade', ticker_ws.MARKET_SUBSCRIBE_WS_BASE, True)))

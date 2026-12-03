@@ -29,9 +29,11 @@ class DualReservationEvidenceTests(unittest.TestCase):
         self.trade.ledger.state['dual_slot_locks'] = dict(locks)
         before = deepcopy(self.trade.ledger.state)
         with patch('v9711_live.execution.dual_trade.LOG.info') as log:
+            summary_count = lambda: sum(call.args[0] == 'dual reservation rejected summary=%s'
+                                        for call in log.call_args_list)
             for _ in range(20):
                 self.h.event()
-            self.assertEqual(log.call_count,1)  # Shared reason/bar summary, never per tick.
+            self.assertEqual(summary_count(),1)  # Shared reason/bar summary, never per tick.
             attempts = self.attempts()
             first = attempts['last_skip_detail']
             self.assertEqual(first['reason'],'position_slots_full')
@@ -46,14 +48,14 @@ class DualReservationEvidenceTests(unittest.TestCase):
             self.trade.ledger.state['dual_slot_locks'] = {}
             self.trade.ledger.state['realized_balance'] = 1.
             self.h.event()
-            self.assertEqual(log.call_count,2)
+            self.assertEqual(summary_count(),2)
             failed = self.attempts()['last_skip_detail']
             self.assertEqual(failed['reason'],'filled_plus_entry_gross_cap')
             self.assertEqual(failed['requested_notional'],.5)
             self.assertGreater(failed['requested_gross'],failed['available_gross'])
             self.trade.ledger.state['dual_slot_locks'] = {str(i):self.h.case.now+60 for i in range(4)}
             self.h.event()
-            self.assertEqual(log.call_count,2)
+            self.assertEqual(summary_count(),2)
             self.assertEqual(self.attempts()['last_skip_detail'],first)
             self.assertEqual(len(self.attempts()['reservation_rejections']),2)
         self.assertFalse(self.h.batches)
