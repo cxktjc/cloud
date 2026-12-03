@@ -35,13 +35,13 @@
 其中丢 ACK 重启测试固定到 bar 内第 30 秒，避免实际测试运行时间临近 bar 结束时，模拟 +8 秒跨 bar 导致偶发失败；生产过期与对账逻辑未因此调整。
 本地模拟验证不代替服务器网络连通性或实盘成交验证。
 
-## trade 每组 100 币 + SUBSCRIBE（2026-11-20）
+## trade 每组 100 币订阅（2026-11-20；bookTicker 路于 2026-12-03 调整）
 
-- trade 的 aggTrade/bookTicker 均按最多 100 币分组，连接不带 `?streams=` 的原端点，
-  每次建立连接后发送一次本组完整 `SUBSCRIBE`，使用数值请求 ID；重连重新订阅。
+- trade 的 aggTrade/bookTicker 均按最多 100 币分组。aggTrade 连接后发送一条含完整币组的
+  `SUBSCRIBE`，使用数值请求 ID；bookTicker 使用 URL 组合流。
 - `result: null` 的匹配确认只记录日志，不标记行情就绪、不刷新行情时间。
   错误响应触发现有失效/重连流程；仍支持原始事件及 `data` 包装格式。
-- 默认 DNS、直连、自动 pong、30s ping、TLS 验证及现有重试/时效要求保留。
+- aggTrade 保留默认 DNS、直连、自动 pong、30s ping、TLS 验证及现有重试/时效要求。
   独立 ticker collector 默认继续 URL 订阅，诊断工具仍保留历史 200 币分组边界。
 - 647 币的实际双路 receiver 调度验证：每路 7 组，大小为 100×6+47，全币池无遗漏。
 - 本次命令：`& D:\program\python.exe -B -m unittest tests.test_book_ticker_v2 tests.test_ws_direct tests.test_ws_pressure_v2 tests.test_ticker_readiness tests.test_ws_connection_probe -q`。
@@ -51,10 +51,18 @@
 
 订阅协议依据：[Binance USDⓈ-M Live Subscribing/Unsubscribing](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams/Live-Subscribing-Unsubscribing-to-streams)。
 
+## bookTicker URL 组合流验证（2026-12-03）
+
+服务器只读测试中，`/ws/btcusdt@bookTicker` 在 2.569 秒后异常断开；
+`/stream?streams=<100 symbols>` 收到 37,781 条匹配行情并跑满 30 秒。
+因此 trade 的 bookTicker 改用每组最多 100 币的 `/stream` URL 组合流，不再连接后发送
+`SUBSCRIBE`；aggTrade 路径和订阅保持不变。实盘接收器仍独立重连各 bookTicker 分组，
+报价新鲜度、队列和准入规则不变。30 秒探测只证明该窗口内的可用性，不保证长期稳定。
+
 ## 启动串行连接、depth 优先（2026-11-20）
 
-- 首次启动先依次连接全部 bookTicker 组，再依次连接 aggTrade 组。每组完成握手和
-  SUBSCRIBE 发送后等待 1s，才发起下一组；已有组继续接收，状态线程不等待这些间隔。
+- 首次启动先依次连接全部 bookTicker 组，再依次连接 aggTrade 组。每组完成握手，
+  并完成 URL 组合流连接或 SUBSCRIBE 发送后等待 1s，才发起下一组；已有组继续接收，状态线程不等待这些间隔。
 - 首轮失败会记录原错误并释放启动等待，间隔 1s 后继续其他组，失败组按原策略独立重连。
   启动完成信号与行情就绪分离，订阅确认仍不授权使用行情；后续重连不走该首次启动队列。
 - 停止时取消启动等待/间隔及所有已发起的 receiver，不在停止后继续启动新连接。

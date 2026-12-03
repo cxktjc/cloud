@@ -487,16 +487,17 @@ class DirectMarket:
             await asyncio.sleep(remaining)  # Windows event-loop clocks may wake a timer early.
 
     async def _launch_receivers(self, feeds, tasks):
-        specs = [(feed, stream, base, index, group)
-                 for feed, stream, base in feeds for index, group in enumerate(feed.groups, 1)]
-        for offset, (feed, stream, base, index, group) in enumerate(specs):
+        specs = [(feed, stream, base, subscribe, index, group)
+                 for feed, stream, base, subscribe in feeds
+                 for index, group in enumerate(feed.groups, 1)]
+        for offset, (feed, stream, base, subscribe, index, group) in enumerate(specs):
             if self._async_stop.is_set():
                 break
             startup_done = asyncio.Event()
             tasks.append(asyncio.create_task(ticker_ws.consume_group(group, feed,
                 base=base, stream_kind=stream, ping_interval=30, ping_timeout=20, read_timeout=None,
                 reconnect_before=None, stop=self._async_stop, group_index=index,
-                subscribe=True, startup_done=startup_done)))
+                subscribe=subscribe, startup_done=startup_done)))
             await startup_done.wait()
             if offset+1 < len(specs) and not self._async_stop.is_set():
                 await self._startup_pause()
@@ -886,12 +887,12 @@ class DualMarket(DirectMarket):
         with self.book._lock:
             result['depth_errors'] = dict(self.book.errors)
         result['proxy'] = 'disabled/direct'
-        result['depth_endpoint'] = ticker_ws.BOOK_WS_BASE
+        result['depth_endpoint'] = ticker_ws.BOOK_COMBINED_WS_BASE
         result['recent_errors'] = sorted(self.recent_errors()+self.book.recent_errors(),
                                          key=lambda row: row['last_epoch'], reverse=True)[:5]
         result['socket_failures'] = dict(tick=self.socket_failures, depth=self.book.socket_failures)
         return result
 
     async def _receive(self):
-        await self._receive_feeds(((self.book, 'bookTicker', ticker_ws.BOOK_WS_BASE),
-                                   (self, 'aggTrade', ticker_ws.WS_BASE)))
+        await self._receive_feeds(((self.book, 'bookTicker', ticker_ws.BOOK_COMBINED_WS_BASE, False),
+                                   (self, 'aggTrade', ticker_ws.WS_BASE, True)))

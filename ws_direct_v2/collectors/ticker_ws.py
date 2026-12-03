@@ -35,6 +35,7 @@ DEFAULT_SYMBOLS = DEPLOY_ROOT / "config" / "symbols.txt"
 DEFAULT_OUTPUT = DEPLOY_ROOT / "var" / "binance_ticker_price" / "latest.json"
 WS_BASE = "wss://fstream.binance.com/market/stream"
 BOOK_WS_BASE = "wss://fstream.binance.com/public/stream"
+BOOK_COMBINED_WS_BASE = "wss://fstream.binance.com/stream"
 DEFAULT_WS_BASES = (WS_BASE, BOOK_WS_BASE, "wss://fstream.binance.com/stream")
 FIRST_DATA_TIMEOUT = 15.0
 MAX_SILENCE_SECONDS = 30.0
@@ -45,9 +46,8 @@ def endpoint_candidates(base: str, stream_kind='aggTrade') -> tuple[str, ...]:
     """Try alternatives only for Binance production paths, not custom hosts."""
     if base in DEFAULT_WS_BASES:
         if stream_kind == 'bookTicker':
-            # Book quotes belong to /public; /market can handshake but never
-            # deliver this stream. Do not cycle through tick-only endpoints.
-            return (BOOK_WS_BASE,)
+            # Combined bookTicker URL was validated live with a 100-symbol group.
+            return (BOOK_COMBINED_WS_BASE,)
         return (base,) + tuple(value for value in DEFAULT_WS_BASES if value != base)
     return (base,)
 
