@@ -356,18 +356,26 @@ trade 按 **signal 该笔持仓的原入场限价**补挂 BUY LIMIT/GTC，跨 ba
 
 ## signal 与参考回测的关系
 
-signal 改为独立三仓模型，同一完成 bar 内按币对顺序依次使用 50/30/20，
-按完成 3m 数据确认模型入场，使用上一根完成 close × (1−2.5%) 提前生成限价，K=4。
-trade 用内部 WS 的实际到达顺序执行，成交及收益由精确交易所回报确认；signal 不是实际成交证明。
+signal 使用独立四腿 OHLC 模型，同一完成 bar 内按候选顺序申请仓位；普通首条NEW及同bar配对BASE各请求50%，后续按50/30/20规则分配。
+它按完成3m数据确认候选，以上一根完成close分别计算NEW下方2.5%、BASE下方3%的限价，并在历史bar触价时记为模型成交。该模型按参考 dual_final 规则检查25%硬止损、NEW止盈/跟踪/最长6根和BASE下一根退出。
+trade 根据WS实际行情与交易所回报管理精确成交的腿，成交及收益按真实回报记账；signal不是实际成交证明。Signal 持仓与 Trade 实仓不同属于可能结果，需按币对、腿、入场bar及CID区分未成交、部分成交、Trade已退出和模型退出。
 
 trade 的定时平仓在原计划到期时间直接使用 SELL MARKET，取消提前 1 秒及 5 秒 × 12 次限价流程。
 到期时间参与 owner 唤醒；实际发单仍需要本机调度、身份持久化及网络发送时间。
 旧版仍在交易所的 QUEUE 平仓单先核对精确成交、撤单终态，再按剩余数量 MARKET。
 撤单/查询结果不明时继续核对原单，避免重叠平仓。普通入场撤单的 1.5 秒间隔不影响平仓通道。
 旧 `.env` 中的 `V9711_LIVE_CLOSE_LIMIT_ENABLED` 和 `V9711_LIVE_CLOSE_LIMIT_SECONDS` 不再开启限价流程。
-此变更只影响 trade；signal 仍按完成 bar 确认模型退出。**没有新增参考目录的 25% 止损。**
-参考脚本另使用当前 bar open 生成入场价、固定 slot 权重及含持仓估值权益，
-因此本版本不是该回测脚本的逐项实盘复刻，也不声称复现其收益。没有进行新策略回测或调参。
+trade 的实际平仓时间和价格由实时行情、实际成交、WS与网络调度决定；signal 模型与参考回测都使用完成 OHLC 模拟历史触价和止损/止盈，因此模型退出可能与Trade真实路径不同。
+参考回测用当前下单bar的open生成限价、以1.6倍敞口约束和历史池bar_open建立QV触价样本；实盘Signal默认用previous_close生成限价、采用3倍模型/执行上限及本地warmup池。Trade另受真实订单成交、4腿容量、普通挂单/补挂规则和执行时效影响。因此Signal是参考策略的工程迁移模型，不是逐笔实盘成交复刻，也不保证收益相同；本说明不代表已经用最新数据重新回测。
+
+只读核对 Signal 与 Trade 的独立逐腿状态、Signal最近退出原因及 Trade 精确成交/平仓CID：
+
+```bash
+cd /opt/v9711-live/cloud/ws_direct_v2
+/opt/v9711-live/cloud/.venv/bin/python -B -m scripts.audit_dual_signal_trade_alignment --symbols BRUSDT 龙虾USDT DOSUSDT BLUAIUSDT ORDERUSDT STARUSDT
+```
+
+该工具只读取Signal账本和Trade执行账本，不连接交易所、不查询账户流、不修改文件或订单。它帮助分类账本中的开仓/平仓差异；无法仅凭两本本地账本证明交易所是否存在未归属手动仓位。
 
 ## 2026-11-17 入场与 QV 更新
 
