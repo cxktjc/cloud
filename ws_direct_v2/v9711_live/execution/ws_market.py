@@ -805,10 +805,11 @@ class DualMarket(DirectMarket):
                     missing_reason=reason)
 
     def entry_prices(self, symbols=None):
-        if symbols is None or not hasattr(symbols, '__len__') or len(symbols) > 8:
+        if symbols is None or not hasattr(symbols, '__len__') or len(symbols) > 16:
             return self.price_maps(symbols)[2]
-        # At most eight incumbents: take each feed lock once, never nest
-        # them. Rejection watermarks and prices refer to the very same tick.
+        # Dual positions and pending groups can reference more than eight
+        # symbols. Take each feed lock once, never nest them; rejection
+        # watermarks and prices refer to the very same tick.
         clock, entries = self._quote_clock(), {}
         for feed in (self, self.book):
             with feed._lock:

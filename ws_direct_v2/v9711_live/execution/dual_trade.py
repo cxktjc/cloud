@@ -66,7 +66,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_capacity_available = 0
         self._dual_admission_blocked_this_turn = False
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261202-dual-opportunity-stage-v17'
+        self._runtime_source['build'] = '20261203-dual-speed-integrity-v18'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -507,10 +507,32 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         cid, symbol = pos['close_client_order_id'], pos['symbol']
         if not matches_order_identity(result, symbol=symbol, client_order_id=cid, order_id=pos.get('close_order_id')):
             raise RuntimeError('dual close identity conflict; original close retained')
-        qty = float(result.get('executedQty') or 0.)
+        try:
+            qty = float(result.get('executedQty') or 0.)
+        except (ValueError, TypeError, OverflowError):
+            qty = float('nan')
         accounted = float(pos.get('close_accounted_qty') or 0.)
         if not math.isfinite(qty) or qty < 0 or qty > pos['close_quantity']+1e-8:
-            raise RuntimeError('dual close cumulative quantity conflict')
+            status = str(result.get('status') or '').upper()
+            pending = pos.get('close_integrity_pending')
+            evidence = dict(quantity=qty if math.isfinite(qty) else str(result.get('executedQty')),
+                status=status,
+                requested_quantity=float(pos['close_quantity']),
+                first_seen_epoch=pending['first_seen_epoch'] if pending else time.time(),
+                reason='cumulative_quantity_out_of_bounds')
+            if pending and all(pending.get(field) == evidence.get(field)
+                               for field in ('quantity', 'status', 'requested_quantity', 'reason')):
+                return
+            pos['close_integrity_pending'] = evidence
+            pos['close_status'] = 'FILL_QUANTITY_PENDING'
+            self._dual_fill_price_ready = False
+            self.ledger.save()
+            LOG.error('dual close cumulative quantity requires exact review symbol=%s leg=%s cid=%s '
+                      'reported=%r requested=%s accounted=%s status=%s; retained without accounting',
+                      symbol, pos['strategy_leg'], cid, result.get('executedQty'),
+                      pos['close_quantity'], accounted, status)
+            self._publish_entry_gate()
+            return
         if qty < accounted-1e-10:
             LOG.warning('dual stale close cumulative quantity ignored symbol=%s leg=%s cid=%s '
                         'reported=%s accounted=%s status=%s', symbol, pos['strategy_leg'], cid,
@@ -522,6 +544,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         avg = float(result.get('avgPrice') or 0.)
         if not math.isfinite(qty) or qty < accounted-1e-10 or qty > pos['close_quantity']+1e-8:
             raise RuntimeError('dual close cumulative quantity conflict')
+        pos.pop('close_integrity_pending', None)
         if qty > 0:
             if not math.isfinite(avg) or avg <= 0:
                 raise RuntimeError('dual close fill lacks average price')
@@ -1145,7 +1168,9 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             orders = {key:dict(row,quantity=row['qty'],mark_price=prices.get(row['symbol']),
                               entry_timing=self.session_entries.timings.order(key)) for key,row in self.tracked.items()}
             closes = {p['symbol']+'['+p['strategy_leg']+']':dict(phase=p.get('close_phase'),status=p.get('close_status'),
-                remaining_owned_qty=p['quantity'],deadline_epoch=p['exit_due_epoch']) for p in self.positions.values()
+                remaining_owned_qty=p['quantity'],deadline_epoch=p['exit_due_epoch'],
+                close_quantity=p.get('close_quantity'),close_accounted_qty=p.get('close_accounted_qty'),
+                integrity_pending=p.get('close_integrity_pending')) for p in self.positions.values()
                 if p.get('close_client_order_id') or p.get('exit_reason')}
             feedback = dict(schema_version=1, strategy_version=cfg.DUAL_VERSION,dual_mode=True,
                 clock_utc=datetime.fromtimestamp(now,timezone.utc).isoformat(timespec='seconds'),

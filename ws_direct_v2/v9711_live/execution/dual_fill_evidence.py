@@ -17,11 +17,18 @@ def positive(value):
 
 class DualFillEvidenceMixin:
     def _pending_fill_prices(self):
-        return [dict(phase=phase,symbol=row['symbol'],strategy_leg=row['strategy_leg'],
-                     client_order_id=row['client_order_id'] if phase=='entry' else row['close_client_order_id'],
-                     **row[phase+'_fill_pending'])
-                for phase,rows in (('entry',self.tracked),('close',self.positions))
-                for row in rows.values() if row.get(phase+'_fill_pending')]
+        pending = []
+        for phase, rows in (('entry', self.tracked), ('close', self.positions)):
+            for row in rows.values():
+                evidence = row.get(phase+'_fill_pending')
+                if evidence is None and phase == 'close':
+                    evidence = row.get('close_integrity_pending')
+                if evidence:
+                    pending.append(dict(phase=phase, symbol=row['symbol'],
+                        strategy_leg=row['strategy_leg'],
+                        client_order_id=row['client_order_id'] if phase == 'entry'
+                            else row['close_client_order_id'], **evidence))
+        return pending
 
     def _account_send_allowed(self):
         return (super()._account_send_allowed()

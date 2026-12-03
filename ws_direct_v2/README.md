@@ -1,5 +1,11 @@
 # v9711 WS-DIRECT v2：dual_final 双挂单
 
+2026-12-03性能与成交回报健壮性修正（dual v18）：双腿成交风险价最多覆盖16个持仓/普通挂单币对时，
+按行情源批量读取，避免超过8个币后退回逐币取价；12币本机微基准P95由28.0us降至21.3us。
+平仓累计成交数量超过该精确委托请求量时，保留CID和仓位、暂停新入场并继续精确查询，不再让owner/Trade进程退出；
+不截断数量或记账。历史短时WS EOF/TLS close已有自动分组重连与独立诊断，本次不改心跳或重连策略。
+未部署；细节与验证限制见[速度与成交回报记录](VALIDATION_WS_SPEED_INTEGRITY_20261203.md)。
+
 2026-11-30 起，Signal / Trade 默认选择 `dual_final`。迁移来源、规则、warmup 参数、
 跨月更新与执行边界见 [DUAL_FINAL.md](DUAL_FINAL.md)，检查记录见
 [VALIDATION_DUAL_FINAL.md](VALIDATION_DUAL_FINAL.md)。本地修改不代表已部署实盘。

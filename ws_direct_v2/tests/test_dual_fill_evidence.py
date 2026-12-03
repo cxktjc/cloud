@@ -103,6 +103,41 @@ class DualFillEvidenceTests(unittest.TestCase):
         self.assertEqual(self.trade.positions[self.cid]['entry_fees'],before['entry_fees'])
         self.assertEqual(self.trade.ledger.state['realized_balance'],balance)
 
+    def test_close_quantity_conflict_is_quarantined_without_breaking_owner(self):
+        self.h.fill('NEW')
+        requested = self.trade.positions[self.cid]['quantity']
+        self.trade.client.place_market_close.side_effect = lambda **kw: dict(
+            symbol=kw['symbol'], clientOrderId=kw['client_order_id'], orderId='close123',
+            status='FILLED', executedQty=str(requested*2), avgPrice='1.01')
+        balance = self.trade.ledger.state['realized_balance']
+
+        self.trade._request_exit(self.cid, 'hard_stop_25')
+        pos = self.trade.positions[self.cid]
+        close_id = pos['close_client_order_id']
+        self.assertEqual(pos['close_integrity_pending']['quantity'], requested*2)
+        self.assertEqual(pos['quantity'], requested)
+        self.assertEqual(self.trade.ledger.state['realized_balance'], balance)
+        self.assertIn('c:'+close_id, self.trade.ledger.intents)
+        self.assertFalse(self.trade._account_send_allowed())
+
+        self.trade._close_result(self.cid, dict(symbol='N0USDT', clientOrderId=close_id,
+            orderId='close123', status='FILLED', executedQty=str(requested), avgPrice='1.01'))
+        self.assertNotIn(self.cid, self.trade.positions)
+        self.assertFalse(self.trade._pending_fill_prices())
+
+    def test_close_quantity_conflict_is_visible_in_feedback(self):
+        self.h.fill('NEW')
+        requested = self.trade.positions[self.cid]['quantity']
+        self.trade.client.place_market_close.side_effect = lambda **kw: dict(
+            symbol=kw['symbol'], clientOrderId=kw['client_order_id'], orderId='close123',
+            status='FILLED', executedQty=str(requested*2), avgPrice='1.01')
+        self.trade._request_exit(self.cid, 'hard_stop_25')
+        self.trade._dual_last_feedback = 0
+        self.trade.step(now=self.h.case.now)
+        feedback = json.loads(cfg.EXECUTION_FEEDBACK_FILE.read_text(encoding='utf-8'))
+        self.assertEqual(feedback['close_orders']['N0USDT[NEW]']['status'], 'FILL_QUANTITY_PENDING')
+        self.assertEqual(feedback['pending_fill_evidence'][0]['reason'], 'cumulative_quantity_out_of_bounds')
+
     def test_larger_unpriced_fill_cannot_use_smaller_accounted_average(self):
         self.trade._entry_result(self.cid,self.result(status='PARTIALLY_FILLED',price=.99))
         self.trade._entry_result(self.cid,self.result(qty=20))

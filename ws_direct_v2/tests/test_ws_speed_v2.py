@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from tests import test_book_ticker_v2 as fixtures
 from v9711_live.execution import ws_market as module
+from v9711_live.execution.ws_market import DualMarket
 
 
 class PriceViewTests(unittest.TestCase):
@@ -34,6 +35,32 @@ class PriceViewTests(unittest.TestCase):
         with patch('time.time', return_value=time.time()+120):
             self.assertEqual(self.market.price_maps(), ({}, {}, {}))
         self.assertTrue(self.market.entry_prices())
+
+    def test_large_dual_incumbent_view_matches_full_and_uses_batch_path(self):
+        from pathlib import Path
+        import tempfile
+
+        symbols = [f'S{index}USDT' for index in range(12)]
+        with tempfile.TemporaryDirectory() as directory:
+            market = DualMarket(symbols, Path(directory)/'prices.json')
+            market.group_connected(1)
+            market.book.group_connected(1)
+            stamp = int(time.time()*1000)
+            for index, symbol in enumerate(symbols):
+                market.update(symbol, str(2.+index/100), stamp)
+                market.update_book(symbol, str(1.+index/100), '3', stamp, index+1)
+            while not market.events.empty():
+                market.decide(market.events.get_nowait(), lambda event: None)
+
+            with patch.object(market, 'price_maps', wraps=market.price_maps) as full_view:
+                expected = market.price_maps(symbols)[2]
+                full_view.reset_mock()
+                self.assertEqual(market.entry_prices(set(symbols)), expected)
+                full_view.assert_not_called()
+
+            market.reject_entry_quotes(symbols[0])
+            expected = market.price_maps(symbols)[2]
+            self.assertEqual(market.entry_prices(set(symbols)), expected)
 
     def test_metrics_scan_dual_quotes_once_and_keep_source_counts(self):
         self.quote(tick=None)

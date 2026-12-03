@@ -516,6 +516,9 @@ class TradeTerminalView:
                          f'导入仓位={sync.get("imported_position_count", 0)}；不自动重新同步')
         if diagnostics:
             for pending in f.get('pending_fill_evidence') or []:
+                if pending.get('reason'):
+                    lines.insert(-1, '\u5e73\u4ed3\u6210\u4ea4\u6570\u91cf\u5f02\u5e38\u5f85\u6838\u5bf9\uff1b\u4fdd\u7559\u59d4\u6258\u8eab\u4efd\uff0c\u6682\u505c\u65b0\u5165\u573a\u3002')
+                    continue
                 lines.insert(-1, f'成交均价待核对: {pending["symbol"]}[{pending["strategy_leg"]}] '
                     f'{pending["phase"]} CID={pending["client_order_id"]} '
                     f'已报告成交量={pending["quantity"]} 状态={pending["status"]}；'
@@ -746,6 +749,8 @@ class TradeTerminalView:
                     parts.append(label)
                 lines.insert(-1, '  待撤顺序: ' + ' → '.join(parts))
         closes = f.get('close_orders') or {}
+        if any(row.get('integrity_pending') for row in closes.values()):
+            lines.insert(-1, '\u5e73\u4ed3\u6210\u4ea4\u6570\u91cf\u5f02\u5e38\u5f85\u6838\u5bf9\uff1b\u4fdd\u7559\u539f\u4ed3\u4f4d\u4e0eCID\uff0c\u7981\u6b62\u81ea\u52a8\u91cd\u53d1\u3002')
         if closes:
             lines.insert(-1, '在途平多（NEW/BASE独立平仓；确认成交前仍占持仓槽位）:' if dual else
                          '在途平多（不占8个入场挂单名额；确认成交前仍计持仓）:')
