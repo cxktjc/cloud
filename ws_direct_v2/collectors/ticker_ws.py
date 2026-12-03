@@ -357,7 +357,7 @@ async def consume_group(
         except Exception as exc:
             detail = f"{type(exc).__name__}: {exc}"[:700]
             lifetime = time.monotonic()-connected_at if connected_at is not None else 0.
-            if received and (read_timeout is None or lifetime >= STABLE_CONNECTION_SECONDS):
+            if lifetime >= STABLE_CONNECTION_SECONDS:
                 retry = 1.0
             slot = ((group_index - 1) * 2 + int(stream_kind != 'bookTicker')) % 32
             delay = retry + slot / 32
@@ -370,7 +370,7 @@ async def consume_group(
             if not received:
                 endpoint_index += 1
             await asyncio.sleep(delay)
-            retry = 1.0 if received and read_timeout is None else min(retry * 2.0, 30.0)
+            retry = min(retry * 2.0, 30.0)
 
 
 async def publish_loop(state: SnapshotState, interval: float, stop: asyncio.Event) -> None:

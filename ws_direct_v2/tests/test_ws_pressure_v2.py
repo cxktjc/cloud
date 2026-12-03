@@ -152,11 +152,11 @@ class FarQuoteTests(unittest.TestCase):
 
 
 class ReceiverRecoveryTests(unittest.IsolatedAsyncioTestCase):
-    async def consume(self, state, connect, stop):
+    async def consume(self, state, connect, stop, *, read_timeout=30):
         with patch.object(ticker_ws.websockets, 'connect', side_effect=connect):
             await ticker_ws.consume_group(['XUSDT'], state, base=ticker_ws.BOOK_WS_BASE,
                 stream_kind='bookTicker', ping_interval=30, ping_timeout=20,
-                read_timeout=30, reconnect_before=3600, stop=stop, group_index=1)
+                read_timeout=read_timeout, reconnect_before=3600, stop=stop, group_index=1)
 
     def frame(self):
         return json.dumps(dict(e='bookTicker', s='XUSDT', b='1.01', B='2', u=7, T=int(time.time()*1000)))
@@ -182,27 +182,27 @@ class ReceiverRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(frames), 2)
         state.group_failed.assert_not_called()
 
-    async def test_trade_retries_quickly_after_data_but_backs_off_on_failures(self):
+    async def test_trade_short_connections_back_off_after_data(self):
         stop, state = asyncio.Event(), Mock()
         delays = []
         class Socket:
             async def __aenter__(inner): return inner
             async def __aexit__(inner, *args): pass
             async def recv(inner):
-                if len(delays) == 3 and not getattr(inner, 'sent', False):
+                if len(delays) == 2 and not getattr(inner, 'sent', False):
                     inner.sent = True
                     return self.frame()
                 raise ConnectionResetError('peer reset')
         async def backoff(seconds):
             delays.append(seconds)
-            if len(delays) == 6:
+            if len(delays) == 3:
                 stop.set()
         with patch.object(ticker_ws.websockets, 'connect', side_effect=lambda *a, **k: Socket()), \
                 patch.object(ticker_ws.asyncio, 'sleep', side_effect=backoff):
             await ticker_ws.consume_group(['XUSDT'], state, base=ticker_ws.BOOK_WS_BASE,
                 stream_kind='bookTicker', ping_interval=30, ping_timeout=20, read_timeout=None,
                 reconnect_before=None, stop=stop, group_index=1)
-        self.assertEqual(delays, [1., 2., 4., 1., 1., 2.])
+        self.assertEqual(delays, [1., 2., 4.])
 
     async def test_trade_waits_for_first_and_subsequent_quotes_on_same_socket(self):
         stop, state = asyncio.Event(), Mock()
