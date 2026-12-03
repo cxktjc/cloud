@@ -580,9 +580,10 @@ class DirectMarket:
 
 class DualMarket(DirectMarket):
     """Independent aggTrade/bookTicker feeds; only aggTrade values mark positions."""
-    def __init__(self, symbols, output, **kwargs):
-        super().__init__(symbols, output, **kwargs)
-        self.book = DirectMarket(symbols, output, source='bid0', dedupe_unchanged=True, **kwargs)
+    def __init__(self, symbols, output, *, group_size=100, book_group_size=50, **kwargs):
+        super().__init__(symbols, output, group_size=group_size, **kwargs)
+        self.book = DirectMarket(symbols, output, group_size=book_group_size,
+                                 source='bid0', dedupe_unchanged=True, **kwargs)
         self.book.events = self.events  # one owner, distinct per-feed generations
         self.book.root_market = self
         self.events.refresh_quotes['bid0'] = self.book.quote_tick
@@ -899,12 +900,12 @@ class DualMarket(DirectMarket):
         with self.book._lock:
             result['depth_errors'] = dict(self.book.errors)
         result['proxy'] = 'disabled/direct'
-        result['depth_endpoint'] = ticker_ws.BOOK_COMBINED_WS_BASE
+        result['depth_endpoint'] = ticker_ws.BOOK_SUBSCRIBE_WS_BASE
         result['recent_errors'] = sorted(self.recent_errors()+self.book.recent_errors(),
                                          key=lambda row: row['last_epoch'], reverse=True)[:5]
         result['socket_failures'] = dict(tick=self.socket_failures, depth=self.book.socket_failures)
         return result
 
     async def _receive(self):
-        await self._receive_feeds(((self.book, 'bookTicker', ticker_ws.BOOK_COMBINED_WS_BASE, False),
+        await self._receive_feeds(((self.book, 'bookTicker', ticker_ws.BOOK_SUBSCRIBE_WS_BASE, True),
                                    (self, 'aggTrade', ticker_ws.WS_BASE, True)))

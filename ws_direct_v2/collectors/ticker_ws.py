@@ -37,6 +37,7 @@ WS_BASE = "wss://fstream.binance.com/market/stream"
 BOOK_WS_BASE = "wss://fstream.binance.com/public/stream"
 BOOK_COMBINED_WS_BASE = "wss://fstream.binance.com/stream"
 DEFAULT_WS_BASES = (WS_BASE, BOOK_WS_BASE, "wss://fstream.binance.com/stream")
+BOOK_SUBSCRIBE_WS_BASE = 'wss://fstream.binance.com/public/ws'
 FIRST_DATA_TIMEOUT = 15.0
 MAX_SILENCE_SECONDS = 30.0
 STABLE_CONNECTION_SECONDS = 30.0
@@ -46,8 +47,8 @@ def endpoint_candidates(base: str, stream_kind='aggTrade') -> tuple[str, ...]:
     """Try alternatives only for Binance production paths, not custom hosts."""
     if base in DEFAULT_WS_BASES:
         if stream_kind == 'bookTicker':
-            # Combined bookTicker URL was validated live with a 100-symbol group.
-            return (BOOK_COMBINED_WS_BASE,)
+            # Batch SUBSCRIBE on /public/ws was validated live with 50 symbols.
+            return (BOOK_SUBSCRIBE_WS_BASE,)
         return (base,) + tuple(value for value in DEFAULT_WS_BASES if value != base)
     return (base,)
 
@@ -119,7 +120,8 @@ class SnapshotState:
         self.started = time.time()
         self._write("starting", error="")
 
-    def update(self, symbol: str, price: str, exchange_time_ms: int) -> bool:
+    def update(self, symbol: str, price: str, exchange_time_ms: int, *,
+               event_time_ms: int | None = None, trade_qty: str | None = None) -> bool:
         symbol = symbol.upper()
         if symbol not in self.allowed:
             return False

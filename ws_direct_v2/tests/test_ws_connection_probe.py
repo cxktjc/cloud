@@ -58,9 +58,9 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
             dict(id='readonly-probe', result=None), self.quote()])
         with patch.object(diagnostic.websockets, 'connect', return_value=connection) as connect, \
                 patch.object(diagnostic, 'emit'):
-            result = await diagnostic.probe('depth', ['XUSDT'], diagnostic.BOOK_WS_BASE,
+            result = await diagnostic.probe('depth', ['XUSDT'], diagnostic.BOOK_SUBSCRIBE_WS_BASE,
                                             'bookTicker', 20, subscribe=True)
-        self.assertEqual(connect.call_args.args, (diagnostic.BOOK_WS_BASE,))
+        self.assertEqual(connect.call_args.args, (diagnostic.BOOK_SUBSCRIBE_WS_BASE,))
         self.assertEqual(socket.sent, [dict(method='SUBSCRIBE', params=['xusdt@bookTicker'],
                                            id='readonly-probe')])
         self.assertEqual(result['subscription_acks'], 1)
@@ -83,7 +83,7 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         socket.recv = wait_for_frame
         with patch.object(diagnostic.websockets, 'connect', return_value=connection), \
                 patch.object(diagnostic, 'emit'):
-            result = await diagnostic.probe('depth', ['XUSDT'], diagnostic.BOOK_WS_BASE,
+            result = await diagnostic.probe('depth', ['XUSDT'], diagnostic.BOOK_SUBSCRIBE_WS_BASE,
                                             'bookTicker', .01)
         self.assertEqual(result['status'], 'observation_finished')
         self.assertEqual(result['exceptions'], [])
@@ -114,13 +114,16 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0][0][1:], calls[1][0][1:])
         self.assertEqual(calls[0][0][1], ['BTCUSDT'])
         self.assertEqual([kw['ping_interval'] for _, kw in calls], [30, 2])
+        self.assertEqual([args[2] for args, _ in calls],
+                         [diagnostic.BOOK_SUBSCRIBE_WS_BASE] * 2)
+        self.assertTrue(all(kw['subscribe'] for _, kw in calls))
         self.assertTrue(all(kw['peer_ip'] == '192.0.2.1' for _, kw in calls))
 
     async def test_pinned_peer_preserves_original_tls_hostname_and_validation(self):
         connection, _ = self.connection([self.quote()])
         with patch.object(diagnostic.websockets, 'connect', return_value=connection) as connect, \
                 patch.object(diagnostic, 'emit'):
-            result = await diagnostic.probe('depth', ['XUSDT'], diagnostic.BOOK_WS_BASE,
+            result = await diagnostic.probe('depth', ['XUSDT'], diagnostic.BOOK_SUBSCRIBE_WS_BASE,
                 'bookTicker', 20, ping_interval=2, peer_ip='192.0.2.1')
         options = connect.call_args.kwargs
         self.assertEqual(options['host'], '192.0.2.1')

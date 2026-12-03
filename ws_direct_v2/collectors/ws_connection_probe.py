@@ -16,7 +16,8 @@ from urllib.parse import urlsplit
 
 import websockets
 
-from .ticker_ws import DEFAULT_SYMBOLS, BOOK_WS_BASE, WS_BASE, load_symbols, stream_url
+from .ticker_ws import (DEFAULT_SYMBOLS, BOOK_SUBSCRIBE_WS_BASE, BOOK_WS_BASE,
+                        WS_BASE, load_symbols, stream_url)
 
 
 def exception_chain(error):
@@ -171,16 +172,17 @@ async def run(symbols, seconds, *, heartbeat_compare=False, peer_ip=None, tls12=
     try:
         if heartbeat_compare:
             results = await asyncio.gather(
-                run_probe('depth_BTC_ping30', ['BTCUSDT'], BOOK_WS_BASE, 'bookTicker', seconds,
-                      ping_interval=30, peer_ip=peer_ip),
-                run_probe('depth_BTC_ping2', ['BTCUSDT'], BOOK_WS_BASE, 'bookTicker', seconds,
-                      ping_interval=2, peer_ip=peer_ip))
+                run_probe('depth_BTC_ping30', ['BTCUSDT'], BOOK_SUBSCRIBE_WS_BASE,
+                      'bookTicker', seconds, subscribe=True, ping_interval=30, peer_ip=peer_ip),
+                run_probe('depth_BTC_ping2', ['BTCUSDT'], BOOK_SUBSCRIBE_WS_BASE,
+                      'bookTicker', seconds, subscribe=True, ping_interval=2, peer_ip=peer_ip))
         else:
             results = await asyncio.gather(
                 run_probe('depth_group_url', symbols, BOOK_WS_BASE, 'bookTicker', seconds),
                 run_probe('depth_single_url', ['BTCUSDT'], BOOK_WS_BASE, 'bookTicker', seconds),
                 run_probe('tick_group_url', symbols, WS_BASE, 'aggTrade', seconds),
-                run_probe('depth_group_subscribe', symbols, BOOK_WS_BASE, 'bookTicker', seconds, subscribe=True))
+                run_probe('depth_group_subscribe', symbols, BOOK_SUBSCRIBE_WS_BASE,
+                          'bookTicker', seconds, subscribe=True))
     finally:
         watcher.cancel()
         with contextlib.suppress(asyncio.CancelledError):

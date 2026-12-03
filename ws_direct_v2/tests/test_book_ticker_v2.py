@@ -663,7 +663,7 @@ class SubscribeReceiverTests(unittest.IsolatedAsyncioTestCase):
             await self.consume(state, stop)
         self.assertEqual(requests, [dict(method='SUBSCRIBE', params=['xusdt@bookTicker'], id=3)]*2)
         self.assertEqual([call.args[0] for call in connect.call_args_list],
-                         [ticker_ws.BOOK_COMBINED_WS_BASE]*2)
+                         [ticker_ws.BOOK_SUBSCRIBE_WS_BASE]*2)
         state.group_received.assert_called_once_with(3)
 
     async def test_subscription_errors_fail_without_authorizing_quotes(self):
@@ -686,15 +686,17 @@ class SubscribeReceiverTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BookReceiverTests(unittest.IsolatedAsyncioTestCase):
-    async def test_book_retry_uses_combined_stream_endpoint(self):
+    async def test_book_retry_uses_batch_subscribe_endpoint(self):
         self.assertEqual(ticker_ws.endpoint_candidates(ticker_ws.BOOK_WS_BASE, 'bookTicker'),
-                         (ticker_ws.BOOK_COMBINED_WS_BASE,))
+                         (ticker_ws.BOOK_SUBSCRIBE_WS_BASE,))
         self.assertEqual(ticker_ws.endpoint_candidates(ticker_ws.WS_BASE, 'bookTicker'),
-                         (ticker_ws.BOOK_COMBINED_WS_BASE,))
+                         (ticker_ws.BOOK_SUBSCRIBE_WS_BASE,))
+        self.assertEqual(ticker_ws.endpoint_candidates(ticker_ws.BOOK_SUBSCRIBE_WS_BASE, 'bookTicker'),
+                         (ticker_ws.BOOK_SUBSCRIBE_WS_BASE,))
         custom = 'wss://example.invalid/test'
         self.assertEqual(ticker_ws.endpoint_candidates(custom, 'bookTicker'), (custom,))
 
-    async def test_book_combined_url_receives_without_subscribe_frame(self):
+    async def test_public_subscribe_endpoint_receives_ack_and_quote(self):
         stop, state, requests = asyncio.Event(), Mock(), []
         def accepted(*args, **kwargs):
             stop.set()
@@ -702,6 +704,8 @@ class BookReceiverTests(unittest.IsolatedAsyncioTestCase):
         state.update_book.side_effect = accepted
         async def server(socket):
             requests.append(socket.request.path)
+            requests.append(json.loads(await socket.recv()))
+            await socket.send(json.dumps(dict(result=None, id=1)))
             event_time = int(time.time()*1000)
             await socket.send(json.dumps(dict(data=dict(
                 e='bookTicker', s='XUSDT', b='1.01', B='4', a='1.02', A='5',
@@ -710,41 +714,42 @@ class BookReceiverTests(unittest.IsolatedAsyncioTestCase):
         async with ticker_ws.websockets.serve(server, '127.0.0.1', 0) as listener:
             port = listener.sockets[0].getsockname()[1]
             await asyncio.wait_for(ticker_ws.consume_group(['XUSDT'], state,
-                base=f'ws://127.0.0.1:{port}/stream', stream_kind='bookTicker',
+                base=f'ws://127.0.0.1:{port}/public/ws', stream_kind='bookTicker',
                 ping_interval=30, ping_timeout=20, read_timeout=None, reconnect_before=None,
-                stop=stop, group_index=1, subscribe=False), timeout=3)
-        self.assertEqual(requests, ['/stream?streams=xusdt%40bookTicker'])
+                stop=stop, group_index=1, subscribe=True), timeout=3)
+        self.assertEqual(requests, ['/public/ws', {'method':'SUBSCRIBE',
+            'params':['xusdt@bookTicker'], 'id':1}])
         state.update_book.assert_called_once()
         state.group_received.assert_called_once_with(1)
         state.group_failed.assert_not_called()
 
-    async def test_dual_receiver_uses_identical_groups_for_both_streams(self):
+    async def test_dual_receiver_uses_50_symbol_book_and_100_symbol_trade_groups(self):
         with tempfile.TemporaryDirectory() as directory:
             symbols = [f'TEST{i:04d}USDT' for i in range(647)]
             market = DualMarket(symbols, Path(directory)/'prices.json')
             self.assertEqual([len(group) for group in market.groups], [100]*6+[47])
-            self.assertEqual(market.groups, market.book.groups)
+            self.assertEqual([len(group) for group in market.book.groups], [50]*12+[47])
             calls = []
             async def consume(group, state, **kw):
                 self.assertIsNone(kw['read_timeout'])
                 self.assertIsNone(kw['reconnect_before'])
                 calls.append((kw['stream_kind'], tuple(group), kw['base'], kw['subscribe']))
                 kw['startup_done'].set()
-                if len(calls) == 14:
+                if len(calls) == 20:
                     kw['stop'].set()
                 await kw['stop'].wait()
             with patch.object(ticker_ws, 'consume_group', side_effect=consume), \
                     patch.object(market, '_startup_pause', new_callable=AsyncMock) as pause:
                 await market._receive()
-            self.assertEqual(pause.await_count, 13)
-            self.assertEqual([s for s,g,b,sub in calls], ['bookTicker']*7+['aggTrade']*7)
+            self.assertEqual(pause.await_count, 19)
+            self.assertEqual([s for s,g,b,sub in calls], ['bookTicker']*13+['aggTrade']*7)
             self.assertEqual([g for s,g,b,sub in calls if s == 'aggTrade'],
-                             [g for s,g,b,sub in calls if s == 'bookTicker'])
+                             [tuple(group) for group in market.groups])
             for stream in ('aggTrade', 'bookTicker'):
                 self.assertEqual([symbol for kind, group, base, sub in calls if kind == stream
                                   for symbol in group], symbols)
-            self.assertTrue(all('/stream' in b and not sub for s,g,b,sub in calls
-                                if s == 'bookTicker'))
+            self.assertTrue(all(b == ticker_ws.BOOK_SUBSCRIBE_WS_BASE and sub
+                                for s,g,b,sub in calls if s == 'bookTicker'))
             self.assertTrue(all('/market/stream' in b and sub for s,g,b,sub in calls
                                 if s == 'aggTrade'))
 
@@ -861,5 +866,5 @@ class BookReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('stream=bookTicker', text)
         self.assertIn('proxy=disabled/direct', text)
         self.assertIn("'stale_or_future_timestamp': 1", text)
-        self.assertIn('/stream', text)
+        self.assertIn('/public/ws', text)
         state.update_book.assert_not_called()

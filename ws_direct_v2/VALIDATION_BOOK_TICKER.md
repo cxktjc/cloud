@@ -35,15 +35,15 @@
 其中丢 ACK 重启测试固定到 bar 内第 30 秒，避免实际测试运行时间临近 bar 结束时，模拟 +8 秒跨 bar 导致偶发失败；生产过期与对账逻辑未因此调整。
 本地模拟验证不代替服务器网络连通性或实盘成交验证。
 
-## trade 每组 100 币订阅（2026-11-20；bookTicker 路于 2026-12-03 调整）
+## trade 分路分组订阅（2026-11-20；bookTicker 于 2026-12-03 更新）
 
-- trade 的 aggTrade/bookTicker 均按最多 100 币分组。aggTrade 连接后发送一条含完整币组的
-  `SUBSCRIBE`，使用数值请求 ID；bookTicker 使用 URL 组合流。
+- trade 的 aggTrade 每组最多 100 币；bookTicker 每组最多 50 币。两路均在连接后各发送一条含完整币组的
+  `SUBSCRIBE`，使用数值请求 ID。
 - `result: null` 的匹配确认只记录日志，不标记行情就绪、不刷新行情时间。
   错误响应触发现有失效/重连流程；仍支持原始事件及 `data` 包装格式。
 - aggTrade 保留默认 DNS、直连、自动 pong、30s ping、TLS 验证及现有重试/时效要求。
   独立 ticker collector 默认继续 URL 订阅，诊断工具仍保留历史 200 币分组边界。
-- 647 币的实际双路 receiver 调度验证：每路 7 组，大小为 100×6+47，全币池无遗漏。
+- 647 币的实际双路 receiver 调度验证：aggTrade 7 组（100×6+47），bookTicker 13 组（50×12+47），全币池无遗漏。
 - 本次命令：`& D:\program\python.exe -B -m unittest tests.test_book_ticker_v2 tests.test_ws_direct tests.test_ws_pressure_v2 tests.test_ticker_readiness tests.test_ws_connection_probe -q`。
   **109 项通过**，含真实本地回环 WS 的两种流/两种报文格式，以及仅 ACK 无行情、
   重连重订阅、订阅拒绝等验证；未发送真实订单，未修改生产账本。
@@ -51,13 +51,17 @@
 
 订阅协议依据：[Binance USDⓈ-M Live Subscribing/Unsubscribing](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams/Live-Subscribing-Unsubscribing-to-streams)。
 
-## bookTicker URL 组合流验证（2026-12-03）
+## bookTicker 端点复测（2026-12-03）
 
-服务器只读测试中，`/ws/btcusdt@bookTicker` 在 2.569 秒后异常断开；
-`/stream?streams=<100 symbols>` 收到 37,781 条匹配行情并跑满 30 秒。
-因此 trade 的 bookTicker 改用每组最多 100 币的 `/stream` URL 组合流，不再连接后发送
-`SUBSCRIBE`；aggTrade 路径和订阅保持不变。实盘接收器仍独立重连各 bookTicker 分组，
-报价新鲜度、队列和准入规则不变。30 秒探测只证明该窗口内的可用性，不保证长期稳定。
+此前 `/ws` 单币连接数秒内异常关闭，而 `/stream?streams=<100 symbols>` 曾跑满 30 秒，
+据此曾将 bookTicker 调整到组合流 URL。后续复测表明单条批量订阅的具体入口很关键：
+`/public/ws` 批量订阅 50 币已收到 ACK 并持续输出行情，所贴日志至少覆盖 40 秒；早期数秒内
+事件时间延迟偏高，约 30 秒后降至个位数毫秒区间。该证据推翻“URL 组合流是唯一可用路线”的判断。
+
+当前 trade bookTicker 改用每组最多 50 币的 `/public/ws` 批量 `SUBSCRIBE`，aggTrade 通道不变。
+647 币时 bookTicker 分为 13 组，启动仍逐组完成握手和订阅后再间隔启动下一组；分组独立接收与重连，
+报价新鲜度、队列和准入规则不变。此次粘贴的测试尚未提供 600 秒最终汇总，因此只证明日志所覆盖窗口内
+收到了行情，不能据此确认完整 10 分钟或长期稳定性。
 
 ## 启动串行连接、depth 优先（2026-11-20）
 

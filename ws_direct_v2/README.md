@@ -169,16 +169,15 @@ signal 文件改为后台读取，行情判断不再逐条检查文件；读取�
 
 未成交明细增加实际发送次数、最近委托状态和撤销/终结原因，不增加发单前查询或独立写盘。面板显示 build 和当前丢弃速率，累计计数继续保留。482 项回归及压力对照、历史未成交分析边界见 [VALIDATION_WS_ADMISSION_V6.md](VALIDATION_WS_ADMISSION_V6.md)。停止旧 trade 后拉取并重启生效，signal 无需为本次变更重启。
 
-## tick / bid0 双路挂单（2026-11-20）
+## tick / bid0 双路挂单（2026-11-20；bookTicker 端点于 2026-12-03 更新）
 
 trade 同时订阅相同 `config/symbols.txt` 币池的 `aggTrade` 与逐币 `bookTicker`。
-bookTicker 从 `/stream?streams=...` 组合流读取 `b`（买一价）、`B`（买一量），只使用最优一档，不维护多档深度簿；aggTrade 仍使用 `/market/stream` 后发送 `SUBSCRIBE`。
+bookTicker 从 `/public/ws` 的单条批量 `SUBSCRIBE` 读取 `b`（买一价）、`B`（买一量），只使用最优一档，不维护多档深度簿；aggTrade 仍使用 `/market/stream` 后发送 `SUBSCRIBE`。
 两路独立分组、连接和重连代次，任意有效事件都进入同一状态线程触发判断。
-trade 两路均按每连接最多 100 个币对分组，继续订阅完整币池；647 币时每路 7 组，最后一组 47 币。
+aggTrade 每连接最多 100 个币对；bookTicker 每连接最多 50 个币对，继续订阅完整币池；647 币时分别为 aggTrade 7 组、bookTicker 13 组。
 aggTrade 每组连接不带 `?streams=` 的原端点后发送一次 `SUBSCRIBE`，`params` 包含本组全部
-`symbol@aggTrade`，每次重连重新发送。bookTicker 每组把本组全部 `symbol@bookTicker` 放入
-`/stream?streams=...` URL，重连时重新通过 URL 建立组合流。日志中的 `subscription=URL` 与 `subscription=SUBSCRIBE`
-区分两种方式；订阅确认不代替首笔有效行情，不刷新行情时效。
+`symbol@aggTrade`，每次重连重新发送。bookTicker 每组连接 `/public/ws` 后发送一条包含最多 50 个
+`symbol@bookTicker` 的 `SUBSCRIBE`，每次重连重新发送。订阅确认不代替首笔有效行情，不刷新行情时效。
 启动时先按组号逐个连接全部 depth，再逐个连接 tick；前组握手并发送订阅后等 1 秒再启动后组。
 首轮连接失败也会记录错误并等待 1 秒后继续后组，该组独立按原规则重试；不把失败当作行情就绪。
 该间隔只用于首次启动，已建立连接继续接收，不阻塞交易状态线程；启动中停止也会取消待启动组。
@@ -211,7 +210,7 @@ aggTrade 每组连接不带 `?streams=` 的原端点后发送一次 `SUBSCRIBE`�
   登记日志、`entry admission retained` / `entry pre-send` 和挂单成功日志均带 `满足=...` 与精确 client ID，便于查 UNKNOWN 订单。
   补挂标注 `signal_follow`（不套普通距离门槛），更新前旧订单标注 `unknown`，不事后猜测其准入来源。
 - cloud 的两路行情均使用 `proxy=None` 显式关闭环境/系统代理发现，HTTP 同样禁用代理，不走 12334。
-  bookTicker 固定重试官方 `/stream?streams=...` 组合流路线；aggTrade 仍用 `/market/stream`。
+  bookTicker 固定使用官方 `/public/ws` 批量订阅路线；aggTrade 仍用 `/market/stream`。
   连接和断线日志区分 `stream=aggTrade/bookTicker`，记录端点和 `proxy=disabled/direct`；
   无有效报价超时时附收包数、有效数及时间戳过期、品种类型不符等过滤计数。
   面板保留两路有效币数、各自分组错误、depth 端点及直连状态，可区分没收包和收包后被过滤。
