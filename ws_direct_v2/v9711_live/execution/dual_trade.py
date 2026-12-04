@@ -48,6 +48,11 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_risk_revision = -1
         self._dual_templates = {}
         self._dual_follow_targets = {}
+        self._dual_follow_publication = None
+        self._dual_follow_refresh_after = float('-inf')
+        self._dual_follow_refresh_clock = float('-inf')
+        self._dual_follow_policy_templates = {}
+        self._dual_owned_admission = {}
         self._dual_last_signal_revision = -1
         self._dual_last_valid_signal = None
         self._dual_retention_only = False
@@ -67,7 +72,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_capacity_available = 0
         self._dual_admission_blocked_this_turn = False
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261204-dual-receive-fairness-v23'
+        self._runtime_source['build'] = '20261204-dual-joint-quotes-v24'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -145,7 +150,17 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         elif previously_retained and not self._dual_retention_only:
             LOG.info('dual Signal reader retention ended status=%s',status)
         self._io_signal = payload, status
-        self._refresh_dual_follow_targets(payload,'valid' if self._dual_retention_only else status,now)
+        follow_status = 'valid' if self._dual_retention_only else status
+        publication = self._dual_follow_publication
+        revision = self._desired_reader.revision
+        # Readers publish immutable payloads; only status, publication or a
+        # confirmation/expiry boundary can change the normalized follow set.
+        if (publication is None or publication[0] is not payload or publication[1:] != (revision, follow_status)
+                or not self._dual_follow_refresh_clock <= now < self._dual_follow_refresh_after):
+            self._dual_follow_refresh_after = self._refresh_dual_follow_targets(payload,follow_status,now)
+            self._dual_follow_refresh_clock = now
+            self._dual_follow_publication = payload, revision, follow_status
+            self._dual_follow_policy_templates = {r['symbol']: r for r in self._dual_follow_targets.values()}
         ready = (status == 'valid' or self._dual_retention_only) and bool(payload.get('signal_ready'))
         # A retained payload belongs to the last consumed revision, not a
         # newer publication that the owner has only observed while stale.
@@ -156,6 +171,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                     continue
                 groups.setdefault(row['symbol'], {})[row['strategy_leg']] = dict(row)
             self._dual_templates = groups
+            self._dual_owned_admission.clear()
             self._dual_capacity_wait = OrderedDict(
                 (symbol, waiter) for symbol, waiter in self._dual_capacity_wait.items()
                 if symbol in groups and all(
@@ -171,12 +187,13 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 self._templates = templates
         if not ready:
             self._dual_templates = {}
+            self._dual_owned_admission.clear()
             self._dual_capacity_wait.clear()
             self._dual_capacity_retry_queue.clear()
             if self._templates:
                 self._templates = {}
             self._dual_last_signal_revision = -1  # Revalidate same bytes after a transient gate.
-        follow_templates = {r['symbol']: r for r in self._dual_follow_targets.values()}
+        follow_templates = self._dual_follow_policy_templates
         follow_key = tuple(sorted((s, r['limit_price']) for s, r in follow_templates.items()))
         if (self._dual_policy_template_source is not self._templates
                 or self._dual_policy_follow_key != follow_key):
@@ -489,14 +506,18 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                     self._dual_sync_cancel_after = time.monotonic()+ENTRY_CANCEL_INTERVAL_SECONDS
         self._run_network(key, send, complete, priority=30 if paced else 0, entry_cancel=paced)
 
-    def _enforce_position_cap(self):
+    def _enforce_position_cap(self, *, prices=None):
         # Pending orders have no actual exposure. Never revalue all resting
         # groups on every market event just to check the four filled legs.
-        symbols = {p['symbol'] for p in self.positions.values()}
-        prices = self.market.risk_prices(symbols) if symbols else {}
+        slots = self.dual_book.reserved_slots()
+        if not self.positions and slots < MAX_LEGS:
+            return
+        if prices is None:
+            symbols = {p['symbol'] for p in self.positions.values()}
+            prices = self.market.risk_prices(symbols) if symbols else {}
         equity = self.dual_book.equity(prices)
         gross_full = (equity > 0 and self.dual_book.exposure(prices) >= GROSS_CAP*equity-1e-10)
-        if self.dual_book.reserved_slots() < MAX_LEGS and not gross_full:
+        if slots < MAX_LEGS and not gross_full:
             return
         self._publish_entry_gate()
         # Actual fills/exit locks, rather than unfilled reservations, stop
@@ -780,6 +801,15 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         if not self._precision_ready:
             self._record_dual_admission_failure(symbol,'dual_metadata_not_ready')
             return False
+        # The three feeds can revisit the same incumbent hundreds of times.
+        # Reuse only its exact identity; a removed/replaced row immediately
+        # falls through. Price, account and expiry decisions are not cached.
+        owned = self._dual_owned_admission.get(symbol)
+        if owned is not None and owned[0] is self._dual_templates.get(symbol):
+            row = owned[1]
+            cid = row['client_order_id']
+            if row.get('plan_key') == owned[2] and (self.tracked.get(cid) is row or self.positions.get(cid) is row):
+                return False
         plans = self._rotation_plans(symbol,now)
         if not plans:
             return False
@@ -787,9 +817,10 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         # Resolve that exact identity before reading three feeds or valuing
         # unrelated incumbents; the original CID still receives all updates.
         plan_keys = {r['plan_key'] for r in plans.values()}
-        if any(r.get('plan_key') in plan_keys
-               for r in (*self.tracked.values(),*self.positions.values())):
-            return False
+        for row in (*self.tracked.values(),*self.positions.values()):
+            if row.get('plan_key') in plan_keys:
+                self._dual_owned_admission[symbol] = self._dual_templates.get(symbol), row, row['plan_key']
+                return False
         quote = self.market.admission_quote(symbol, event=tick)
         price = quote.get('selected')
         plan_bar = next(iter(plans.values()))['order_bar_open_ms']
@@ -1061,8 +1092,19 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 self._quote_checkpoint('network_callbacks')
                 self._load_dual_signal(now)
                 self._quote_checkpoint('signal_queue_policy')
-                self._enforce_position_cap()
-                prices = self._risk_prices()
+                symbols = {p['symbol'] for p in self.positions.values()}
+                if symbols and len(symbols) <= 16:
+                    view = self.market.position_price_views(symbols)
+                    self._enforce_position_cap(prices=view.owner)
+                    # A synchronous exact cancel reply can reveal a fill.
+                    # A newly owned coin must be valued before its exit check.
+                    if symbols != {p['symbol'] for p in self.positions.values()} or not view.current(self.market):
+                        prices = self._risk_prices()
+                    else:
+                        prices = view.live
+                else:
+                    self._enforce_position_cap()
+                    prices = self._risk_prices()
                 self._check_exits(prices, now)
                 self._retry_dual_capacity_waiters(now)
                 self._quote_checkpoint('risk_exits')

@@ -58,6 +58,33 @@ class QuoteObservation:
     relay_timing: tuple | None = None
 
 
+@dataclass(frozen=True)
+class PositionPriceView:
+    owner: dict
+    live: dict
+    tokens: tuple
+    captured_ns: int
+    captured_epoch: float
+    expires_ns: float
+    expires_epoch: float
+
+    def current(self, market):
+        _, epoch, nano = market._quote_clock()
+        if (market._closing.is_set() or -1 in market.errors
+                or not self.captured_ns <= nano <= self.expires_ns
+                or not self.captured_epoch <= epoch <= self.expires_epoch):
+            return False
+        # Validation only: immutable quote references and lifecycle flags.
+        # A mismatch falls back to a fresh, locked live read, never a send.
+        for feed, symbol, latest, generation, failed, overloaded in self.tokens:
+            group = feed.group_for[symbol]
+            if (feed.latest_ingress.get(symbol) is not latest
+                    or feed.generation[group] != generation
+                    or (group in feed.errors) != failed or feed.overloaded != overloaded):
+                return False
+        return True
+
+
 class QuoteHistory:
     """Bounded process-local history of market messages near active limits."""
     def __init__(self, *, per_symbol=256, max_symbols=128, window_seconds=10.):
@@ -1146,6 +1173,69 @@ class DualMarket(DirectMarket):
             if symbol not in prices or value < prices[symbol]:
                 prices[symbol] = value
         return prices
+
+    def position_price_views(self, symbols):
+        """One three-feed read for capacity valuation and immediate exit checks.
+
+        Owner valuation and latest-ingress exit prices retain their different
+        freshness/order rules. This view is local to one owner event; send
+        guards continue reading ingress independently.
+        """
+        symbols = tuple(symbols)
+        if len(symbols) > 16:
+            raise ValueError('position view is limited to small active subsets')
+        clock = self._quote_clock()
+        owner, live, owner_books, live_books = {}, {}, {}, {}
+        tokens, expires_ns, expires_epoch = [], float('inf'), float('inf')
+        live_ticks = []
+        for feed in self.quote_feeds:
+            with feed._lock:
+                for symbol in symbols:
+                    if symbol not in feed.group_for:
+                        continue
+                    processed = feed.quote_tick(symbol,feed.processed.get(symbol))
+                    latest = feed.latest_ingress.get(symbol)
+                    group = feed.group_for[symbol]
+                    tokens.append((feed,symbol,latest,feed.generation[group],group in feed.errors,feed.overloaded))
+                    value = self._locked_quote_price(feed,processed,clock)
+                    current = value if latest is processed else self._locked_quote_price(feed,latest,clock)
+                    if latest is not None and (clock[2]-latest.received_ns)/1e9 > cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS:
+                        current = None
+                    if current is None and latest is not None and latest.exchange_ms/1000 > clock[1]+5:
+                        expires_epoch = min(expires_epoch,latest.exchange_ms/1000-5)
+                    if feed is self:
+                        if value is not None:
+                            owner[symbol] = value
+                        if current is not None:
+                            live[symbol] = current
+                            live_ticks.append((feed,latest,feed.receipts[group][0]))
+                    else:
+                        if value is not None:
+                            prior = owner_books.get(symbol)
+                            if prior is None or (processed.exchange_ms,processed.received_ns) > prior[:2]:
+                                owner_books[symbol] = processed.exchange_ms,processed.received_ns,value
+                        if current is not None:
+                            prior = live_books.get(symbol)
+                            if prior is None or (latest.exchange_ms,latest.received_ns) > prior[:2]:
+                                live_books[symbol] = latest.exchange_ms,latest.received_ns,current,feed,latest,feed.receipts[group][0]
+        for prices, books in ((owner,owner_books),(live,live_books)):
+            for symbol, row in books.items():
+                value = row[2]
+                if symbol not in prices or value < prices[symbol]:
+                    prices[symbol] = value
+        # Only tick and the newest valid book affect the result. An older
+        # unselected book expiring cannot change it; source updates still
+        # invalidate the tokens. Avoid calculating its deadline every event.
+        live_ticks.extend((row[3],row[4],row[5]) for row in live_books.values())
+        for feed, latest, receipt in live_ticks:
+            expiry = latest.received_ns+cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1e9
+            if latest.relay_timing is not None:
+                expiry = min(expiry,latest.received_ns+getattr(feed,'relay_max_age_seconds',
+                    cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS)*1e9-latest.relay_timing[3]*1000)
+            expires_ns = min(expires_ns,expiry,
+                clock[2]+(receipt+ticker_ws.MAX_SILENCE_SECONDS-clock[0])*1e9)
+            expires_epoch = min(expires_epoch,latest.exchange_ms/1000+cfg.PRICE_EXCHANGE_MAX_AGE_SECONDS)
+        return PositionPriceView(owner,live,tuple(tokens),clock[2],clock[1],expires_ns,expires_epoch)
 
     def risk_prices(self, symbols=None):
         symbols = self.symbols if symbols is None else symbols

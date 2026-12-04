@@ -23,7 +23,7 @@ from collectors.binance_account_stream import AccountStore
 from tests import test_dual_trade as fixture
 from tests.benchmark_ws_diagnostics import baseline_module
 from v9711_live import config as cfg
-from v9711_live.execution import dual_trade, stream, ws_market
+from v9711_live.execution import dual_follow, dual_trade, stream, ws_market
 
 
 @contextmanager
@@ -118,10 +118,20 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
         if scenario == 'feedback':
             return feedback_case(case, market, frames, profile_path)
         assert len(case.trade.tracked)==16
+        if scenario == 'held_hot':
+            for symbol in symbols[:2]:
+                cid,row=next((cid,row) for cid,row in case.trade.tracked.items()
+                             if row['symbol']==symbol and row['strategy_leg']=='NEW')
+                result=dict(case.orders[cid],status='FILLED',executedQty=str(row['qty']),
+                            avgPrice=str(row['submitted_limit_price']))
+                case.orders[cid]=result
+                case.trade._entry_result(cid,result)
+            assert len(case.trade.positions)==2
+        expected_pending=len(case.trade.tracked)
         initial={key:sum(feed.counts.get(key,0) for feed in market.quote_feeds)
                  for key in ('received','decided','screened_far','rejected_backlog','overflow')}
         raws=[]
-        hot = scenario == 'owned_hot'
+        hot = scenario in ('owned_hot','held_hot')
         for i in range(frames):
             index=i%(8 if hot else 700)
             value=(1.01 if index<8 or scenario=='broad_near' else 1.03)+(i//(8 if hot else 700)%2)*.0001
@@ -177,11 +187,11 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
         assert counters['received']==frames
         if not rate:
             assert not counters['overflow'] and not counters['rejected_backlog']
-        assert len(case.trade.tracked)==16 and len(case.batches)==8
+        assert len(case.trade.tracked)==expected_pending and len(case.batches)==8
         delays.sort()
         return dict(case=scenario,frames=frames,
             elapsed_s=round(elapsed,4),cpu_s=round(cpu,4),frames_per_second=round(frames/elapsed),
-            counters=counters,pending_legs=16,groups=8,target_rate=rate,
+            counters=counters,pending_legs=expected_pending,position_legs=len(case.trade.positions),groups=8,target_rate=rate,
             receive_to_owner_finished_p99_ms=round(delays[int((len(delays)-1)*.99)],3) if delays else None,
             queue_peak=market.events.peak)
     finally:
@@ -224,7 +234,7 @@ def main():
     parser.add_argument('--history',type=int,default=5000)
     parser.add_argument('--repeats',type=int,default=3)
     parser.add_argument('--rate',type=int,default=0,help='open-loop frames/sec in a separate producer thread')
-    parser.add_argument('--cases',nargs='+',choices=('mixed_pool','owned_hot','broad_near','exact_account','feedback'),
+    parser.add_argument('--cases',nargs='+',choices=('mixed_pool','owned_hot','held_hot','broad_near','exact_account','feedback'),
         default=['mixed_pool','owned_hot','broad_near','exact_account'])
     parser.add_argument('--profile-dir',type=Path)
     parser.add_argument('--output',type=Path,required=True)
@@ -237,7 +247,11 @@ def main():
         parser.error('feedback is a serial presentation benchmark; omit --rate')
     if args.profile_dir:
         args.profile_dir.mkdir(parents=True,exist_ok=True)
-    old_trade=baseline_module('v9711_live.execution._baseline_dual_hot_trade','v9711_live/execution/dual_trade.py',args.baseline)
+    old_follow=baseline_module('v9711_live.execution._baseline_dual_hot_follow','v9711_live/execution/dual_follow.py',args.baseline)
+    # The trade class binds its mixin at import. Keep baseline normalization
+    # work at the requested revision instead of inheriting today's mixin.
+    with patch.object(dual_follow,'DualFollowMixin',old_follow.DualFollowMixin):
+        old_trade=baseline_module('v9711_live.execution._baseline_dual_hot_trade','v9711_live/execution/dual_trade.py',args.baseline)
     old_market=baseline_module('v9711_live.execution._baseline_dual_hot_market','v9711_live/execution/ws_market.py',args.baseline)
     old_stream=baseline_module('v9711_live.execution._baseline_dual_hot_stream','v9711_live/execution/stream.py',args.baseline)
     logging.disable(logging.CRITICAL)

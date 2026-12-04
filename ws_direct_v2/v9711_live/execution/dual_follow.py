@@ -12,6 +12,7 @@ from .entry_quotes import qualify_quote
 class DualFollowMixin:
     def _refresh_dual_follow_targets(self, payload, status, now):
         targets = {}
+        next_change = float('inf')
         if status == 'valid' and payload.get('signal_ready'):
             for raw in payload.get('target_positions') or ():
                 try:
@@ -20,6 +21,9 @@ class DualFollowMixin:
                     price = float(row['limit_price'])
                     due = float(row['exit_due_epoch'])
                     quantity = float(row['quantity'])
+                    for boundary in (bar/1000+cfg.BAR_MS/1000,due):
+                        if math.isfinite(boundary) and boundary > now:
+                            next_change = min(next_change,boundary)
                     if (row['strategy_leg'] not in ('NEW', 'BASE') or not row['symbol']
                             or not row['position_id'] or not row['plan_key']
                             or bar <= 0 or bar % cfg.BAR_MS or now*1000 < bar+cfg.BAR_MS
@@ -32,6 +36,7 @@ class DualFollowMixin:
                 except (KeyError, TypeError, ValueError, OverflowError):
                     continue
         self._dual_follow_targets = targets
+        return next_change
 
     def _follow_plan_retained(self, row):
         target = self._dual_follow_targets.get(row.get('plan_key'))
