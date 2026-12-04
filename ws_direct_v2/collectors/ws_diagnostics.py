@@ -77,6 +77,11 @@ class ConnectionDiagnostics:
         self.phase, self.failure_recorded = 'CONNECTING', False
         self.raw_count = self.valid_count = self.overloads = 0
         self.last_wire_ns = self.last_valid_ns = None
+        self._assembler = self._frames = None
+        self.frame_queue_peak = None
+        self.market_clock_latest = self.market_clock_worst = None
+        self._worst_event_clock_ns = None
+        self.ingress_clocks = os.environ.get('V9711_WS_INGRESS_CLOCKS','0') == '1'
         self.max_wire_gap_ns = 0
         self.first_raw_ms = self.first_valid_ms = None
         self.acked = False
@@ -103,6 +108,20 @@ class ConnectionDiagnostics:
         state = vars(self.state)
         loop = state.get('_ws_loop_lag_ms', 0.)
         decided = state.get('_last_decided_by_group', {}).get(self.group)
+        def clock_view(sample):
+            if sample is None:
+                return None
+            symbol, event, transaction, stamp = sample
+            received = self.epoch*1000+(stamp-self.anchor_ns)/1e6
+            return dict(symbol=symbol,event_time_ms=event,transaction_time_ms=transaction,
+                app_received_epoch_ms=round(received,3),
+                transaction_to_event_ms=event-transaction,event_to_app_ms=round(received-event,3),
+                transaction_to_app_ms=round(received-transaction,3),
+                sample_age_ms=round((time.monotonic_ns()-stamp)/1e6,3))
+        try:
+            pending_frames = len(self._frames) if self._frames is not None else None
+        except (TypeError,AttributeError):
+            pending_frames = None  # Optional library internals are diagnostics only.
         return dict(connection_id=self.connection_id, stream=self.stream, group=self.group,
             connection_phase=self.phase,
             generation=self.generation(), endpoint=self.endpoint, symbols=self.symbols,
@@ -114,7 +133,13 @@ class ConnectionDiagnostics:
             first_raw_ms=self.first_raw_ms, first_valid_ms=self.first_valid_ms,
             last_wire_received=self.last_wire_epoch, last_valid_quote=self.last_valid_epoch,
             last_decided_quote=decided, ping_rtt_ms=latency, loop_lag_ms=loop,
-            local_overloads=self.overloads, tls_version=self.tls)
+            local_overloads=self.overloads, tls_version=self.tls,
+            receive_clock_stage='application_recv_return',
+            ingress_clocks_enabled=self.ingress_clocks,
+            pending_ws_frames=pending_frames,pending_ws_frames_peak=self.frame_queue_peak,
+            ws_reading_paused=getattr(self._assembler,'paused',None),
+            market_clock_latest=clock_view(self.market_clock_latest),
+            market_clock_worst_event_to_app=clock_view(self.market_clock_worst))
 
     def stage(self, phase, **extra):
         self.phase = phase
@@ -127,6 +152,9 @@ class ConnectionDiagnostics:
 
     def handshake(self, socket):
         self.socket, self.connected = socket, time.monotonic()
+        if self.ingress_clocks:
+            self._assembler = getattr(socket,'recv_messages',None)
+            self._frames = getattr(self._assembler,'frames',None)
         self.peer, self.local = getattr(socket, 'remote_address', None), getattr(socket, 'local_address', None)
         transport = getattr(socket, 'transport', None)
         tls = transport.get_extra_info('ssl_object') if transport is not None else None
@@ -140,6 +168,13 @@ class ConnectionDiagnostics:
 
     def wire(self, received_ns):
         self.raw_count += 1
+        if self._frames is not None:
+            try:
+                pending = len(self._frames)
+                if self.frame_queue_peak is None or pending > self.frame_queue_peak:
+                    self.frame_queue_peak = pending
+            except (TypeError,AttributeError):
+                self._frames = None
         # Detailed gap sampling is probe-only; production retains the latest timestamp.
         if self.observer is not None and self.last_wire_ns is not None:
             self.max_wire_gap_ns = max(self.max_wire_gap_ns, received_ns-self.last_wire_ns)
@@ -147,6 +182,20 @@ class ConnectionDiagnostics:
         if self.raw_count == 1:
             self.first_raw_ms = round((time.monotonic()-self.connected)*1000, 3)
             self.stage('FIRST_RAW_MESSAGE')
+
+    def quote_clock(self, symbol, event_ms, transaction_ms, received_ns):
+        """T -> E is upstream; E -> recv includes transport and local buffering."""
+        if event_ms <= 0 or transaction_ms <= 0:
+            return
+        sample = symbol,event_ms,transaction_ms,received_ns
+        self.market_clock_latest = sample
+        # The monotonic/epoch anchor is constant for this connection. Compare
+        # relative integer clocks here; format wall-clock segments only on a
+        # low-frequency snapshot rather than on every incoming frame.
+        event_clock_ns = received_ns-event_ms*1_000_000
+        if self._worst_event_clock_ns is None or event_clock_ns > self._worst_event_clock_ns:
+            self._worst_event_clock_ns = event_clock_ns
+            self.market_clock_worst = sample
 
     def valid(self, received_ns):
         self.valid_count += 1

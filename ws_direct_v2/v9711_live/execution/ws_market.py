@@ -988,7 +988,8 @@ class DualMarket(DirectMarket):
         else:
             selected, source, tick = None, None, None
         timing = (dict(quote_source='depth' if source == 'bid0' else 'tick',
-                       exchange_time_ms=tick.exchange_ms, received_epoch_ms=tick.received_epoch_ms,
+                       exchange_time_ms=tick.exchange_ms, event_time_ms=tick.event_ms,
+                       received_epoch_ms=tick.received_epoch_ms,
                        _received_ns=tick.received_ns) if tick is not None else {})
         if tick is not None and source == 'bid0':
             timing['quote_origin'] = 'bookTicker'
@@ -1033,7 +1034,7 @@ class DualMarket(DirectMarket):
             selected=price, source=source, touch_evidence=evidence, missing_reason=None,
             bid_origin=('depth5_relay' if event.relay_timing else 'bookTicker') if source == 'bid0' else None,
             timing=dict(quote_source='tick' if source == 'tick' else 'depth',
-                quote_origin='same_bar_touch', exchange_time_ms=event.exchange_ms,
+                quote_origin='same_bar_touch', exchange_time_ms=event.exchange_ms,event_time_ms=event.event_ms,
                 received_epoch_ms=event.received_epoch_ms, _received_ns=event.received_ns))
 
     def quote_diagnostics(self, symbol):
@@ -1068,6 +1069,9 @@ class DualMarket(DirectMarket):
                         clock[1]*1000-elapsed-min(observed.exchange_ms, observed.event_ms))
                     row.update(last_message_age_ms=round(elapsed,3),
                         last_message_source_age_ms=round(source_age,3),
+                        last_message_event_time_ms=observed.event_ms,
+                        last_message_transaction_time_ms=observed.exchange_ms,
+                        last_message_app_received_epoch_ms=round(clock[1]*1000-elapsed,3),
                         last_message_outcome=(observed.outcome if isinstance(observed,QuoteObservation) else
                                               'cache_updated' if observed.valid else 'invalid_book'))
                     if timing:
@@ -1138,7 +1142,8 @@ class DualMarket(DirectMarket):
             if tick is None or self._quote(feed, symbol, tick) is None:
                 return {}
             return dict(quote_source='tick' if source == 'tick' else 'depth',
-                        exchange_time_ms=tick.exchange_ms, received_epoch_ms=tick.received_epoch_ms,
+                        exchange_time_ms=tick.exchange_ms,event_time_ms=tick.event_ms,
+                        received_epoch_ms=tick.received_epoch_ms,
                         _received_ns=tick.received_ns)
 
     def quote_state(self, symbol):

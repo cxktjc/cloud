@@ -104,6 +104,22 @@ class DualTradeTests(unittest.TestCase):
         self.assertEqual({r['strategy_leg'] for r in self.trade.tracked.values()}, {'NEW', 'BASE'})
         self.assertEqual(len({r['client_order_id'] for r in self.trade.tracked.values()}), 2)
 
+    def test_pair_registration_freezes_both_source_clocks_once_and_keeps_event_time(self):
+        market=self.trade.market
+        market.quote_diagnostics=Mock(wraps=market.quote_diagnostics)
+        self.event()
+        self.assertEqual(market.quote_diagnostics.call_count,1)
+        for cid in self.trade.tracked:
+            timing=self.trade.session_entries.timings.order(cid)
+            self.assertEqual(timing['event_time_ms'],int(self.case.now*1000))
+            self.assertEqual(timing['trigger_event_time_ms'],int(self.case.now*1000))
+            self.assertEqual(set(timing['source_clocks_at_registration']),{'tick','bookTicker'})
+            self.assertEqual(timing['source_clocks_at_registration']['tick']['reason'],'available')
+        market.group_failed(1,'test later EOF')
+        for cid in self.trade.tracked:
+            self.assertEqual(self.trade.session_entries.timings.order(cid)[
+                'source_clocks_at_registration']['tick']['reason'],'available')
+
     def test_flat_pair_one_quote_pass_keeps_both_in_batch_and_never_uses_single_order(self):
         from v9711_live.execution.submit_errors import EntryQuoteUnavailable
         original = self.trade.client._entry_send_check

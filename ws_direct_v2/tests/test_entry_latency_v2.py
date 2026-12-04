@@ -20,6 +20,15 @@ from v9711_live.execution.terminal import entry_timing_lines, TradeTerminalView
 
 
 class EntryLatencyTests(unittest.TestCase):
+    def test_panel_splits_T_E_and_app_time_instead_of_claiming_network_latency(self):
+        timing=dict(exchange_time_ms=1000000,event_time_ms=1000001,received_epoch_ms=1001458,
+            source_clocks_at_registration=dict(bookTicker=dict(last_message_age_ms=10,
+                last_message_source_age_ms=16900,reason='quote_age_exceeded',last_message_outcome='cache_updated')))
+        panel='\n'.join(entry_timing_lines(timing))
+        self.assertIn('T→E=+1.000ms E→应用取报=+1457.000ms',panel)
+        self.assertIn('后段含链路、接收缓冲、调度及跨机时钟差',panel)
+        self.assertIn('登记时bookTicker: 最近收报距今=10.000ms 收报时源龄=16900.000ms',panel)
+
     def test_summary_only_visits_recent_512_but_old_exact_order_records_remain(self):
         timing = EntryTimings()
         for index in range(600):

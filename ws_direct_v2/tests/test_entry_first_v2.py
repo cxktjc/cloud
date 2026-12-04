@@ -52,7 +52,7 @@ class EntryFirstTests(unittest.TestCase):
             self.assertTrue(self.trade._presentation_due())
             self.assertFalse(self.trade._presentation_due())
         with patch.object(self.trade.market.events, 'qsize', return_value=100), \
-                patch('time.monotonic', return_value=103):
+                patch('time.monotonic', return_value=100+cfg.TradeViewConfig().min_refresh_seconds):
             self.assertTrue(self.trade._presentation_due())
         self.assertEqual(self.trade._deferred_presentations, 1)
 

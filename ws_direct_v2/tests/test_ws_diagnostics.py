@@ -17,6 +17,53 @@ from v9711_live.execution.ws_market import DualMarket
 
 
 class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    @patch.dict(diag.os.environ,{'V9711_WS_INGRESS_CLOCKS':'1'})
+    async def test_exchange_generation_and_post_event_delay_are_separate(self):
+        d=diag.ConnectionDiagnostics('aggTrade',1,'ws://local',True,1,probe.DummyState())
+        d.epoch,d.anchor_ns=1000.,0
+        d.quote_clock('XUSDT',1000001,1000000,1_458_000_000)
+        row=d.snapshot()['market_clock_latest']
+        self.assertEqual(row['transaction_to_event_ms'],1)
+        self.assertEqual(row['event_to_app_ms'],1457)
+        self.assertEqual(row['transaction_to_app_ms'],1458)
+        d.quote_clock('XUSDT',1002900,1001450,2_905_000_000)
+        current=d.snapshot()['market_clock_latest']
+        self.assertEqual(current['transaction_to_event_ms'],1450)
+        self.assertEqual(current['event_to_app_ms'],5)
+        self.assertEqual(d.snapshot()['market_clock_worst_event_to_app']['event_to_app_ms'],1457)
+        self.assertEqual(d.snapshot()['receive_clock_stage'],'application_recv_return')
+
+    @patch.dict(diag.os.environ,{'V9711_WS_INGRESS_CLOCKS':'1'})
+    async def test_frame_backlog_peak_is_observed_without_consuming_or_resizing_it(self):
+        from collections import deque
+        frames=deque(range(3000))
+        assembler=SimpleNamespace(frames=frames,paused=True)
+        state=probe.DummyState()
+        d=diag.ConnectionDiagnostics('bookTicker',1,'ws://local',True,1,state)
+        d.handshake(SimpleNamespace(recv_messages=assembler,remote_address=None,local_address=None,latency=0))
+        d.wire(time.monotonic_ns())
+        row=d.snapshot()
+        self.assertEqual(row['pending_ws_frames'],3000)
+        self.assertEqual(row['pending_ws_frames_peak'],3000)
+        self.assertTrue(row['ws_reading_paused'])
+        self.assertEqual(len(frames),3000)
+        frames.clear()
+        self.assertEqual(d.snapshot()['pending_ws_frames'],0)
+        self.assertEqual(d.snapshot()['pending_ws_frames_peak'],3000)
+
+    @patch.dict(diag.os.environ,{'V9711_WS_INGRESS_CLOCKS':'0'})
+    async def test_optional_ingress_diagnostics_do_not_inspect_frames_when_disabled(self):
+        class Frames:
+            def __len__(self):
+                raise AssertionError('normal receive must not inspect frame queue')
+        d=diag.ConnectionDiagnostics('bookTicker',1,'ws://local',True,1,probe.DummyState())
+        d.handshake(SimpleNamespace(recv_messages=SimpleNamespace(frames=Frames(),paused=True)))
+        d.wire(time.monotonic_ns())
+        row=d.snapshot()
+        self.assertFalse(row['ingress_clocks_enabled'])
+        self.assertIsNone(row['pending_ws_frames'])
+        self.assertIsNone(row['market_clock_latest'])
+
     async def test_first_failure_and_revocation_precede_context_cleanup(self):
         state, observed, order = probe.DummyState(), [], []
         error = ConnectionClosedError(None, None)

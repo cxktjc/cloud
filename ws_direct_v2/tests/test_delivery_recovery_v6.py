@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tests import test_forced_close as fixtures
+from v9711_live import config as cfg
 from v9711_live.execution.client import ExchangeClient
 from v9711_live.execution.stream import StreamUnavailable
 from v9711_live.execution.ws_direct import DirectTrade
@@ -161,13 +162,14 @@ class PresentationTests(unittest.TestCase):
         trade._last_presentation_mono = None
         with patch('time.monotonic', return_value=10):
             self.assertTrue(trade._presentation_due())
-        for stamp in (10.25, 10.5, 11., 12.99):
+        interval = cfg.TradeViewConfig().min_refresh_seconds
+        for stamp in (10+interval*.1, 10+interval*.5, 10+interval-.01):
             with patch('time.monotonic', return_value=stamp):
                 self.assertFalse(trade._presentation_due())
-        with patch('time.monotonic', return_value=13.):
+        with patch('time.monotonic', return_value=10+interval):
             self.assertTrue(trade._presentation_due())
         trade.once = True
-        with patch('time.monotonic', return_value=13.):
+        with patch('time.monotonic', return_value=10+interval):
             self.assertTrue(trade._presentation_due())
 
 

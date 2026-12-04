@@ -822,6 +822,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
             return False
         entries = []
+        source_clocks = None
         with self.ledger.dispatch_group():
             pair_rows = {}
             if paired:
@@ -855,14 +856,18 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 leg_ceiling = (anchor['limit_price']*(1+ceiling)-row['limit_price'])/row['limit_price']
                 row.update(qualify_quote(quote, row['limit_price'], leg_ceiling), entry_quote_policy='tiered_admission')
                 context = dict(quote.get('timing') or {})
+                if source_clocks is None:
+                    source_clocks = self.market.quote_diagnostics(symbol)
                 context.update(decision_epoch_ms=now*1000, _decision_ns=time.monotonic_ns(),
                     dequeued_epoch_ms=now*1000, _dequeued_ns=time.monotonic_ns(),
-                    admission_price=price, evaluation_source='ws_event' if tick is not None else 'rotation_maintenance')
+                    admission_price=price,source_clocks_at_registration=source_clocks,
+                    evaluation_source='ws_event' if tick is not None else 'rotation_maintenance')
                 context['quote_history_start_ns'] = time.monotonic_ns()-self.market.quote_history.window_ns
                 if tick is not None:
                     context.update(event_received_epoch_ms=tick.received_epoch_ms, _event_received_ns=tick.received_ns,
                         trigger_source=tick.source, trigger_symbol=symbol,
-                        trigger_price=float(tick.price), trigger_exchange_time_ms=tick.exchange_ms)
+                        trigger_price=float(tick.price), trigger_exchange_time_ms=tick.exchange_ms,
+                        trigger_event_time_ms=tick.event_ms)
                 self.session_entries.timings.register(symbol, row['client_order_id'],
                     dict(row, _entry_timing_context=context), session_id=payload.get('signal_session_id', ''))
                 self.session_entries.timings.mark(row['client_order_id'], 'registered')

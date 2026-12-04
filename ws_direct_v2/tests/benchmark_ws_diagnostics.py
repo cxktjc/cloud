@@ -5,9 +5,11 @@ Requires the recorded baseline commit in the local Git repository.
 """
 import argparse
 import asyncio
+from collections import deque
 import gc
 import json
 import logging
+import os
 import subprocess
 import sys
 import time
@@ -53,7 +55,9 @@ async def measure(collector, market_module, frames, rate):
         remote_address=('192.0.2.1',443)
         local_address=('127.0.0.1',12345)
         latency=.001
-        def __init__(self): self.sent=0
+        def __init__(self):
+            self.sent=0
+            self.recv_messages=types.SimpleNamespace(frames=deque(range(64)),paused=False)
         async def recv(self):
             if rate and self.sent and self.sent%64==0:
                 remaining=started+self.sent/rate-time.perf_counter()
@@ -95,6 +99,9 @@ async def run(args):
     # source for receive and owner timestamps in BOTH compared implementations.
     old_collector=baseline_module('collectors._baseline_ticker','collectors/ticker_ws.py',args.baseline)
     old_market=baseline_module('v9711_live.execution._baseline_market','v9711_live/execution/ws_market.py',args.baseline)
+    old_diagnostics=baseline_module('collectors._baseline_diagnostics','collectors/ws_diagnostics.py',args.baseline)
+    old_collector.ConnectionDiagnostics=old_diagnostics.ConnectionDiagnostics
+    old_collector.diagnosed_connection=old_diagnostics.diagnosed_connection
     rows=[]
     for iteration in range(args.repeats):
         order=[('before',old_collector,old_market),('after',ticker_ws,ws_market)]
@@ -115,7 +122,9 @@ if __name__=='__main__':
     parser.add_argument('--seconds',type=float,default=2.)
     parser.add_argument('--repeats',type=int,default=3)
     parser.add_argument('--unpaced',action='store_true',help='saturate receive instead of throttling to target rate')
+    parser.add_argument('--ingress-clocks',action='store_true',help='include opt-in per-frame clock/backlog diagnostics')
     args=parser.parse_args()
     if args.rate<=0 or args.seconds<=0 or args.repeats<1: parser.error('positive rate/seconds/repeats required')
     logging.disable(logging.CRITICAL)
-    asyncio.run(run(args))
+    with patch.dict(os.environ,{'V9711_WS_INGRESS_CLOCKS':'1' if args.ingress_clocks else '0'}):
+        asyncio.run(run(args))

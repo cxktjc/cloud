@@ -133,13 +133,25 @@ def entry_timing_lines(timing):
             quote_lines.append(f'      本币报价在唤醒时已存在={delays["quote_age_at_wake"]:.3f}ms（报价年龄，非排队耗时）')
     # Exchange and host wall clocks may differ. Queue residence uses the
     # local monotonic trigger stamps, even when admission uses a later quote.
-    for label, exchange, received in (
-            ('触发事件', 'trigger_exchange_time_ms', 'event_received_epoch_ms'),
-            ('依据报价', 'exchange_time_ms', 'received_epoch_ms')):
+    for label, exchange, event_key, received in (
+            ('触发事件', 'trigger_exchange_time_ms', 'trigger_event_time_ms', 'event_received_epoch_ms'),
+            ('依据报价', 'exchange_time_ms', 'event_time_ms', 'received_epoch_ms')):
         sent, local = timing.get(exchange), timing.get(received)
         if isinstance(sent, (int, float)) and isinstance(local, (int, float)) and sent > 0 and local > 0:
-            quote_lines.append(f'      {label}: 交易所={iso_ms(sent)} 本机接收={iso_ms(local)} '
-                               f'两端时钟差值={local-sent:+.3f}ms')
+            event = timing.get(event_key)
+            if isinstance(event,(int,float)) and event > 0:
+                quote_lines.append(f'      {label}: 交易所T={iso_ms(sent)} 事件E={iso_ms(event)} '
+                    f'应用取报={iso_ms(local)} T→E={event-sent:+.3f}ms E→应用取报={local-event:+.3f}ms'
+                    '（后段含链路、接收缓冲、调度及跨机时钟差）')
+            else:
+                quote_lines.append(f'      {label}: 交易所={iso_ms(sent)} 本机接收={iso_ms(local)} '
+                    f'两端时钟差值={local-sent:+.3f}ms（历史缺E，不能单独归因网络）')
+    for source, evidence in (timing.get('source_clocks_at_registration') or {}).items():
+        age = evidence.get('last_message_age_ms')
+        if age is not None:
+            quote_lines.append(f'      登记时{source}: 最近收报距今={age:.3f}ms '
+                f'收报时源龄={evidence.get("last_message_source_age_ms",0):.3f}ms '
+                f'状态={evidence.get("reason")} 处理={evidence.get("last_message_outcome")}')
     if 'queue_wait' in delays:
         quote_lines.append(f'      本机触发事件接收→出队={delays["queue_wait"]:.3f}ms '
                            '（单调时钟，不含交易所传输）')

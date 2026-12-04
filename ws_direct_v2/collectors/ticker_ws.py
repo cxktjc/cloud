@@ -299,7 +299,7 @@ async def consume_group(
                             raise TimeoutError(
                                 f"no valid {stream_kind}; endpoint={selected_base} received_messages={raw_count} "
                                 f"valid={valid_count} rejected={rejected} waiting_for={'next_data' if received else 'first_data'}") from exc
-                    wire_ns = time.monotonic_ns()
+                    wire_ns = time.monotonic_ns()  # Application recv return, not NIC/TCP arrival.
                     raw_count += 1
                     diagnostic.wire(wire_ns)
                     diagnostic.phase = 'PARSING'
@@ -337,6 +337,8 @@ async def consume_group(
                     if symbol not in allowed:
                         reject('unexpected_symbol')
                         continue
+                    if diagnostic.ingress_clocks:
+                        diagnostic.quote_clock(symbol,event_stamp,stamp,wire_ns)
                     if not -5 <= time.time() - stamp / 1000 <= live_cfg.PRICE_EXCHANGE_MAX_AGE_SECONDS:
                         reject('stale_or_future_timestamp')
                         continue
