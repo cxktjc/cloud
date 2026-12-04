@@ -205,7 +205,7 @@ class SignalViewConfig(ViewConfig):
 class TradeViewConfig(ViewConfig):
     """Execution display only; never throttles signal polling or order I/O."""
     min_refresh_seconds: float = env_float(
-        'V9711_LIVE_TRADE_MIN_REFRESH_SECONDS', 3.0)
+        'V9711_LIVE_TRADE_MIN_REFRESH_SECONDS', 15.0)
 
 WS_DIRECT_MODE = "ws_direct_v2"
 WS_BOOK_SOURCE = os.environ.get('V9711_BOOK_SOURCE', 'direct').strip().lower()
