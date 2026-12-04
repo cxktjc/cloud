@@ -148,13 +148,31 @@ def pair_lines(data):
         lines.append('  '+row['symbol'])
         if row.get('quote_ages'):
             labels = dict(no_quote='未收到',disconnected='断线',generation_revoked='旧连接代次',
-                invalid_book='无效盘口',quote_age_exceeded='超过150ms',available='有效',unavailable='不可用')
-            parts = []
+                no_live_quote='有收报但未形成当前快照',invalid_book='无效盘口',
+                available='有效',unavailable='不可用')
+            outcomes = dict(cache_updated='已更新缓存',source_age_exceeded='到达时已超时',
+                late_touch='已保留本bar触价',duplicate_or_old_update='重复或旧更新ID',
+                exchange_time_regressed='交易所时间倒序',source_time_rejected='源时间不合格',invalid_book='无效盘口')
+            parts, receipts = [], []
             for source, ages in row['quote_ages'].items():
                 age = ages.get('effective_age_ms')
+                reason = (f'超过{ages.get("limit_ms",150):g}ms' if ages['reason']=='quote_age_exceeded'
+                          else labels.get(ages['reason'],ages['reason']))
                 parts.append(source+'='+('无数据' if age is None else f'{age:.1f}ms')+
-                             '/'+labels.get(ages['reason'],ages['reason']))
-            lines.append('    当前报价年龄: '+' '.join(parts)+'（报价过期不等于连接断开）')
+                             '/'+reason)
+                received = ages.get('last_message_age_ms')
+                if received is not None:
+                    outcome = ages['last_message_outcome']
+                    receipts.append(f'{source}={received:.1f}ms前/到达时源龄={ages["last_message_source_age_ms"]:.1f}ms/'+
+                                    outcomes.get(outcome,outcome))
+            lines.append('    当前缓存报价年龄: '+' '.join(parts)+'（缓存年龄不等于收报间隔或网络延迟）')
+            if receipts:
+                lines.append('    最近本币收报: '+' '.join(receipts))
+            relay = row['quote_ages'].get('relay') or {}
+            if relay.get('sender_to_receiver_ms') is not None:
+                lines.append(f'    relay最近收报分段: 交易所→行情机={relay["exchange_to_sender_ms"]:.1f}ms '
+                    f'行情机排队={relay["sender_queue_ms"]:.1f}ms 发送→交易机={relay["sender_to_receiver_ms"]:.1f}ms'
+                    '（跨机器时间差含时钟偏差）')
         for leg,offset in (('NEW',2.5),('BASE',3)):
             item = row['legs'][leg]
             price = item['limit_price']

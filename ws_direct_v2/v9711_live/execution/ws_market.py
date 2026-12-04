@@ -49,6 +49,15 @@ class Tick:
     observation_only: bool = False  # Historical event; must never replace current/valuation prices.
 
 
+@dataclass(frozen=True)
+class QuoteObservation:
+    received_ns: int
+    exchange_ms: int
+    event_ms: int
+    outcome: str
+    relay_timing: tuple | None = None
+
+
 class QuoteHistory:
     """Bounded process-local history of market messages near active limits."""
     def __init__(self, *, per_symbol=256, max_symbols=128, window_seconds=10.):
@@ -127,6 +136,7 @@ class DirectMarket:
         self._recovered_since = {}
         self._overflow_groups = set()
         self.latest_ingress = {}
+        self.rejected_ingress = {}  # Diagnostic clocks, one per configured symbol; never price authority.
         self._price_run_start = {}
         self._last_tick_wake = {}
         self._entry_recheck_symbols = set()
@@ -224,6 +234,16 @@ class DirectMarket:
     def group_received(self, index):
         pass  # update() validates/marks receipt before making its event visible
 
+    def record_quote_rejection(self, symbol, stamp, received_ns, outcome, *, event_ms=None, relay_timing=None):
+        if symbol not in self.group_for:
+            return
+        try:
+            observation = QuoteObservation(received_ns, int(stamp), int(event_ms or stamp), outcome, relay_timing)
+        except (ValueError, TypeError, OverflowError):
+            return
+        with self._lock:
+            self.rejected_ingress[symbol] = observation
+
     def update(self, symbol, price, exchange_time_ms, *, valid=True, quantity=None,
                event_time_ms=None, trade_qty=None, ask=None, ask_quantity=None, relay_timing=None,
                observation_only=False):
@@ -237,9 +257,11 @@ class DirectMarket:
         except (ValueError, TypeError, OverflowError):
             return False
         touch = self.events.touch_plan(symbol, value, stamp, now*1000) if valid and math.isfinite(value) else None
-        if (symbol not in self.group_for or not math.isfinite(value) or (valid and value <= 0)
-                or now-stamp/1000 < -5
-                or now-stamp/1000 > cfg.PRICE_EXCHANGE_MAX_AGE_SECONDS and touch is None):
+        if symbol not in self.group_for or not math.isfinite(value) or (valid and value <= 0):
+            return False
+        if now-stamp/1000 < -5 or now-stamp/1000 > cfg.PRICE_EXCHANGE_MAX_AGE_SECONDS and touch is None:
+            self.record_quote_rejection(symbol, stamp, received_ns, 'source_time_rejected',
+                event_ms=event_time_ms, relay_timing=relay_timing)
             return False
         group = self.group_for[symbol]
         book_feed = getattr(self, 'book', None)
@@ -250,6 +272,8 @@ class DirectMarket:
             old = self.latest_ingress.get(symbol)
             if old and stamp < old.exchange_ms:
                 self.counts['rejected_old'] += 1
+                self.record_quote_rejection(symbol, stamp, received_ns, 'exchange_time_regressed',
+                    event_ms=event_time_ms, relay_timing=relay_timing)
                 if touch is None:
                     return False
                 observation_only = True
@@ -767,6 +791,8 @@ class DualMarket(DirectMarket):
         key = (feed.generation[group], update_id)
         old = ids.get(symbol)
         if old and key[0] == old[0] and key[1] <= old[1]:
+            feed.record_quote_rejection(symbol, stamp, feed._last_wire_ns or time.monotonic_ns(),
+                'duplicate_or_old_update', event_ms=event_time_ms, relay_timing=relay_timing)
             return False
         valid = bid > 0 and quantity > 0
         accepted = feed.update(symbol, str(bid), stamp, valid=valid,
@@ -1016,30 +1042,39 @@ class DualMarket(DirectMarket):
         for feed in self.quote_feeds:
             with feed._lock:
                 tick = feed.latest_ingress.get(symbol)
+                rejected = feed.rejected_ingress.get(symbol)
                 origin = ('relay' if feed is self.book and self.depth_relay is not None else
                           'bookTicker' if feed.source != 'tick' else 'tick')
                 if tick is None:
-                    stale = self.depth_relay.stale_quotes.get(symbol) if origin == 'relay' else None
-                    if stale is not None:
-                        local = (clock[2]-stale[1])/1e6
-                        rows[origin] = dict(reason='quote_age_exceeded', receive_age_ms=round(local,3),
-                            effective_age_ms=round(local+stale[0]/1000,3),
-                            exchange_age_ms=round(clock[1]*1000-stale[2],3),
-                            limit_ms=cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000)
-                    else:
-                        rows[origin] = dict(reason='no_quote', receive_age_ms=None, effective_age_ms=None)
-                    continue
-                local = (clock[2]-tick.received_ns)/1e6
-                total = local+(tick.relay_timing[3]/1000 if tick.relay_timing else 0.)
-                reason = ('disconnected' if tick.group in feed.errors else
-                          'generation_revoked' if tick.generation != feed.generation[tick.group] else
-                          'invalid_book' if not tick.valid else
-                          'quote_age_exceeded' if total > cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000 else
-                          'available' if self._locked_quote_price(feed,tick,clock) is not None else 'unavailable')
-                rows[origin] = dict(reason=reason, receive_age_ms=round(local,3),
-                    effective_age_ms=round(total,3), exchange_age_ms=round(clock[1]*1000-tick.exchange_ms,3),
-                    limit_ms=cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000,
-                    exchange_time_ms=tick.exchange_ms, receive_seq=tick.receive_seq)
+                    row = dict(reason='no_live_quote' if rejected else 'no_quote',
+                        receive_age_ms=None, effective_age_ms=None)
+                else:
+                    local = (clock[2]-tick.received_ns)/1e6
+                    total = local+(tick.relay_timing[3]/1000 if tick.relay_timing else 0.)
+                    reason = ('disconnected' if tick.group in feed.errors else
+                              'generation_revoked' if tick.generation != feed.generation[tick.group] else
+                              'invalid_book' if not tick.valid else
+                              'quote_age_exceeded' if total > cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000 else
+                              'available' if self._locked_quote_price(feed,tick,clock) is not None else 'unavailable')
+                    row = dict(reason=reason, receive_age_ms=round(local,3),
+                        effective_age_ms=round(total,3), exchange_age_ms=round(clock[1]*1000-tick.exchange_ms,3),
+                        exchange_time_ms=tick.exchange_ms, receive_seq=tick.receive_seq)
+                row['limit_ms'] = cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000
+                observed = rejected if rejected and (tick is None or rejected.received_ns > tick.received_ns) else tick
+                if observed is not None:
+                    elapsed = (clock[2]-observed.received_ns)/1e6
+                    timing = observed.relay_timing
+                    source_age = (timing[3]/1000 if timing else
+                        clock[1]*1000-elapsed-min(observed.exchange_ms, observed.event_ms))
+                    row.update(last_message_age_ms=round(elapsed,3),
+                        last_message_source_age_ms=round(source_age,3),
+                        last_message_outcome=(observed.outcome if isinstance(observed,QuoteObservation) else
+                                              'cache_updated' if observed.valid else 'invalid_book'))
+                    if timing:
+                        row.update(exchange_to_sender_ms=round(timing[0]-min(observed.exchange_ms,observed.event_ms),3),
+                            sender_queue_ms=round(timing[1]-timing[0],3),
+                            sender_to_receiver_ms=round(timing[2]-timing[1],3))
+                rows[origin] = row
         return rows
 
     def relay_evidence_valid(self, evidence):

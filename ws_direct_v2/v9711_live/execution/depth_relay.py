@@ -38,7 +38,6 @@ class DepthRelayServer:
         self.server = None
         self._last_frame_ns = self._last_accepted_ns = None
         self.last_stale_quote = self.last_disconnect = None
-        self.stale_quotes = {}  # Diagnostic clocks only, bounded by the configured symbol universe.
         self.ready = asyncio.Event()
         self._leases = asyncio.Semaphore(shards+4)
 
@@ -110,6 +109,8 @@ class DepthRelayServer:
         previous = last_u.get(symbol)
         if previous and previous[0] == epoch and update_id <= previous[1]:
             self.counts['duplicate_or_old'] += 1
+            self.market.book.record_quote_rejection(symbol, row.get('T'), received_ns,
+                'duplicate_or_old_update', event_ms=row.get('E'))
             return
         event, transaction = wire.integer(row.get('E'),'E'), wire.integer(row.get('T'),'T')
         origin, sent = wire.integer(row.get('r'),'origin time'), wire.integer(row.get('x'),'send time')
@@ -125,14 +126,22 @@ class DepthRelayServer:
         stale = age_us > self.max_age_ms*1000
         if stale:
             self.counts['stale_received'] += 1
-            self.stale_quotes[symbol] = age_us, received_ns, transaction
             self.last_stale_quote = dict(symbol=symbol, age_ms=round(age_us/1000,3),
                                          received_epoch_ms=received_us/1000)
             touch = (quantity > 0 and aqty > 0 and ask > 0 and
                 self.market.events.touch_plan(symbol,bid,transaction,received_us/1000))
+            self.market.book.record_quote_rejection(symbol, transaction, received_ns,
+                'late_touch' if touch else 'source_age_exceeded', event_ms=event,
+                relay_timing=(origin/1000,sent/1000,received_us/1000,age_us))
             if not touch:
                 self.counts['stale_rejected'] += 1
                 last_u[symbol] = epoch, update_id
+                # Slow frames must remain in latency statistics, even when
+                # they cannot supply a current entry quote.
+                if received_us < sent:
+                    self.counts['negative_forward_delay'] += 1
+                self.timings.append((age_us/1000,(received_us-sent)/1000,
+                                     (time.monotonic_ns()-received_ns)/1000))
                 return
             self.counts['late_touches'] += 1
         if ask <= 0 or aqty <= 0:
