@@ -503,12 +503,14 @@ class TradeTerminalView:
                 relay = ws.get('depth_relay', {})
                 lines.insert(-1, f'depth5转发: 监听={int(bool(relay.get("listening")))} '
                     f'分片={relay.get("active_shards", [])} '
+                    f'接收线程={relay.get("receiver_thread", "-")} '
                     f'接收/已处理={relay.get("book_received", 0)}/{relay.get("book_decided", 0)} '
                     f'最近有效接收距今={relay.get("last_accepted_age_ms", "-")}ms '
                     f'过期跳过={relay.get("stale_rejected", 0)}')
                 lines.insert(-1,
                     f'有效入场报价年龄上限={relay.get("max_age_ms", "-")}ms '
                     f'转发P99={relay.get("forward_ms_p99", "-")}ms '
+                    f'转发接收循环延迟最大={relay.get("receiver_loop_lag_max_ms", "-")}ms '
                     f'接收处理P99={relay.get("receiver_processing_us_p99", "-")}us '
                     f'跨机时钟={"有负延迟样本，需核对时钟" if relay.get("forward_clock_warning") else "未见负延迟样本"}')
             if ws.get('bookTicker') is not None:

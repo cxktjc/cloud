@@ -1,5 +1,13 @@
 # v9711 WS-DIRECT v2：dual_final 双挂单
 
+2026-12-04隔离转发接收循环（dual v25，运行标识`20261204-dual-relay-isolation-v25`）：
+relay TCP使用独立`direct-relay-tcp`线程/循环，本机bookTicker与aggTrade继续在原接收循环运行；
+共用原盘口缓存、事件队列和唯一订单owner，保留消息顺序、有效期、重连与监听重试。
+面板及`scripts.inspect_market_ingress`增加独立循环延迟、运行版本和当前报价新鲜度统计。
+受控CPU回调争用的真实回环TCP测试中，转发P99约515ms降至185～263ms；仍有超限报价，
+该结果不能作为实盘零漏单或150ms最大延迟保证。仅需更新并重启交易机Trade，
+生产证据、未成交归因、测试及更新后检查见[relay接收隔离验证](VALIDATION_RELAY_ISOLATION_20261204.md)。
+
 2026-12-04三路行情公共计算优化（dual v24，运行标识`20261204-dual-joint-quotes-v24`）：
 同一份只读Signal复用补挂目标整理结果，遇到状态、发布及确认/到期边界立即重算；
 已有精确订单身份快速命中，空仓免做空集合估值。有持仓时，风控与退出共用一轮三路取价，

@@ -648,7 +648,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row[1] for row in feeds],['aggTrade','bookTicker'])
         self.assertIs(feeds[1][0],self.market.direct_book)
         self.assertEqual(feeds[1][2],'wss://fstream.binance.com/public/ws')
-        self.assertEqual(receive.call_args.kwargs['auxiliary'],(self.market._run_depth_relay,))
+        self.assertEqual(receive.call_args.kwargs['auxiliary'],(self.market._run_depth_relay_threaded,))
 
     async def test_sender_overflow_aborts_instead_of_silent_crossing_loss(self):
         publisher=sender.Publisher(self.market.book.groups,1,queue_size=1)

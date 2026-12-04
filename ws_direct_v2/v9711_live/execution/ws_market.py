@@ -674,7 +674,7 @@ class DirectMarket:
             samples.append(lag)
             del samples[:-100]
             self._ws_loop_lag_ms = max(samples)*1000
-            if hasattr(self, 'book'):
+            if hasattr(self, 'book') and getattr(self, 'depth_relay', None) is None:
                 self.book._ws_loop_lag_ms = self._ws_loop_lag_ms
             if getattr(self, 'direct_book', None) is not None:
                 self.direct_book._ws_loop_lag_ms = self._ws_loop_lag_ms
@@ -1356,10 +1356,51 @@ class DualMarket(DirectMarket):
             # up valuation; the relay listener starts independently of both.
             await self._receive_feeds(((self, 'aggTrade', ticker_ws.MARKET_SUBSCRIBE_WS_BASE, True),
                 (self.direct_book, 'bookTicker', ticker_ws.BOOK_SUBSCRIBE_WS_BASE, True)),
-                auxiliary=(self._run_depth_relay,))
+                auxiliary=(self._run_depth_relay_threaded,))
             return
         await self._receive_feeds(((self.book, 'bookTicker', ticker_ws.BOOK_SUBSCRIBE_WS_BASE, True),
                                    (self, 'aggTrade', ticker_ws.MARKET_SUBSCRIBE_WS_BASE, True)))
+
+    async def _run_depth_relay_threaded(self, stop):
+        """Keep TCP reads independent of local WS/TLS ready-callback bursts.
+
+        Ingress caches and the ordered owner queue already support threads.
+        Only the listener loop moves; no second strategy/order owner is made.
+        """
+        halt, finished = threading.Event(), threading.Event()
+        state = {}
+        async def receive():
+            relay_stop = asyncio.Event()
+            state.update(loop=asyncio.get_running_loop(), stop=relay_stop)
+            if halt.is_set():
+                relay_stop.set()
+            await self._run_depth_relay(relay_stop)
+        def worker():
+            try:
+                asyncio.run(receive())
+            except BaseException as exc:
+                state['error'] = exc
+            finally:
+                finished.set()
+        thread = threading.Thread(target=worker, name='direct-relay-tcp', daemon=True)
+        self._threads.append(thread)
+        thread.start()
+        try:
+            while not stop.is_set():
+                if finished.is_set():
+                    raise RuntimeError('relay receiver thread exited unexpectedly') from state.get('error')
+                await asyncio.sleep(.05)
+        finally:
+            halt.set()
+            loop, relay_stop = state.get('loop'), state.get('stop')
+            if loop is not None and loop.is_running():
+                try:
+                    loop.call_soon_threadsafe(relay_stop.set)
+                except RuntimeError:
+                    pass  # It finished between the is_running check and stop.
+            await asyncio.to_thread(thread.join, 5.)
+            if thread.is_alive():
+                raise RuntimeError('relay receiver thread did not stop within 5s')
 
     async def _run_depth_relay(self, stop):
         retry = 1.

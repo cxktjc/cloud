@@ -7,6 +7,7 @@ import hmac
 import logging
 import os
 import sys
+import threading
 import time
 import uuid
 
@@ -44,6 +45,8 @@ class DepthRelayServer:
         self.last_reconnect = None
         self.ready = asyncio.Event()
         self._leases = asyncio.Semaphore(shards+4)
+        self.receiver_thread_id = self.receiver_thread_name = None
+        self.receiver_loop_lag_max_ms = 0.
 
     @classmethod
     def configured(cls, market):
@@ -65,6 +68,8 @@ class DepthRelayServer:
     def receiver_stack(self):
         """Feedback-side sample only; copy code locations, never frame locals."""
         receiver = next((thread for thread in self.market._threads
+                         if thread.ident == self.receiver_thread_id), None)
+        receiver = receiver or next((thread for thread in self.market._threads
                          if thread.name == 'direct-market-ws' and thread.ident is not None), None)
         if receiver is None:
             return None
@@ -111,6 +116,7 @@ class DepthRelayServer:
             last_accepted_age_ms=elapsed(self._last_accepted_ns),
             last_stale_quote=self.last_stale_quote, last_disconnect=self.last_disconnect,
             last_reconnect=self.last_reconnect, channels=channels,
+            receiver_thread=self.receiver_thread_name, receiver_loop_lag_max_ms=self.receiver_loop_lag_max_ms,
             receiver_stack=self.receiver_stack() if backpressured else None,
             forward_clock_warning=any(row[1] < 0 for row in values),
             event_to_receiver_ms_p50=percentile(0,.5), event_to_receiver_ms_p99=percentile(0,.99),
@@ -315,6 +321,8 @@ class DepthRelayServer:
             self.clients.discard(task)
 
     async def run(self, stop):
+        self.receiver_thread_id = threading.get_ident()
+        self.receiver_thread_name = threading.current_thread().name
         self.server = await asyncio.start_server(self.handle,self.host,self.port,limit=wire.LIMIT,backlog=16)
         self.port = self.server.sockets[0].getsockname()[1]
         self.ready.set()
@@ -323,6 +331,18 @@ class DepthRelayServer:
                  sorted(self.allowed_peers) if self.allowed_peers else 'private-only')
         stopping = asyncio.create_task(stop.wait())
         accepting = asyncio.create_task(self.server.serve_forever())
+        async def monitor():
+            samples = deque(maxlen=100)
+            while not stop.is_set():
+                expected = time.perf_counter()+.1
+                await asyncio.sleep(.1)
+                lag = max(0.,time.perf_counter()-expected)
+                samples.append(lag*1000)
+                self.receiver_loop_lag_max_ms = max(samples)
+                self.market.book._ws_loop_lag_ms = self.receiver_loop_lag_max_ms
+                if self.market.request_activity is not None:
+                    self.market.request_activity.observe_loop_lag(lag)
+        monitoring = asyncio.create_task(monitor())
         try:
             done, _ = await asyncio.wait((stopping,accepting),return_when=asyncio.FIRST_COMPLETED)
             if accepting in done and not stop.is_set():
@@ -332,7 +352,8 @@ class DepthRelayServer:
         finally:
             stopping.cancel()
             accepting.cancel()
-            await asyncio.gather(stopping,accepting,return_exceptions=True)
+            monitoring.cancel()
+            await asyncio.gather(stopping,accepting,monitoring,return_exceptions=True)
             self.server.close()
             await self.server.wait_closed()
             clients = tuple(self.clients)
