@@ -67,7 +67,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_capacity_available = 0
         self._dual_admission_blocked_this_turn = False
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261204-dual-hotpath-v20'
+        self._runtime_source['build'] = '20261204-dual-feedback-v21'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -1150,12 +1150,15 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 history = self.ledger.state[name]
                 for key in list(history)[:-keep]:
                     history.pop(key)
-            prices = self._dual_prices()
+            position_prices = self._dual_prices()
+            prices = dict(position_prices)
             prices.update(self.market.entry_prices({p['symbol'] for p in (payload.get('portfolio') or {}).get('positions',{}).values()}))
             # Presentation only: retain original diagnostics at the existing
             # three-second cadence, outside quote admission and request work.
             templates = payload.get('candidate_templates') or []
-            template_prices = self.market.entry_prices({r['symbol'] for r in templates})
+            presentation_views = self.market.price_maps()
+            template_symbols = {r['symbol'] for r in templates}
+            template_prices = {s:p for s,p in presentation_views[2].items() if s in template_symbols}
             priced = sum(r['symbol'] in template_prices for r in templates)
             near = sum(len(legs) for symbol,legs in self._dual_templates.items()
                        if symbol in template_prices and template_prices[symbol] <=
@@ -1184,7 +1187,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                                                     for r in self.tracked.values()),
                 pending_cap_unit='symbol_entry_bar',total_entry_order_leg_count=len(self.tracked))
             self._maintenance_checkpoint('feedback_comparison')
-            ws = self.market.metrics()
+            ws = self.market.metrics(price_views=presentation_views)
             ws.update(runtime=self._runtime_source,entry_latency=self.session_entries.timings.summary(),
                 owner_work=self._owner_work.snapshot(),
                 dual_opportunity_bars=self._dual_opportunity_snapshot(now),
@@ -1227,7 +1230,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 price_reference=payload.get('price_reference'),
                 runtime=self._runtime_source, updated_at_epoch=now, readiness=status,
                 realized_balance=self.ledger.state['realized_balance'],
-                equity=self.dual_book.equity(self._dual_prices()),
+                equity=self.dual_book.equity(position_prices),
                 positions=self.positions, open_orders=orders,
                 pending_fill_evidence=pending_fill_prices,
                 dual_rotation=self._dual_rotation_feedback(),
@@ -1237,8 +1240,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 physical_pending_group_count=len(self.dual_book.physical_pending_groups()),
                 rotation_retiring_group_count=len(self.dual_book.rotation_retiring_groups()),
                 follow_order_count=self.dual_book.follow_count(),max_follow_orders=MAX_FOLLOW_ORDERS,
-                gross_reserved=self.dual_book.exposure(self._dual_prices()), gross_cap=GROSS_CAP,
-                gross_exposure=self.dual_book.exposure(self._dual_prices()),
+                gross_reserved=self.dual_book.exposure(position_prices), gross_cap=GROSS_CAP,
+                gross_exposure=self.dual_book.exposure(position_prices),
                 gross_exposure_basis='filled_positions_only',
                 entry_latency=self.session_entries.timings.summary(),
                 signal_portfolio=payload.get('portfolio') or {},

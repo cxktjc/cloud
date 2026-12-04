@@ -11,6 +11,7 @@ import json
 import logging
 from pathlib import Path
 import queue
+import statistics
 import sys
 import tempfile
 import threading
@@ -47,6 +48,29 @@ def production_gil():
         yield
     finally:
         sys.setswitchinterval(previous)
+
+
+def feedback_case(case, market, runs, profile_path):
+    """Actual feedback work, three feeds/700 coins/8 groups; no live requests."""
+    samples = []
+    # Keep all existing quotes at the same age across rounds. This benchmark
+    # measures repeated CPU work, not whether a quiet quote expires mid-run.
+    with patch.object(market, '_quote_clock', return_value=market._quote_clock()), production_gil(), profile(profile_path):
+        for _ in range(runs):
+            case.trade._dual_last_feedback = 0
+            began = time.perf_counter()
+            case.trade.step(now=case.case.now)
+            samples.append((time.perf_counter()-began)*1000)
+    shown = case.trade.view.render.call_args.kwargs
+    assert len(case.trade.tracked) == 16 and len(case.batches) == 8
+    assert shown['ws_direct']['entry_symbols'] == 700
+    assert shown['entry_diagnostics']['priced_executable'] == 1400
+    return dict(case='feedback', runs=runs, symbols=700, pending_legs=16,
+        median_ms=round(statistics.median(samples),3),
+        p99_ms=round(sorted(samples)[int((len(samples)-1)*.99)],3),
+        snapshot=dict(entry_symbols=shown['ws_direct']['entry_symbols'],
+            priced_templates=shown['entry_diagnostics']['priced_executable'],
+            pending_groups=shown['pending_group_count'], gross_exposure=shown['gross_exposure']))
 
 
 def owner_case(trade_class, market_class, frames, scenario, profile_path=None, rate=0):
@@ -91,6 +115,8 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
             drain()
         for s in symbols[:8]:
             case.event(s,1.01)
+        if scenario == 'feedback':
+            return feedback_case(case, market, frames, profile_path)
         assert len(case.trade.tracked)==16
         initial={key:sum(feed.counts.get(key,0) for feed in market.quote_feeds)
                  for key in ('received','decided','screened_far','rejected_backlog','overflow')}
@@ -198,7 +224,7 @@ def main():
     parser.add_argument('--history',type=int,default=5000)
     parser.add_argument('--repeats',type=int,default=3)
     parser.add_argument('--rate',type=int,default=0,help='open-loop frames/sec in a separate producer thread')
-    parser.add_argument('--cases',nargs='+',choices=('mixed_pool','owned_hot','broad_near','exact_account'),
+    parser.add_argument('--cases',nargs='+',choices=('mixed_pool','owned_hot','broad_near','exact_account','feedback'),
         default=['mixed_pool','owned_hot','broad_near','exact_account'])
     parser.add_argument('--profile-dir',type=Path)
     parser.add_argument('--output',type=Path,required=True)
@@ -207,6 +233,8 @@ def main():
         parser.error('positive work counts required')
     if args.rate and args.profile_dir:
         parser.error('profile serial CPU and open-loop pressure separately')
+    if args.rate and 'feedback' in args.cases:
+        parser.error('feedback is a serial presentation benchmark; omit --rate')
     if args.profile_dir:
         args.profile_dir.mkdir(parents=True,exist_ok=True)
     old_trade=baseline_module('v9711_live.execution._baseline_dual_hot_trade','v9711_live/execution/dual_trade.py',args.baseline)
@@ -232,8 +260,9 @@ def main():
     args.output.parent.mkdir(parents=True,exist_ok=True)
     args.output.write_text(json.dumps(dict(baseline=args.baseline,rows=rows,
         gil_switch_seconds=.001,
-        scope='offline local CPU: parsed synthetic three-feed JSON, actual dual owner, temporary ledger/SQLite; '
-              'eight resting paired groups; account/signal inputs simulated; no TLS, network or broker latency'),indent=2)+'\n',encoding='utf-8')
+        scope='offline local CPU; frame cases parse synthetic three-feed JSON through the actual dual owner; '
+              'feedback repeats complete presentation with three feeds, 700 coins and eight resting paired groups; '
+              'temporary ledger/SQLite, simulated account/signal inputs; no TLS, network or broker latency'),indent=2)+'\n',encoding='utf-8')
 
 
 if __name__=='__main__':

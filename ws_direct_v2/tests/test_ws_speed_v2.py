@@ -69,6 +69,33 @@ class PriceViewTests(unittest.TestCase):
             capture.assert_called_once_with()
         self.assertEqual((metrics['fresh_symbols'], metrics['bid0_symbols'], metrics['entry_symbols']), (0, 1, 1))
 
+    def test_presentation_price_snapshot_never_becomes_send_authority(self):
+        self.quote(tick=1.03, bid=1.01)
+        views = self.market.price_maps()
+        self.market.book.group_failed(1, 'disconnected after display snapshot')
+        with patch.object(self.market, 'price_maps', side_effect=AssertionError('snapshot must be reused')):
+            shown = self.market.metrics(price_views=views)
+            self.assertEqual((shown['fresh_symbols'], shown['bid0_symbols'], shown['entry_symbols']), (1, 1, 1))
+            # The old display bid must not pass the independent live guard.
+            sent = self.market.send_quote('XUSDT')
+            self.assertIsNone(sent['bid0'])
+            self.assertEqual(sent['selected'], 1.03)
+        self.assertEqual(self.market.metrics()['bid0_symbols'], 0)
+
+    def test_same_price_new_book_update_refreshes_cache_and_receipt(self):
+        self.quote(tick=None, bid=1.01, update_id=1)
+        first = self.market.book.latest_ingress['XUSDT']
+        received = time.monotonic_ns()
+        self.market.book._last_wire_ns = received
+        self.market.update_book('XUSDT', '1.01', '3', int(time.time()*1000), 2)
+        latest = self.market.book.latest_ingress['XUSDT']
+        self.assertEqual(latest.price, first.price)
+        self.assertGreater(latest.receive_seq, first.receive_seq)
+        self.assertEqual(latest.received_ns, received)
+        diagnostic = self.market.quote_diagnostics('XUSDT')['bookTicker']
+        self.assertEqual(diagnostic['last_message_outcome'], 'cache_updated')
+        self.assertEqual(diagnostic['receive_seq'], latest.receive_seq)
+
     def test_hybrid_active_batch_matches_per_symbol_quotes_with_one_lock_per_feed(self):
         from contextlib import ExitStack
         from pathlib import Path

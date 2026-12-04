@@ -1206,8 +1206,11 @@ class DualMarket(DirectMarket):
             return self.feed_for(tick.source).decide(tick, callback)
         return super().decide(tick, callback)
 
-    def metrics(self):
-        ticks, bids, entries = self.price_maps()
+    def metrics(self, *, price_views=None):
+        # A feedback cycle already values the full candidate pool. Reuse that
+        # presentation snapshot instead of locking and scanning every feed a
+        # second time. Admission and send guards never consume this argument.
+        ticks, bids, entries = self.price_maps() if price_views is None else price_views
         result = super().metrics(fresh_prices=ticks, decision_percentiles=False)
         values = sorted(self.latencies_us + [v for feed in self.book_feeds for v in feed.latencies_us])
         for suffix, fraction in (('p50', .5), ('p95', .95), ('p99', .99)):
