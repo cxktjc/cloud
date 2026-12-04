@@ -482,7 +482,15 @@ class TradeTerminalView:
                 lines.insert(-1, f'反馈写盘: 后台待写={writer.get("pending", 0)} '
                              f'最近写盘={writer.get("last_write_ms", 0):.3f}ms '
                              f'失败={writer.get("failures", 0)} 当前错误={writer.get("error") or "无"}')
-            lines.insert(-1, f'depth WS: endpoint={ws.get("depth_endpoint", "-")} proxy={ws.get("proxy", "-")}')
+            depth_transport = 'TCP' if ws.get('depth_source') == 'depth5_relay' else 'WS'
+            lines.insert(-1, f'depth {depth_transport}: endpoint={ws.get("depth_endpoint", "-")} proxy={ws.get("proxy", "-")}')
+            if ws.get('depth_source') == 'depth5_relay':
+                relay = ws.get('depth_relay', {})
+                lines.insert(-1, f'depth5内网转发: 分片={relay.get("active_shards", [])} '
+                    f'有效入场报价年龄上限={relay.get("max_age_ms", "-")}ms '
+                    f'转发P99={relay.get("forward_ms_p99", "-")}ms '
+                    f'接收处理P99={relay.get("receiver_processing_us_p99", "-")}us '
+                    f'过期拒绝={relay.get("stale_rejected", 0)}')
             for source in ('tick', 'depth'):
                 for group, error in list((ws.get(source+'_errors') or {}).items())[:3]:
                     lines.insert(-1, f'  {source} group={group} error={error}')

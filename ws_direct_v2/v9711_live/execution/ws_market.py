@@ -44,6 +44,7 @@ class Tick:
     trade_qty: str | None = None
     ask: str | None = None
     ask_quantity: str | None = None
+    relay_timing: tuple | None = None  # A receive/send, B receive epoch ms; source age at B in us
 
 
 class QuoteHistory:
@@ -99,6 +100,7 @@ class QuoteHistory:
                      ask=t.ask, ask_quantity=t.ask_quantity, event_time_ms=t.event_ms,
                      exchange_time_ms=t.exchange_ms, receive_time_epoch_ms=t.received_epoch_ms,
                      receive_time_monotonic_ns=t.received_ns, receive_seq=t.receive_seq,
+                     relay_timing=t.relay_timing,
                      side=t.source)
                 for t in ring]
 
@@ -220,7 +222,7 @@ class DirectMarket:
         pass  # update() validates/marks receipt before making its event visible
 
     def update(self, symbol, price, exchange_time_ms, *, valid=True, quantity=None,
-               event_time_ms=None, trade_qty=None, ask=None, ask_quantity=None):
+               event_time_ms=None, trade_qty=None, ask=None, ask_quantity=None, relay_timing=None):
         received_ns = self._last_wire_ns or time.monotonic_ns()
         self._last_wire_ns = 0
         clock_ns = time.monotonic_ns()
@@ -253,7 +255,7 @@ class DirectMarket:
                         received_epoch_ms, self.counts['received'], int(event_time_ms or stamp),
                         None if trade_qty is None else str(trade_qty),
                         None if ask is None else str(ask),
-                        None if ask_quantity is None else str(ask_quantity))
+                        None if ask_quantity is None else str(ask_quantity), relay_timing)
             unchanged = (old is not None and old.generation == generation and old.valid == valid
                          and old.price == tick.price)
             if not unchanged:
@@ -284,7 +286,9 @@ class DirectMarket:
             self.errors.pop(group, None)
             if (self.dedupe_unchanged and not self.overloaded and old and unchanged
                     and not retry_wake
-                    and (received_ns-old.received_ns)/1e9 <= cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS):
+                    and (received_ns-old.received_ns)/1e9
+                        +(old.relay_timing[3]/1e6 if old.relay_timing else 0.)
+                        <= getattr(self, 'relay_max_age_seconds', cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS)):
                 # An identical quote after a gap can make a stale entry eligible again.
                 # A->B->A is always three events; zero quantity is a change.
                 self.counts['unchanged'] += 1
@@ -542,7 +546,7 @@ class DirectMarket:
                 await asyncio.sleep(retry)
                 retry = min(retry*2, 30.)
 
-    async def _receive_feeds(self, feeds):
+    async def _receive_feeds(self, feeds, *, auxiliary=()):
         self._loop = asyncio.get_running_loop()
         self._async_stop = asyncio.Event()
         self._connect_limiter = ConnectLimiter(concurrency=2, interval=.25)
@@ -552,11 +556,19 @@ class DirectMarket:
         startup = asyncio.create_task(self._launch_receivers(feeds, tasks))
         stopping = asyncio.create_task(self._async_stop.wait())
         monitor = asyncio.create_task(self._monitor_loop())
+        auxiliaries = [asyncio.create_task(factory(self._async_stop)) for factory in auxiliary]
+        tasks.extend(auxiliaries)
         try:
-            completed, _ = await asyncio.wait((startup, stopping), return_when=asyncio.FIRST_COMPLETED)
-            if startup in completed:
-                await startup  # Propagate unexpected launch errors; fail closed.
-            await stopping
+            watched = {startup, stopping, *auxiliaries}
+            while not stopping.done():
+                completed, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+                for task in completed:
+                    if task is stopping:
+                        continue
+                    await task  # Propagate bind/launch failures; never silently lose an ingress task.
+                    watched.remove(task)
+                    if task in auxiliaries and not self._async_stop.is_set():
+                        raise RuntimeError('auxiliary market ingress exited unexpectedly')
         finally:
             startup.cancel()
             stopping.cancel()
@@ -628,7 +640,8 @@ class DirectMarket:
 
 class DualMarket(DirectMarket):
     """Independent aggTrade/bookTicker feeds; only aggTrade values mark positions."""
-    def __init__(self, symbols, output, *, group_size=100, book_group_size=50, **kwargs):
+    def __init__(self, symbols, output, *, group_size=100, book_group_size=50,
+                 book_source=None, relay_options=None, **kwargs):
         super().__init__(symbols, output, group_size=group_size, **kwargs)
         self.book = DirectMarket(symbols, output, group_size=book_group_size,
                                  source='bid0', dedupe_unchanged=True, **kwargs)
@@ -638,6 +651,15 @@ class DualMarket(DirectMarket):
         self.book.update_book = self.update_book
         self._book_ids = {}
         self._entry_reject_cutoffs = {}  # Owner-only, process-local; never a valuation cutoff.
+        self.book_source = cfg.WS_BOOK_SOURCE if book_source is None else book_source
+        if self.book_source not in ('direct', 'relay'):
+            raise ValueError('V9711_BOOK_SOURCE must be direct or relay')
+        self.depth_relay = None
+        if self.book_source == 'relay':
+            from .depth_relay import DepthRelayServer
+            self.depth_relay = (DepthRelayServer(self, **relay_options) if relay_options is not None
+                                else DepthRelayServer.configured(self))
+            self.book.relay_max_age_seconds = self.depth_relay.max_age_ms/1000
 
     def diagnostics_bar_load(self):
         ticks, bids = self.bar_volume(), self.book.bar_volume()
@@ -668,7 +690,7 @@ class DualMarket(DirectMarket):
         return price
 
     def update_book(self, symbol, bid, quantity, stamp, update_id, *, event_time_ms=None,
-                    ask=None, ask_quantity=None):
+                    ask=None, ask_quantity=None, relay_timing=None):
         try:
             bid, quantity, update_id = float(bid), float(quantity), int(update_id)
         except (ValueError, TypeError, OverflowError):
@@ -683,7 +705,7 @@ class DualMarket(DirectMarket):
         valid = bid > 0 and quantity > 0
         accepted = self.book.update(symbol, str(bid), stamp, valid=valid,
                                     quantity=str(quantity), event_time_ms=event_time_ms or stamp,
-                                    ask=ask, ask_quantity=ask_quantity)
+                                    ask=ask, ask_quantity=ask_quantity, relay_timing=relay_timing)
         if accepted:
             self._book_ids[symbol] = key
         return accepted
@@ -703,6 +725,10 @@ class DualMarket(DirectMarket):
     def _locked_quote_price(self, feed, tick, clock):
         mono, epoch, nano = clock
         if self._closing.is_set() or feed.overloaded or -1 in self.errors or not tick or not tick.valid:
+            return None
+        if (tick.relay_timing is not None and
+                (nano-tick.received_ns)/1e9+tick.relay_timing[3]/1e6
+                > getattr(feed, 'relay_max_age_seconds', cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS)):
             return None
         receipt = feed.receipts.get(tick.group)
         if (receipt is None or tick.group in feed.errors or tick.generation != feed.generation[tick.group]
@@ -841,6 +867,10 @@ class DualMarket(DirectMarket):
         timing = (dict(quote_source='depth' if source == 'bid0' else 'tick',
                        exchange_time_ms=tick.exchange_ms, received_epoch_ms=tick.received_epoch_ms,
                        _received_ns=tick.received_ns) if tick is not None else {})
+        if tick is not None and tick.relay_timing is not None:
+            timing.update(quote_origin='depth5_relay', relay_origin_received_ms=tick.relay_timing[0],
+                          relay_sent_ms=tick.relay_timing[1], relay_received_ms=tick.relay_timing[2],
+                          relay_source_age_ms=tick.relay_timing[3]/1000)
         if tick is not None:
             reason = None
         elif trade_expired or bid_expired:
@@ -851,8 +881,26 @@ class DualMarket(DirectMarket):
             reason = 'quote_waiting_first_tick'
         else:
             reason = 'quote_stale_or_disconnected_both_sources'
-        return dict(tick=tick_price, bid0=bid_price, selected=selected, source=source, timing=timing,
-                    missing_reason=reason)
+        result = dict(tick=tick_price, bid0=bid_price, selected=selected, source=source, timing=timing,
+                      missing_reason=reason)
+        if bid is not None and bid_price is not None and bid.relay_timing is not None:
+            result['relay_evidence'] = dict(group=bid.group, generation=bid.generation,
+                received_ns=bid.received_ns, source_age_us=bid.relay_timing[3])
+        return result
+
+    def relay_evidence_valid(self, evidence):
+        """A frozen near-price admission still needs its original source authority.
+
+        No secondary price read: check immutable receipt age and current group
+        generation/health only, including time spent making an intent durable.
+        """
+        with self.book._lock:
+            group = evidence.get('group')
+            elapsed = (time.monotonic_ns()-evidence.get('received_ns',0))/1e9
+            return (not self._closing.is_set() and not self.book.overloaded and -1 not in self.errors
+                and group not in self.book.errors and evidence.get('generation') == self.book.generation.get(group)
+                and elapsed >= 0 and elapsed+evidence.get('source_age_us',0)/1e6
+                    <= getattr(self.book,'relay_max_age_seconds',cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS))
 
     def entry_prices(self, symbols=None):
         if symbols is None or not hasattr(symbols, '__len__') or len(symbols) > 16:
@@ -949,12 +997,20 @@ class DualMarket(DirectMarket):
             result['depth_errors'] = dict(self.book.errors)
         result['proxy'] = 'disabled/direct'
         result['connections'] += book_metrics.get('connections', [])
-        result['depth_endpoint'] = ticker_ws.BOOK_SUBSCRIBE_WS_BASE
+        result['depth_source'] = 'depth5_relay' if self.depth_relay is not None else 'bookTicker'
+        result['depth_endpoint'] = (f'tcp://{self.depth_relay.host}:{self.depth_relay.port}'
+                                    if self.depth_relay is not None else ticker_ws.BOOK_SUBSCRIBE_WS_BASE)
+        if self.depth_relay is not None:
+            result['depth_relay'] = self.depth_relay.metrics()
         result['recent_errors'] = sorted(self.recent_errors()+self.book.recent_errors(),
                                          key=lambda row: row['last_epoch'], reverse=True)[:5]
         result['socket_failures'] = dict(tick=self.socket_failures, depth=self.book.socket_failures)
         return result
 
     async def _receive(self):
+        if self.depth_relay is not None:
+            await self._receive_feeds(((self, 'aggTrade', ticker_ws.MARKET_SUBSCRIBE_WS_BASE, True),),
+                                      auxiliary=(self.depth_relay.run,))
+            return
         await self._receive_feeds(((self.book, 'bookTicker', ticker_ws.BOOK_SUBSCRIBE_WS_BASE, True),
                                    (self, 'aggTrade', ticker_ws.MARKET_SUBSCRIBE_WS_BASE, True)))

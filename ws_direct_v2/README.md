@@ -1,5 +1,10 @@
 # v9711 WS-DIRECT v2：dual_final 双挂单
 
+2026-12-04新增depth5内网转发：采集机运行 `collectors.depth_relay`，订阅 `depth5@100ms`，
+提取bid0/ask0并通过两条带MAC鉴权的持久TCP推送到 `10.7.0.16:18765`。
+Trade设置 `V9711_BOOK_SOURCE=relay` 后直接使用该买一行情，继续本机aggTrade；默认仍为原直连模式。
+两机启动命令、只读验证、价格时效及压力测试见[depth5转发说明](VALIDATION_DEPTH_RELAY_20261204.md)。
+
 一次性只清空Trade本地仓位（交易所仓位保留）：停止Trade后运行
 `python -B -m scripts.clear_trade_positions --apply`；不加 `--apply` 只预览。
 自动备份，余额、收益历史、挂单、退出锁、Signal及其他状态保持；正常交易的新成交仍会记仓。

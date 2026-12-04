@@ -1,0 +1,224 @@
+"""Private authenticated depth5 ingress, directly into the existing bid0 owner path."""
+from __future__ import annotations
+import asyncio
+from collections import Counter, deque
+import contextlib
+import hmac
+import logging
+import os
+import time
+import uuid
+
+from collectors import depth_wire as wire
+from .. import config as cfg
+
+LOG = logging.getLogger('v9711.ws_direct.depth_relay')
+
+
+class DepthRelayServer:
+    def __init__(self, market, *, host='10.7.0.16', port=wire.PORT, secret=None,
+                 shards=2, max_age_ms=None, heartbeat_timeout=3.):
+        if not wire.private_address(host):
+            raise ValueError('depth relay must bind a private/loopback IP, not a public/wildcard address')
+        if not 0 <= port < 65536 or not 1 <= shards <= 8:
+            raise ValueError('invalid depth relay port/shards')
+        self.market, self.host, self.port = market, host, port
+        self.secret = wire.secret_from_env() if secret is None else secret
+        if not isinstance(self.secret, bytes) or len(self.secret) < 32:
+            raise ValueError('depth relay secret must contain at least 32 bytes')
+        self.shards = shards
+        self.max_age_ms = cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000 if max_age_ms is None else max_age_ms
+        if not 0 < self.max_age_ms <= cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000:
+            raise ValueError('relay age limit cannot exceed the existing entry quote budget')
+        self.heartbeat_timeout = heartbeat_timeout
+        self.group_hash = wire.fingerprint(market.book.groups)
+        self.session, self.active, self.clients = None, {}, set()
+        self.counts, self.timings = Counter(), deque(maxlen=4096)
+        self.server = None
+        self.ready = asyncio.Event()
+        self._leases = asyncio.Semaphore(shards+4)
+
+    @classmethod
+    def configured(cls, market):
+        return cls(market, host=os.environ.get('V9711_DEPTH_RELAY_BIND', '10.7.0.16'),
+            port=int(os.environ.get('V9711_DEPTH_RELAY_PORT', wire.PORT)),
+            shards=int(os.environ.get('V9711_DEPTH_RELAY_SHARDS', '2')))
+
+    def groups_for(self, shard):
+        return tuple(g for g in self.market.book.generation if (g-1) % self.shards == shard)
+
+    def invalidate(self, groups, reason):
+        for group in groups:
+            # Revoke queued events too, rather than just hiding the last quote.
+            with self.market.book._lock:
+                self.market.book.generation[group] += 1
+            self.market.book.group_failed(group, reason)
+
+    def metrics(self):
+        values = tuple(self.timings)
+        def percentile(column, p):
+            ordered = sorted(row[column] for row in values)
+            return round(ordered[int((len(ordered)-1)*p)],3) if ordered else None
+        return dict(self.counts, active_shards=sorted(self.active), expected_shards=self.shards,
+            bind=f'{self.host}:{self.port}', source='depth5@100ms', max_age_ms=self.max_age_ms,
+            event_to_receiver_ms_p50=percentile(0,.5), event_to_receiver_ms_p99=percentile(0,.99),
+            forward_ms_p50=percentile(1,.5), forward_ms_p99=percentile(1,.99),
+            receiver_processing_us_p99=percentile(2,.99))
+
+    def apply(self, row, groups, states, last_u, received_ns, received_us):
+        kind = row.get('t')
+        if kind == 'ping':
+            return
+        group = wire.integer(row.get('g'), 'group')
+        if group not in groups:
+            raise ValueError('relay group belongs to another shard')
+        epoch = wire.integer(row.get('epoch'), 'generation', zero=kind=='state')
+        if kind == 'state':
+            up = row.get('up')
+            if type(up) is not bool or (up and epoch == 0):
+                raise ValueError('invalid upstream state')
+            previous = states.get(group)
+            if previous and (epoch < previous[0] or (up and previous == (epoch,True))):
+                raise ValueError('upstream generation went backwards/repeated UP')
+            states[group] = epoch, up
+            if up:
+                self.market.book.group_connected(group)
+            else:
+                self.invalidate((group,), 'relay upstream down: '+str(row.get('reason',''))[:300])
+            self.counts['upstream_up' if up else 'upstream_down'] += 1
+            return
+        if kind != 'q' or states.get(group) != (epoch,True):
+            raise ValueError('quote has no matching live upstream generation')
+        symbol = row.get('s')
+        if self.market.book.group_for.get(symbol) != group:
+            raise ValueError('relay symbol/group mismatch')
+        update_id = wire.integer(row.get('u'), 'update id')
+        previous = last_u.get(symbol)
+        if previous and previous[0] == epoch and update_id <= previous[1]:
+            self.counts['duplicate_or_old'] += 1
+            return
+        event, transaction = wire.integer(row.get('E'),'E'), wire.integer(row.get('T'),'T')
+        origin, sent = wire.integer(row.get('r'),'origin time'), wire.integer(row.get('x'),'send time')
+        if (max(event*1000, transaction*1000, origin, sent) > received_us+20000
+                or event*1000 > origin+20000 or transaction*1000 > origin+20000
+                or origin > sent+20000):
+            self.counts['clock_rejected'] += 1
+            raise ValueError('relay clock offset/invalid time order exceeds 20ms')
+        age_us = max(0, received_us-min(event*1000, transaction*1000, origin))
+        if age_us > self.max_age_ms*1000:
+            self.counts['stale_rejected'] += 1
+            raise TimeoutError(f'relay total quote age {age_us/1000:.3f}ms exceeds {self.max_age_ms:.3f}ms')
+        bid, quantity, ask, aqty = (wire.number(row.get(k)) for k in ('b','B','a','A'))
+        if bid > 0 and ask > 0 and bid >= ask:
+            raise ValueError('crossed relay book')
+        if ask <= 0 or aqty <= 0:
+            quantity = 0.
+        # Keep the real B receive clock for honest queue/processing measurements.
+        # Source age is carried separately and charged again by live quote guards.
+        self.market.book._last_wire_ns = received_ns
+        try:
+            accepted = self.market.update_book(symbol, row['b'], str(quantity), transaction, update_id,
+                event_time_ms=event, ask=row['a'], ask_quantity=row['A'],
+                relay_timing=(origin/1000, sent/1000, received_us/1000, age_us))
+        except BufferError:
+            self.counts['owner_overflow'] += 1
+            accepted = False  # Existing owner overflow revokes quotes; keep draining TCP.
+        last_u[symbol] = epoch, update_id
+        self.counts['quotes'] += 1
+        self.counts['accepted'] += int(accepted)
+        if received_us < sent:
+            self.counts['negative_forward_delay'] += 1
+        self.timings.append((age_us/1000, (received_us-sent)/1000,
+                             (time.monotonic_ns()-received_ns)/1000))
+
+    async def handle(self, reader, writer):
+        task = asyncio.current_task()
+        self.clients.add(task)
+        shard, claimed, watchdog = None, False, None
+        peer = writer.get_extra_info('peername')
+        try:
+            async with self._leases:
+                if not peer or not wire.private_address(peer[0]):
+                    raise ValueError('relay peer must use the private network')
+                wire.tune_socket(writer)
+                nonce = uuid.uuid4().hex+uuid.uuid4().hex
+                writer.write(wire.encode(dict(v=wire.VERSION, nonce=nonce))+b'\n')
+                await writer.drain()
+                auth = await wire.read_control(reader)
+                hello = auth.get('hello')
+                if not isinstance(hello, dict):
+                    raise ValueError('relay HELLO missing')
+                proof, key = wire.keys(self.secret, nonce, hello)
+                if not isinstance(auth.get('proof'), str) or not hmac.compare_digest(proof, auth['proof']):
+                    raise ValueError('relay HELLO authentication failed')
+                shard = wire.integer(hello.get('shard'), 'shard', zero=True)
+                session = hello.get('session')
+                if (hello.get('v') != wire.VERSION or hello.get('shards') != self.shards
+                        or hello.get('groups') != self.group_hash or shard >= self.shards
+                        or not isinstance(session,str) or len(session) != 32):
+                    raise ValueError('relay version/grouping/session mismatch')
+                if shard in self.active or (self.active and self.session != session):
+                    raise ValueError('another producer already owns this relay shard/session')
+                self.session, self.active[shard], claimed = session, task, True
+                groups = self.groups_for(shard)
+                self.invalidate(groups, 'relay connected; waiting for current depth5')
+                writer.write(wire.encode(dict(ok=True))+b'\n')
+                await writer.drain()
+                LOG.info('depth relay authenticated peer=%s shard=%s session=%s groups=%s',peer,shard,session,groups)
+                self.counts['connections'] += 1
+                states, last_u, sequence = {}, {}, 0
+                last_wire = [time.monotonic()]
+                async def watch():
+                    while True:
+                        await asyncio.sleep(.5)
+                        if time.monotonic()-last_wire[0] > self.heartbeat_timeout:
+                            self.counts['heartbeat_timeouts'] += 1
+                            writer.transport.abort()
+                            return
+                watchdog = asyncio.create_task(watch())
+                while True:
+                    raw = await reader.readline()
+                    received_ns, received_us = time.monotonic_ns(), time.time_ns()//1000
+                    if not raw:
+                        raise ConnectionError('relay peer EOF')
+                    row = wire.unframe(raw,key)
+                    current = wire.integer(row.get('seq'),'sequence')
+                    if current != sequence+1:
+                        raise ValueError('relay sequence gap/replay; old source revoked')
+                    sequence, last_wire[0] = current, time.monotonic()
+                    self.apply(row,groups,states,last_u,received_ns,received_us)
+                    if sequence % 64 == 0:
+                        await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.counts['disconnects' if claimed else 'handshake_rejected'] += 1
+            LOG.warning('depth relay closed peer=%s shard=%s error=%s: %s',peer,shard,type(exc).__name__,exc)
+        finally:
+            if claimed:
+                self.invalidate(self.groups_for(shard),'relay disconnected')
+                self.active.pop(shard, None)
+            if watchdog is not None:
+                watchdog.cancel()
+                await asyncio.gather(watchdog,return_exceptions=True)
+            writer.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(writer.wait_closed(),1.)
+            self.clients.discard(task)
+
+    async def run(self, stop):
+        self.server = await asyncio.start_server(self.handle,self.host,self.port,limit=wire.LIMIT,backlog=16)
+        self.port = self.server.sockets[0].getsockname()[1]
+        self.ready.set()
+        LOG.info('depth relay listening tcp://%s:%s shards=%s age_limit_ms=%.1f',
+                 self.host,self.port,self.shards,self.max_age_ms)
+        try:
+            async with self.server:
+                await stop.wait()
+        finally:
+            self.server.close()
+            await self.server.wait_closed()
+            clients = tuple(self.clients)
+            for task in clients:
+                task.cancel()
+            await asyncio.gather(*clients,return_exceptions=True)

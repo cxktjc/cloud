@@ -17,7 +17,7 @@ from .position_identity import CAPITAL_MODE
 from .sizing import CountSizingMixin
 from .signal_follow import SignalFollowMixin
 from .entry_quotes import qualify_quote, QUOTE_FIELDS, admission_gap, SEND_RECHECK_GAP
-from .submit_errors import ConfirmedSubmitRejection
+from .submit_errors import ConfirmedSubmitRejection, EntryQuoteUnavailable
 from .owner_work import OwnerWork
 from .feedback_writer import FeedbackWriter
 from .background_account import BackgroundAccountView
@@ -195,6 +195,10 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
         gap = admission_gap(detail, limit)
         following = cid in gate.get('follow_entries', {}) or detail['entry_qualified_by'] == 'signal_follow'
         if following or gap is not None and at_most(gap, SEND_RECHECK_GAP):
+            evidence = detail.get('entry_relay_evidence')
+            if evidence and not self.market.relay_evidence_valid(evidence):
+                self.session_entries.timings.quote_check(cid, dict(entry_send_check='relay_evidence_expired'))
+                raise EntryQuoteUnavailable('relay admission expired or upstream generation revoked before send')
             result = {key: detail[key] for key in QUOTE_FIELDS if key in detail}
             result.update(entry_quote_policy='admission_frozen',
                           entry_send_check='follow_skipped' if following else 'near_skipped')
