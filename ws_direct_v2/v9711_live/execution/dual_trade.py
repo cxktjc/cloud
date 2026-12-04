@@ -67,7 +67,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_capacity_available = 0
         self._dual_admission_blocked_this_turn = False
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261204-dual-relay-touch-v19'
+        self._runtime_source['build'] = '20261204-dual-hotpath-v20'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -490,7 +490,10 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._run_network(key, send, complete, priority=30 if paced else 0, entry_cancel=paced)
 
     def _enforce_position_cap(self):
-        prices = self._dual_prices()
+        # Pending orders have no actual exposure. Never revalue all resting
+        # groups on every market event just to check the four filled legs.
+        symbols = {p['symbol'] for p in self.positions.values()}
+        prices = self.market.risk_prices(symbols) if symbols else {}
         equity = self.dual_book.equity(prices)
         gross_full = (equity > 0 and self.dual_book.exposure(prices) >= GROSS_CAP*equity-1e-10)
         if self.dual_book.reserved_slots() < MAX_LEGS and not gross_full:
@@ -777,11 +780,18 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         if not self._precision_ready:
             self._record_dual_admission_failure(symbol,'dual_metadata_not_ready')
             return False
-        quote = self.market.admission_quote(symbol, event=tick)
-        price = quote.get('selected')
         plans = self._rotation_plans(symbol,now)
         if not plans:
             return False
+        # An accepted/unknown member already blocks a second ordinary pair.
+        # Resolve that exact identity before reading three feeds or valuing
+        # unrelated incumbents; the original CID still receives all updates.
+        plan_keys = {r['plan_key'] for r in plans.values()}
+        if any(r.get('plan_key') in plan_keys
+               for r in (*self.tracked.values(),*self.positions.values())):
+            return False
+        quote = self.market.admission_quote(symbol, event=tick)
+        price = quote.get('selected')
         plan_bar = next(iter(plans.values()))['order_bar_open_ms']
         if any(t['symbol'] == symbol and t['entry_bar_open_ms'] != plan_bar
                for t in self._dual_follow_targets.values()):
@@ -802,17 +812,9 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             if any(not r['order_bar_open_ms'] <= now*1000 < r['order_bar_open_ms']+cfg.BAR_MS
                    for r in candidates):
                 return False
-            # Never resend an accepted/unknown sibling just to reconstruct a
-            # pair. Initial admission always creates both identities together.
-            if any(r.get('plan_key') in {p['plan_key'] for p in candidates}
-                   for r in (*self.tracked.values(),*self.positions.values())):
-                return False
             if any(past and (not past.get('retry') or now < past.get('retry_after',0))
                    for r in candidates for past in (self.ledger.state['dual_entry_outcomes'].get(r['plan_key']),)):
                 return False
-        elif any(r.get('plan_key') == anchor['plan_key']
-                 for r in (*self.tracked.values(),*self.positions.values())):
-            return False
         else:
             past = self.ledger.state['dual_entry_outcomes'].get(anchor['plan_key'])
             if past and (not past.get('retry') or now < past.get('retry_after',0)):

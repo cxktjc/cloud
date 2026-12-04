@@ -1096,6 +1096,8 @@ class DualMarket(DirectMarket):
                     <= getattr(self.book,'relay_max_age_seconds',cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS))
 
     def entry_prices(self, symbols=None):
+        if self.direct_book is not None and symbols is not None and hasattr(symbols, '__len__') and len(symbols) <= 16:
+            return self._hybrid_owner_prices(symbols, entries=True)
         if (self.direct_book is not None or symbols is None
                 or not hasattr(symbols, '__len__') or len(symbols) > 16):
             return self.price_maps(symbols)[2]
@@ -1115,8 +1117,40 @@ class DualMarket(DirectMarket):
                         entries[symbol] = value
         return entries
 
+    def _hybrid_owner_prices(self, symbols, *, entries=False):
+        """Small risk/entry view: one lock per feed, with newest-book fencing.
+
+        Keep the same tick OR newest valid book rule as per-symbol selection.
+        Only small active subsets use this path, so bulk presentation cannot
+        hold a receiver lock across the full market universe.
+        """
+        clock, prices, books = self._quote_clock(), {}, {}
+        for feed in self.quote_feeds:
+            with feed._lock:
+                for symbol in symbols:
+                    tick = feed.quote_tick(symbol, feed.processed.get(symbol))
+                    if tick is None:
+                        continue
+                    if entries and tick.receive_seq <= self._entry_reject_cutoffs.get(symbol, {}).get(feed.source, 0):
+                        continue
+                    value = self._locked_quote_price(feed, tick, clock)
+                    if value is None:
+                        continue
+                    if feed is self:
+                        prices[symbol] = value
+                    else:
+                        previous = books.get(symbol)
+                        if previous is None or (tick.exchange_ms, tick.received_ns) > previous[:2]:
+                            books[symbol] = tick.exchange_ms, tick.received_ns, value
+        for symbol, (_, _, value) in books.items():
+            if symbol not in prices or value < prices[symbol]:
+                prices[symbol] = value
+        return prices
+
     def risk_prices(self, symbols=None):
         symbols = self.symbols if symbols is None else symbols
+        if self.direct_book is not None and hasattr(symbols, '__len__') and len(symbols) <= 16:
+            return self._hybrid_owner_prices(symbols)
         clock, prices = self._quote_clock(), {}
         if self.direct_book is not None:
             for symbol in symbols:

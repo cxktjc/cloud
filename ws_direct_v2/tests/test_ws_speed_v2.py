@@ -69,6 +69,52 @@ class PriceViewTests(unittest.TestCase):
             capture.assert_called_once_with()
         self.assertEqual((metrics['fresh_symbols'], metrics['bid0_symbols'], metrics['entry_symbols']), (0, 1, 1))
 
+    def test_hybrid_active_batch_matches_per_symbol_quotes_with_one_lock_per_feed(self):
+        from contextlib import ExitStack
+        from pathlib import Path
+        import tempfile
+        symbols=[f'S{i}USDT' for i in range(12)]
+        with tempfile.TemporaryDirectory() as directory:
+            market=DualMarket(symbols,Path(directory)/'unused.json',book_source='relay',
+                relay_options=dict(host='127.0.0.1',port=0,secret=b'offline-batch-secret-32-bytes!!!',shards=1))
+            for feed in market.quote_feeds:
+                feed.group_connected(1)
+            stamp=int(time.time()*1000)
+            for i,symbol in enumerate(symbols):
+                market.update(symbol,'3',stamp)
+                # Alternate the newer source. Price alone must not choose the
+                # older, cheaper book when the other source has rebounded.
+                market.update_book(symbol,'1','2',stamp-(30 if i%2 else 5),i+1,
+                    relay_timing=(stamp,stamp,stamp,0))
+                market.update_direct_book(symbol,'2','2',stamp-(5 if i%2 else 30),i+1)
+            while not market.events.empty():
+                market.decide(market.events.get_nowait(),lambda event:None)
+            market.reject_entry_quotes(symbols[0])
+            expected={s:p for s in symbols if (p:=market.entry_price(s)) is not None}
+            risk_expected={s:min(3.,1. if i%2==0 else 2.) for i,s in enumerate(symbols)}
+            enters={feed.source:0 for feed in market.quote_feeds}
+            class CountingLock:
+                def __init__(self,feed):
+                    self.lock,self.source=feed._lock,feed.source
+                def __enter__(self):
+                    enters[self.source]+=1
+                    return self.lock.__enter__()
+                def __exit__(self,*args):
+                    return self.lock.__exit__(*args)
+            with ExitStack() as stack:
+                for feed in market.quote_feeds:
+                    stack.enter_context(patch.object(feed,'_lock',CountingLock(feed)))
+                self.assertEqual(market.entry_prices(set(symbols)),expected)
+                self.assertEqual(set(enters.values()),{1})
+                for source in enters:
+                    enters[source]=0
+                self.assertEqual(market.risk_prices(set(symbols)),risk_expected)
+                self.assertEqual(set(enters.values()),{1})
+            market.book.group_failed(1,'relay disconnected')
+            self.assertEqual(market.risk_prices(set(symbols)),dict.fromkeys(symbols,2.))
+            self.assertEqual(market.entry_prices(set(symbols)),
+                {s:p for s in symbols if (p:=market.entry_price(s)) is not None})
+
     def test_diagnostic_sort_does_not_hold_the_ingress_lock(self):
         self.quote()
         started, release, accepted = threading.Event(), threading.Event(), threading.Event()

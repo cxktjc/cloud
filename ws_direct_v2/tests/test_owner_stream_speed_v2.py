@@ -78,6 +78,23 @@ class IndexedAccountTests(unittest.TestCase):
         standard = next(f for f in result['_user_fills'] if str(f['tradeId']) == '1')
         self.assertEqual(standard['commission'], .01)
 
+    def test_exact_lite_lookup_does_not_scan_historical_cache_and_keeps_identity_checks(self):
+        self.fill()
+        self.store.apply(dict(e='TRADE_LITE', E=self.stamp, T=self.stamp,
+            s='XUSDT', i=1, c=self.cid, S='BUY', L='2', l='1', t=1))
+        self.view.lookup_order(symbol='XUSDT',order_id=1,client_order_id=self.cid)
+        class IndexedOnly(dict):
+            def items(self):
+                raise AssertionError('exact identity must not scan historical LITE fills')
+        self.view._lite_fills=IndexedOnly(self.view._lite_fills)
+        for i in range(5000):
+            self.view._lite_fills[(f'OTHER{i}USDT',str(i+2),self.cid+str(i))]={}
+        result=self.view.lookup_order(symbol='XUSDT',order_id=1,client_order_id=self.cid)
+        self.assertEqual(result['executedQty'],1)
+        self.assertEqual(len(result['_user_fills']),1)
+        self.assertEqual(result['_user_fills'][0]['commission'],.01)
+        self.assertIsNone(self.view.lookup_order(symbol='XUSDT',order_id=1,client_order_id=self.cid+'_wrong'))
+
     def test_cached_health_still_expires_and_invalid_replacement_revokes_it(self):
         self.view.health()
         revision = self.view._health_reader.revision

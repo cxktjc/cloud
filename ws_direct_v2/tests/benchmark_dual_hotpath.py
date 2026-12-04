@@ -1,0 +1,240 @@
+"""Offline before/after CPU work: three feeds, real dual owner, exact account reads.
+
+No live sockets or orders. Temporary ledgers and account SQLite only. This
+measures local processing capacity, not exchange/network latency guarantees.
+"""
+import argparse
+import cProfile
+from contextlib import contextmanager
+import gc
+import json
+import logging
+from pathlib import Path
+import queue
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from collectors.binance_account_stream import AccountStore
+from tests import test_dual_trade as fixture
+from tests.benchmark_ws_diagnostics import baseline_module
+from v9711_live import config as cfg
+from v9711_live.execution import dual_trade, stream, ws_market
+
+
+@contextmanager
+def profile(path):
+    if path is None:
+        yield
+        return
+    capture=cProfile.Profile()
+    capture.enable()
+    try:
+        yield
+    finally:
+        capture.disable()
+        capture.dump_stats(str(path))
+
+
+@contextmanager
+def production_gil():
+    previous=sys.getswitchinterval()
+    sys.setswitchinterval(.001)
+    try:
+        yield
+    finally:
+        sys.setswitchinterval(previous)
+
+
+def owner_case(trade_class, market_class, frames, scenario, profile_path=None, rate=0):
+    with patch.object(fixture,'DualTrade',trade_class):
+        case=fixture.DualTradeTests('test_same_symbol_pair_is_one_batch_with_two_recoverable_identities')
+        case.setUp()
+    try:
+        case.case.stack.enter_context(patch('time.time',lambda:case.case.now))
+        symbols=[f'N{i}USDT' for i in range(700)]
+        cfg.SYMBOLS_FILE.write_text('\n'.join(symbols))
+        cfg.EXCHANGE_INFO_CACHE_FILE.write_text(json.dumps({'symbols':{
+            s:dict(tick='.001',step='1',min_qty='1',min_notional='5') for s in symbols}}))
+        market=market_class(symbols,case.case.root/'unused.json',book_source='relay',
+            relay_options=dict(host='127.0.0.1',port=0,secret=b'offline-benchmark-secret-32-bytes!!',shards=2))
+        case.trade.market=market
+        market.events.enable_ingress_screening()
+        for feed in market.quote_feeds:
+            for group in feed.generation:
+                feed.group_connected(group)
+        def drain():
+            count=0
+            while not market.events.empty():
+                event=market.events.get_nowait()
+                if event is None:
+                    case.trade._drain_network()
+                else:
+                    market.decide(event,case.trade.on_tick)
+                    count+=1
+                market.events.task_done()
+            return count
+        drain()
+        case.publish(symbols)
+        # Equivalent immutable signal handoff; exclude fixture Mock/stat calls
+        # from the hot loop. Production background reader does its I/O elsewhere.
+        case.trade._desired_reader=SimpleNamespace(read=lambda:case.payload,revision=1,last_read_status='ok')
+        case.trade.step(now=case.case.now)
+        stamp=int(case.case.now*1000)
+        for s in symbols:
+            market.update(s,'1.03',stamp)
+            market.update_book(s,'1.03','2',stamp,1)
+            market.update_direct_book(s,'1.03','2',stamp,1)
+            drain()
+        for s in symbols[:8]:
+            case.event(s,1.01)
+        assert len(case.trade.tracked)==16
+        initial={key:sum(feed.counts.get(key,0) for feed in market.quote_feeds)
+                 for key in ('received','decided','screened_far','rejected_backlog','overflow')}
+        raws=[]
+        hot = scenario == 'owned_hot'
+        for i in range(frames):
+            index=i%(8 if hot else 700)
+            value=(1.01 if index<8 or scenario=='broad_near' else 1.03)+(i//(8 if hot else 700)%2)*.0001
+            raws.append(json.dumps(dict(s=symbols[index],p=str(value),b=str(value),B='2',E=stamp,T=stamp,u=i+2)))
+        clock=patch.object(time,'monotonic_ns',time.perf_counter_ns)
+        delays=[]
+        def ingest(i,raw):
+            row=json.loads(raw)
+            source=i%3
+            if source==0:
+                market.update(row['s'],row['p'],row['T'],event_time_ms=row['E'])
+            elif source==1:
+                market.update_book(row['s'],row['b'],row['B'],row['T'],row['u'],event_time_ms=row['E'])
+            else:
+                market.update_direct_book(row['s'],row['b'],row['B'],row['T'],row['u'],event_time_ms=row['E'])
+        with clock,production_gil(),profile(profile_path):
+            began,cpu=time.perf_counter(),time.process_time()
+            if rate:
+                done,errors=threading.Event(),[]
+                def produce():
+                    try:
+                        for i,raw in enumerate(raws):
+                            if i%32==0:
+                                done.wait(max(0.,began+i/rate-time.perf_counter()))
+                            ingest(i,raw)
+                    except Exception as exc:
+                        errors.append(repr(exc))
+                    finally:
+                        done.set()
+                producer=threading.Thread(target=produce,name='offline-feed-producer')
+                producer.start()
+                try:
+                    while not done.is_set() or not market.events.empty():
+                        try:
+                            event=market.events.get(timeout=.01)
+                        except queue.Empty:
+                            continue
+                        if event is None:
+                            case.trade._drain_network()
+                        else:
+                            market.decide(event,case.trade.on_tick)
+                            delays.append((time.perf_counter_ns()-event.received_ns)/1e6)
+                        market.events.task_done()
+                finally:
+                    producer.join()
+                assert not errors,errors
+            else:
+                for i,raw in enumerate(raws):
+                    ingest(i,raw)
+                    drain()
+            elapsed,cpu=time.perf_counter()-began,time.process_time()-cpu
+        counters={key:sum(feed.counts.get(key,0) for feed in market.quote_feeds)-initial[key] for key in initial}
+        assert counters['received']==frames
+        if not rate:
+            assert not counters['overflow'] and not counters['rejected_backlog']
+        assert len(case.trade.tracked)==16 and len(case.batches)==8
+        delays.sort()
+        return dict(case=scenario,frames=frames,
+            elapsed_s=round(elapsed,4),cpu_s=round(cpu,4),frames_per_second=round(frames/elapsed),
+            counters=counters,pending_legs=16,groups=8,target_rate=rate,
+            receive_to_owner_finished_p99_ms=round(delays[int((len(delays)-1)*.99)],3) if delays else None,
+            queue_peak=market.events.peak)
+    finally:
+        case.doCleanups()
+
+
+def account_case(view_class, reads, history, profile_path=None):
+    with tempfile.TemporaryDirectory() as directory:
+        store=AccountStore(Path(directory))
+        try:
+            store.status(mode='live',ready=True,connected=True)
+            store.export()
+            view=view_class(Path(directory))
+            now=int(time.time()*1000)
+            cid=cfg.ORDER_CLIENT_PREFIX+'_entry_benchmark'
+            payload=json.dumps(dict(symbol='XUSDT',order_id=1,client_order_id=cid,status='NEW',
+                original_quantity=2,executed_quantity=0,updated_at_ms=now))
+            store.db.execute('INSERT INTO orders VALUES (?,?,?)',('XUSDT:1',now,payload))
+            store.db.commit()
+            for i in range(history):
+                view._lite_fills[(f'OLD{i}USDT',str(i+2),f'{cid}_{i}')]=dict()
+            view.lookup_order(symbol='XUSDT',order_id=1,client_order_id=cid)
+            with profile(profile_path):
+                began,cpu=time.perf_counter(),time.process_time()
+                for _ in range(reads):
+                    result=view.lookup_order(symbol='XUSDT',order_id=1,client_order_id=cid)
+                    assert result['clientOrderId']==cid and result['executedQty']==0
+                elapsed,cpu=time.perf_counter()-began,time.process_time()-cpu
+            return dict(case='exact_account',reads=reads,history=history,elapsed_s=round(elapsed,4),
+                cpu_s=round(cpu,4),us_per_read=round(elapsed/reads*1e6,2))
+        finally:
+            store.close()
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--baseline',default='dcd79ec')
+    parser.add_argument('--frames',type=int,default=21000)
+    parser.add_argument('--reads',type=int,default=200)
+    parser.add_argument('--history',type=int,default=5000)
+    parser.add_argument('--repeats',type=int,default=3)
+    parser.add_argument('--rate',type=int,default=0,help='open-loop frames/sec in a separate producer thread')
+    parser.add_argument('--cases',nargs='+',choices=('mixed_pool','owned_hot','broad_near','exact_account'),
+        default=['mixed_pool','owned_hot','broad_near','exact_account'])
+    parser.add_argument('--profile-dir',type=Path)
+    parser.add_argument('--output',type=Path,required=True)
+    args=parser.parse_args()
+    if min(args.frames,args.reads,args.repeats)<1 or args.history<0 or args.rate<0:
+        parser.error('positive work counts required')
+    if args.rate and args.profile_dir:
+        parser.error('profile serial CPU and open-loop pressure separately')
+    if args.profile_dir:
+        args.profile_dir.mkdir(parents=True,exist_ok=True)
+    old_trade=baseline_module('v9711_live.execution._baseline_dual_hot_trade','v9711_live/execution/dual_trade.py',args.baseline)
+    old_market=baseline_module('v9711_live.execution._baseline_dual_hot_market','v9711_live/execution/ws_market.py',args.baseline)
+    old_stream=baseline_module('v9711_live.execution._baseline_dual_hot_stream','v9711_live/execution/stream.py',args.baseline)
+    logging.disable(logging.CRITICAL)
+    rows=[]
+    for iteration in range(args.repeats):
+        versions=[('before',old_trade.DualTrade,old_market.DualMarket,old_stream.AccountStreamView),
+                  ('after',dual_trade.DualTrade,ws_market.DualMarket,stream.AccountStreamView)]
+        if iteration%2:
+            versions.reverse()
+        for label,trade_class,market_class,view_class in versions:
+            for case in args.cases:
+                gc.collect()
+                path=args.profile_dir/f'{label}_{case}_{iteration+1}.prof' if args.profile_dir else None
+                result=(account_case(view_class,args.reads,args.history,path) if case=='exact_account' else
+                        owner_case(trade_class,market_class,args.frames,case,path,args.rate))
+                if label=='after' and args.rate and case!='exact_account':
+                    assert not result['counters']['overflow'] and not result['counters']['rejected_backlog'],result
+                rows.append(dict(version=label,iteration=iteration+1,**result))
+                print(json.dumps(rows[-1]),flush=True)
+    args.output.parent.mkdir(parents=True,exist_ok=True)
+    args.output.write_text(json.dumps(dict(baseline=args.baseline,rows=rows,
+        gil_switch_seconds=.001,
+        scope='offline local CPU: parsed synthetic three-feed JSON, actual dual owner, temporary ledger/SQLite; '
+              'eight resting paired groups; account/signal inputs simulated; no TLS, network or broker latency'),indent=2)+'\n',encoding='utf-8')
+
+
+if __name__=='__main__':
+    main()

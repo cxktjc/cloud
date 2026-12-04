@@ -388,9 +388,17 @@ class AccountStreamView:
                order_id: Any, client_order_id: str = '') -> list[dict[str, Any]]:
         self._refresh_lite_fills(db)
         combined: dict[str, dict[str, Any]] = {}
-        for (fill_symbol, fill_oid, cid), records in self._lite_fills.items():
+        exact_order = order_id not in (None, '', 0, '0')
+        if exact_order and client_order_id:
+            # The common owned-order poll already has both exact identities.
+            # Do not scan every historical strategy fill on each 25ms read.
+            identity = symbol.upper(), _text(order_id), client_order_id
+            cached = ((identity, self._lite_fills.get(identity, {})),)
+        else:
+            cached = self._lite_fills.items()
+        for (fill_symbol, fill_oid, cid), records in cached:
             if (fill_symbol == symbol.upper()
-                    and (order_id in (None, '', 0, '0') or fill_oid == _text(order_id))
+                    and (not exact_order or fill_oid == _text(order_id))
                     and (not client_order_id or cid == client_order_id)):
                 for trade_id, row in records.items():
                     combined[f'{fill_oid}:{trade_id}'] = dict(row)

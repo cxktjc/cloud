@@ -5,7 +5,7 @@ from pathlib import Path
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from tests import test_signal_follow_v2 as fixtures
 from v9711_live import config as cfg
@@ -119,6 +119,31 @@ class DualTradeTests(unittest.TestCase):
         for cid in self.trade.tracked:
             self.assertEqual(self.trade.session_entries.timings.order(cid)[
                 'source_clocks_at_registration']['tick']['reason'],'available')
+
+    def test_empty_position_risk_check_does_not_revalue_resting_orders(self):
+        self.event()
+        with patch.object(self.trade.market,'risk_prices',side_effect=AssertionError('no actual position')):
+            self.trade._enforce_position_cap()
+        self.assertEqual(len(self.trade.tracked),2)
+
+    def test_position_risk_check_only_values_filled_symbols(self):
+        self.publish(symbols=('N0USDT','N1USDT'))
+        self.event('N0USDT')
+        self.event('N1USDT')
+        self.fill('NEW',fraction=.5)
+        with patch.object(self.trade.market,'risk_prices',wraps=self.trade.market.risk_prices) as prices:
+            self.trade._enforce_position_cap()
+        prices.assert_called_once_with({'N0USDT'})
+        self.assertEqual(len(self.trade.positions),1)
+
+    def test_existing_exact_pair_skips_repeated_admission_quote_and_incumbent_valuation(self):
+        self.event()
+        with patch.object(self.trade.market,'admission_quote',side_effect=AssertionError('pair already registered')), \
+             patch.object(self.trade,'_dual_prices',side_effect=AssertionError('pair already registered')):
+            self.assertFalse(self.trade._admit_symbol('N0USDT',None,self.case.now))
+        self.assertEqual(len(self.batches),1)
+        self.fill('NEW')
+        self.assertEqual(len(self.trade.positions),1)
 
     def test_flat_pair_one_quote_pass_keeps_both_in_batch_and_never_uses_single_order(self):
         from v9711_live.execution.submit_errors import EntryQuoteUnavailable
