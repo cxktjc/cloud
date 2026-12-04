@@ -5,8 +5,9 @@ import json
 from pathlib import Path
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import websockets
 from collectors import depth_relay as sender, depth_wire as wire
@@ -142,6 +143,110 @@ async def until(predicate,timeout=3.):
     async with asyncio.timeout(timeout):
         while not predicate():
             await asyncio.sleep(.001)
+
+
+class SenderLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_connection_failures_identify_the_exact_handshake_stage_and_keep_retrying(self):
+        challenge=dict(v=wire.VERSION,nonce='a'*64)
+        for stage in ('TCP_CONNECT','CHALLENGE_READ','AUTH_WRITE','AUTH_ACK_READ','STREAMING'):
+            with self.subTest(stage=stage):
+                publisher=sender.Publisher([['XUSDT']],1)
+                channel,stop=publisher.channels[0],asyncio.Event()
+                reader,writer=Mock(),Mock()
+                writer.drain=AsyncMock(side_effect=TimeoutError() if stage=='AUTH_WRITE' else None)
+                writer.wait_closed=AsyncMock()
+                async def read_forever(_):
+                    await asyncio.Event().wait()
+                reader.read=read_forever
+                controls=[TimeoutError()] if stage=='CHALLENGE_READ' else [challenge,
+                    TimeoutError() if stage=='AUTH_ACK_READ' else dict(ok=True)]
+                async def backoff(_):
+                    stop.set()  # Only end the test after the retry path has been entered.
+                with patch.object(sender.asyncio,'open_connection',new_callable=AsyncMock) as connect, \
+                     patch.object(wire,'tune_socket'), \
+                     patch.object(wire,'read_control',new_callable=AsyncMock,side_effect=controls), \
+                     patch.object(channel,'_send',new_callable=AsyncMock,side_effect=TimeoutError()), \
+                     patch.object(sender.asyncio,'sleep',side_effect=backoff), \
+                     self.assertLogs(sender.LOG,level='WARNING') as logs:
+                    if stage=='TCP_CONNECT':
+                        connect.side_effect=TimeoutError()
+                    else:
+                        connect.return_value=reader,writer
+                    await channel.run('127.0.0.1',18765,SECRET,stop)
+                text='\n'.join(logs.output)
+                self.assertIn('stage='+stage,text)
+                self.assertIn('target=127.0.0.1:18765',text)
+                self.assertIn('error=TimeoutError()',text)
+                self.assertEqual(channel.last_failure_phase,stage)
+                self.assertEqual(channel.counts['disconnects'],1)
+                self.assertIsNone(channel.queue)
+                self.assertIsNone(channel.writer)
+
+    async def run_supervisor(self, *, failure=None):
+        args=SimpleNamespace(symbols_file=None,group_size=50,shards=1,secret_file=None,
+                             target='127.0.0.1',port=18765)
+        loop=asyncio.get_running_loop()
+        callbacks,cleaned={},[]
+        ready=asyncio.Event()
+        real_wait_for=asyncio.wait_for
+        async def fast_monitor(awaitable,timeout):
+            return await real_wait_for(awaitable,.01 if timeout==5. else timeout)
+        async def channel_run(channel,host,port,secret,stop):
+            ready.set()
+            if failure=='cancelled':
+                asyncio.current_task().cancel()
+                await asyncio.sleep(0)
+            if failure=='exception':
+                raise ValueError('offline supervisor failure')
+            await stop.wait()
+        async def collect(symbols,publisher,group,stop,limiter,*,startup_done):
+            startup_done.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned.append(group)
+        with patch.object(sender,'load_symbols',return_value=['XUSDT']), \
+             patch.object(wire,'secret_from_env',return_value=SECRET), \
+             patch.object(loop,'add_signal_handler',side_effect=lambda sig,fn,*a:callbacks.update({sig:(fn,a)})), \
+             patch.object(sender.PushChannel,'run',channel_run), \
+             patch.object(sender,'collect_group',collect), \
+             patch.object(sender.asyncio,'wait_for',side_effect=fast_monitor), \
+             self.assertLogs(sender.LOG,level='INFO') as logs:
+            task=asyncio.create_task(sender.run(args))
+            try:
+                await ready.wait()
+                if failure is None:
+                    await until(lambda:bool(cleaned) or bool(callbacks))
+                    fn,values=callbacks[sender.signal.SIGTERM]
+                    fn(*values)
+                    await real_wait_for(task,1.)
+                else:
+                    expected='cancelled unexpectedly' if failure=='cancelled' else 'failed'
+                    with self.assertRaisesRegex(RuntimeError,'depth-relay-shard-0 '+expected):
+                        await real_wait_for(task,1.)
+            finally:
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+        self.assertEqual(cleaned,[1])
+        return '\n'.join(logs.output)
+
+    async def test_sigterm_explains_shutdown_before_collectors_are_cancelled(self):
+        text=await self.run_supervisor()
+        self.assertIn('stop requested reason=signal:SIGTERM',text)
+        self.assertIn('stopping reason=signal:SIGTERM',text)
+        self.assertIn('stopped reason=signal:SIGTERM',text)
+        self.assertNotIn('fatal error',text)
+
+    async def test_unexpected_worker_exception_is_logged_with_task_and_original_cause(self):
+        text=await self.run_supervisor(failure='exception')
+        self.assertIn('depth-relay-shard-0 failed',text)
+        self.assertIn('offline supervisor failure',text)
+        self.assertIn('stopping reason=unhandled_exception:RuntimeError',text)
+
+    async def test_cancelled_worker_cannot_silently_leave_the_relay_partially_alive(self):
+        text=await self.run_supervisor(failure='cancelled')
+        self.assertIn('depth-relay-shard-0 cancelled unexpectedly',text)
+        self.assertIn('fatal error',text)
 
 
 class SocketTests(unittest.IsolatedAsyncioTestCase):

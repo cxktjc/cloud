@@ -30,6 +30,8 @@ class PushChannel:
         self.queue = None
         self.writer = None
         self.counts = Counter()
+        self.phase = 'OFFLINE'
+        self.last_failure_phase = None
 
     def put(self, row):
         if self.queue is None:
@@ -71,9 +73,15 @@ class PushChannel:
         retry = 1.
         while not stop.is_set():
             writer, sender, disconnected, connected = None, None, None, None
+            started = time.monotonic()
+            self.phase = 'TCP_CONNECT'
             try:
                 reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port, limit=wire.LIMIT), 5.)
                 wire.tune_socket(writer)
+                self.phase = 'CHALLENGE_READ'
+                LOG.info('relay TCP connected target=%s:%s shard=%s local=%s peer=%s',
+                         host, port, self.shard, writer.get_extra_info('sockname'),
+                         writer.get_extra_info('peername'))
                 challenge = await wire.read_control(reader)
                 nonce = challenge.get('nonce')
                 if challenge.get('v') != wire.VERSION or not isinstance(nonce, str) or len(nonce) != 64:
@@ -81,11 +89,14 @@ class PushChannel:
                 hello = dict(v=wire.VERSION, session=self.publisher.session, shard=self.shard,
                     shards=len(self.publisher.channels), groups=wire.fingerprint(self.publisher.groups))
                 proof, key = wire.keys(secret, nonce, hello)
+                self.phase = 'AUTH_WRITE'
                 writer.write(wire.encode(dict(hello=hello, proof=proof))+b'\n')
-                await writer.drain()
+                await asyncio.wait_for(writer.drain(), 5.)
+                self.phase = 'AUTH_ACK_READ'
                 if (await wire.read_control(reader)).get('ok') is not True:
                     raise ValueError('relay authentication/configuration rejected')
                 connected = time.monotonic()
+                self.phase = 'STREAMING'
                 self.writer = writer
                 queue = self.queue = asyncio.Queue(self.queue_size)
                 for group, row in self.publisher.states.items():
@@ -103,10 +114,13 @@ class PushChannel:
                 raise
             except Exception as exc:
                 self.counts['disconnects'] += 1
+                self.last_failure_phase = self.phase
                 if connected is not None and time.monotonic()-connected >= 30:
                     retry = 1.
-                LOG.warning('relay shard=%s disconnected retry=%.1fs error=%s: %s',
-                            self.shard, retry, type(exc).__name__, exc)
+                LOG.warning('relay shard=%s disconnected target=%s:%s stage=%s elapsed_ms=%.3f '
+                            'tcp_connected=%s authenticated=%s retry=%.1fs error=%r',
+                            self.shard, host, port, self.phase, (time.monotonic()-started)*1000,
+                            writer is not None, connected is not None, retry, exc)
             finally:
                 self.queue = self.writer = None
                 pending = [task for task in (sender, disconnected) if task is not None]
@@ -117,8 +131,10 @@ class PushChannel:
                     writer.close()
                     with contextlib.suppress(Exception):
                         await asyncio.wait_for(writer.wait_closed(), 1.)
+            self.phase = 'BACKOFF'
             await asyncio.sleep(retry+random.uniform(0., .25))
             retry = min(retry*2, 30.)
+        self.phase = 'STOPPED'
 
 
 class Publisher:
@@ -202,23 +218,32 @@ async def run(args):
     publisher, stop, limiter = Publisher(groups, args.shards), asyncio.Event(), ConnectLimiter()
     secret = wire.secret_from_env(args.secret_file)
     loop = asyncio.get_running_loop()
+    exit_reason = 'stop_requested'
+    def request_stop(sig):
+        nonlocal exit_reason
+        if not stop.is_set():
+            exit_reason = 'signal:'+signal.Signals(sig).name
+            LOG.info('depth relay stop requested reason=%s', exit_reason)
+            stop.set()
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError, RuntimeError):
-            loop.add_signal_handler(sig, stop.set)
-    tasks = [asyncio.create_task(channel.run(args.target, args.port, secret, stop)) for channel in publisher.channels]
+            loop.add_signal_handler(sig, request_stop, sig)
+    tasks = [asyncio.create_task(channel.run(args.target, args.port, secret, stop),
+                                name=f'depth-relay-shard-{channel.shard}') for channel in publisher.channels]
     async def start_groups():
         for index, group in enumerate(groups, 1):
             if stop.is_set():
                 break
             startup_done = asyncio.Event()
             tasks.append(asyncio.create_task(collect_group(group, publisher, index, stop, limiter,
-                                                          startup_done=startup_done)))
+                                                          startup_done=startup_done),
+                                             name=f'depth5-group-{index}'))
             try:
                 await asyncio.wait_for(startup_done.wait(), 35.)
             except asyncio.TimeoutError:
                 LOG.error('depth5 group=%s startup exceeded 35s; continuing later groups',index)
             await asyncio.sleep(1.)
-    startup = asyncio.create_task(start_groups())
+    startup = asyncio.create_task(start_groups(), name='depth5-startup')
     LOG.info('depth5 relay target=%s:%s symbols=%s upstream_groups=%s shards=%s',
              args.target, args.port, sum(map(len, groups)), len(groups), args.shards)
     try:
@@ -227,21 +252,38 @@ async def run(args):
                 await asyncio.wait_for(stop.wait(), 5.)
             except asyncio.TimeoutError:
                 LOG.info('relay statistics channels=%s', [dict(c.counts, shard=c.shard,
-                    queue=c.queue.qsize() if c.queue else 0, connected=c.queue is not None) for c in publisher.channels])
+                    queue=c.queue.qsize() if c.queue else 0, connected=c.queue is not None,
+                    phase=c.phase, last_failure_phase=c.last_failure_phase) for c in publisher.channels])
+            if stop.is_set():
+                break
             if startup.done():
+                if startup.cancelled():
+                    raise RuntimeError('depth5-startup cancelled unexpectedly')
                 startup.result()
             for task in tasks:
-                if task.done() and not task.cancelled():
+                if task.done():
+                    if task.cancelled():
+                        raise RuntimeError(f'{task.get_name()} cancelled unexpectedly')
+                    if task.exception() is not None:
+                        raise RuntimeError(f'{task.get_name()} failed') from task.exception()
                     task.result()
-                    if not stop.is_set():
-                        raise RuntimeError('depth relay task exited unexpectedly')
+                    raise RuntimeError(f'{task.get_name()} exited unexpectedly')
+    except asyncio.CancelledError:
+        exit_reason = 'main_task_cancelled'
+        raise
+    except BaseException as exc:
+        exit_reason = 'unhandled_exception:'+type(exc).__name__
+        LOG.exception('depth relay fatal error; cancelling collectors')
+        raise
     finally:
+        LOG.info('depth relay stopping reason=%s', exit_reason)
         stop.set()
         startup.cancel()
         await asyncio.gather(startup, return_exceptions=True)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        LOG.info('depth relay stopped reason=%s', exit_reason)
 
 
 def main():
