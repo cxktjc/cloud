@@ -1,5 +1,12 @@
 # v9711 WS-DIRECT v2：dual_final 双挂单
 
+2026-12-04修复relay重连被自己的旧连接阻挡（dual v22，运行标识`20261204-dual-relay-reconnect-v22`）：
+同一session、同一分片的重连通过完整鉴权及分组校验后接替旧连接，撤销旧连接的实时报价资格，
+不等待旧TCP缓冲读完或收到EOF；旧连接清理不会撤销新连接。另一分片、本机bookTicker及tick独立运行。
+反馈`ws_direct.depth_relay`增加`reconnect_handoffs`、`last_reconnect`及逐连接`channels`缓冲/阶段诊断。
+该修复解决重连被拒绝；生产接收积压的消费瓶颈仍需按诊断定位，不能据此承诺行情不迟到。
+验证及上线后检查见[relay重连接替验证](VALIDATION_RELAY_RECONNECT_20261204.md)。
+
 2026-12-04反馈计算继续提速（dual v21，运行标识`20261204-dual-feedback-v21`）：
 准入展示与WS统计共用一轮整池取价，权益及敞口展示共用持仓估值；发单检查仍读取实时行情。
 700币/8组双腿离线反馈对照中，每轮耗时中位数13.51ms降至10.76ms，约减少20%。

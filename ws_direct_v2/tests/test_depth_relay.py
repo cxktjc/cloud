@@ -364,14 +364,132 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.server_task,2.)
         self.assertFalse(self.server.clients)
 
-    async def connect(self,secret=SECRET):
-        reader,writer=await asyncio.open_connection('127.0.0.1',self.server.port,limit=wire.LIMIT)
+    async def connect(self,secret=SECRET,*,session='a'*32,shard=0,server=None,group_hash=None):
+        server=self.server if server is None else server
+        reader,writer=await asyncio.open_connection('127.0.0.1',server.port,limit=wire.LIMIT)
         challenge=await wire.read_control(reader)
-        hello=dict(v=1,session='a'*32,shard=0,shards=1,groups=self.server.group_hash)
+        hello=dict(v=1,session=session,shard=shard,shards=server.shards,
+                   groups=server.group_hash if group_hash is None else group_hash)
         proof,key=wire.keys(secret,challenge['nonce'],hello)
         writer.write(wire.encode(dict(hello=hello,proof=proof))+b'\n')
         await writer.drain()
         return reader,writer,key
+
+    async def test_authenticated_same_session_reconnect_replaces_open_socket_and_fences_old_quotes(self):
+        reader,writer,key=await self.connect()
+        self.assertTrue((await wire.read_control(reader))['ok'])
+        old_task=self.server.active[0]
+        for row in (dict(t='state',g=1,epoch=1,up=True,seq=1),dict(quote(u=99),seq=2)):
+            writer.write(wire.frame(row,key))
+        await writer.drain()
+        await until(lambda:self.server.counts['quotes']==1)
+        old_quote=self.market.book.latest_ingress['XUSDT']
+
+        # Keep the first socket open: recovery must not wait for its buffered EOF.
+        newer,latest,new_key=await self.connect()
+        self.assertTrue((await wire.read_control(newer))['ok'])
+        replacement=self.server.active[0]
+        self.assertIsNot(replacement,old_task)
+        await until(old_task.done)
+        self.assertIs(self.server.active[0],replacement)
+        self.assertFalse(self.market.decide(old_quote,lambda row:self.fail('revoked quote admitted')))
+        self.assertIsNone(self.market.send_quote('XUSDT')['bid0'])
+        self.assertEqual(await asyncio.wait_for(reader.read(1),1.),b'')
+        for row in (dict(t='state',g=1,epoch=1,up=True,seq=1),dict(quote(bid='1.00'),seq=2)):
+            latest.write(wire.frame(row,new_key))
+        await latest.drain()
+        await until(lambda:self.server.counts['quotes']==2)
+        self.assertEqual(self.market.send_quote('XUSDT')['bid0'],1.)
+        self.assertEqual(self.server.counts['reconnect_handoffs'],1)
+        self.assertEqual(self.server.counts['handshake_rejected'],0)
+        metrics=self.server.metrics()
+        self.assertEqual(metrics['active_shards'],[0])
+        self.assertEqual(metrics['channels'][0]['phase'],'waiting_frame')
+        self.assertIsInstance(metrics['channels'][0]['stream_buffer_bytes'],int)
+        self.assertEqual(metrics['last_reconnect']['session'],'a'*32)
+        for sock in (writer,latest):
+            sock.close()
+            await sock.wait_closed()
+        await until(lambda:not self.server.active)
+
+    async def test_untrusted_or_different_session_cannot_replace_authenticated_owner(self):
+        reader,writer,key=await self.connect()
+        self.assertTrue((await wire.read_control(reader))['ok'])
+        owner=self.server.active[0]
+        generations=dict(self.market.book.generation)
+        for args in (dict(session='b'*32),dict(secret=b'wrong-secret-for-offline-tests!!!!!'),
+                     dict(group_hash='incorrect-group-fingerprint')):
+            with self.subTest(args=args):
+                rejected,sock,_=await self.connect(**args)
+                self.assertEqual(await asyncio.wait_for(rejected.read(1),1.),b'')
+                sock.close()
+                await sock.wait_closed()
+                self.assertIs(self.server.active[0],owner)
+                self.assertEqual(self.market.book.generation,generations)
+        self.assertEqual(self.server.counts['handshake_rejected'],3)
+        writer.close()
+        await writer.wait_closed()
+        await until(lambda:not self.server.active)
+        newer,sock,_=await self.connect(session='b'*32)
+        self.assertTrue((await wire.read_control(newer))['ok'])
+        sock.close()
+        await sock.wait_closed()
+
+    async def test_repeated_handoffs_do_not_let_retired_cleanup_remove_new_owner(self):
+        sockets=[]
+        retired=[]
+        for _ in range(4):
+            reader,writer,_=await self.connect()
+            sockets.append(writer)
+            self.assertTrue((await wire.read_control(reader))['ok'])
+            retired.append(self.server.active[0])
+        await until(lambda:all(task.done() for task in retired[:-1]))
+        self.assertIs(self.server.active[0],retired[-1])
+        self.assertEqual(self.server.counts['reconnect_handoffs'],3)
+        self.assertEqual(len(self.server._connections),1)
+        for writer in sockets:
+            writer.close()
+            await writer.wait_closed()
+
+    async def test_handoff_of_one_shard_preserves_other_shard_and_direct_feeds(self):
+        market=DualMarket(['XUSDT']+[f'Z{i:02}USDT' for i in range(50)],
+            Path(self.temp.name)/'two-shards.json',book_source='relay',
+            relay_options=dict(host='127.0.0.1',port=0,secret=SECRET,shards=2))
+        server,stop=market.depth_relay,asyncio.Event()
+        runner=asyncio.create_task(server.run(stop))
+        sockets=[]
+        try:
+            await asyncio.wait_for(server.ready.wait(),1.)
+            for shard in (0,1):
+                reader,writer,key=await self.connect(shard=shard,server=server)
+                sockets.append(writer)
+                self.assertTrue((await wire.read_control(reader))['ok'])
+                writer.write(wire.frame(dict(t='state',g=shard+1,epoch=1,up=True,seq=1),key))
+                await writer.drain()
+            await until(lambda:server.counts['upstream_up']==2)
+            other=server.active[1]
+            other_generation=market.book.generation[2]
+            market.group_connected(1)
+            market.direct_book.group_connected(1)
+            market.update('XUSDT','1.04',int(time.time()*1000))
+            market.update_direct_book('XUSDT','1.02','2',int(time.time()*1000),1)
+            direct_generation=dict(market.direct_book.generation)
+            reader,writer,_=await self.connect(shard=0,server=server)
+            sockets.append(writer)
+            self.assertTrue((await wire.read_control(reader))['ok'])
+            self.assertIs(server.active[1],other)
+            self.assertEqual(market.book.generation[2],other_generation)
+            self.assertEqual(market.direct_book.generation,direct_generation)
+            self.assertEqual(market.send_quote('XUSDT')['tick'],1.04)
+            self.assertEqual(market.send_quote('XUSDT')['bid0'],1.02)
+        finally:
+            for writer in sockets:
+                writer.close()
+                await writer.wait_closed()
+            stop.set()
+            await asyncio.wait_for(runner,2.)
+        self.assertFalse(server.clients)
+        self.assertFalse(server._connections)
 
     async def test_public_ingress_still_requires_exact_peer_and_valid_mac_before_market_changes(self):
         # Simulate the public source address seen after the CVM public-to-private mapping.

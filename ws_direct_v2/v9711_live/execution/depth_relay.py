@@ -34,10 +34,12 @@ class DepthRelayServer:
         self.heartbeat_timeout = heartbeat_timeout
         self.group_hash = wire.fingerprint(market.book.groups)
         self.session, self.active, self.clients = None, {}, set()
+        self._connections = {}
         self.counts, self.timings = Counter(), deque(maxlen=4096)
         self.server = None
         self._last_frame_ns = self._last_accepted_ns = None
         self.last_stale_quote = self.last_disconnect = None
+        self.last_reconnect = None
         self.ready = asyncio.Event()
         self._leases = asyncio.Semaphore(shards+4)
 
@@ -66,6 +68,19 @@ class DepthRelayServer:
         def percentile(column, p):
             ordered = sorted(row[column] for row in values)
             return round(ordered[int((len(ordered)-1)*p)],3) if ordered else None
+        channels = []
+        for shard, task in tuple(self.active.items()):
+            connection = self._connections.get(task)
+            if connection is None:
+                continue
+            reader, writer = connection['reader'], connection['writer']
+            # Diagnostic only: this is asyncio's TCP stream buffer, not kernel Recv-Q.
+            buffer = getattr(reader, '_buffer', None)
+            transport = writer.transport
+            channels.append(dict(shard=shard, peer=connection['peer'],
+                phase=connection['phase'], last_frame_age_ms=elapsed(connection['last_frame_ns']),
+                stream_buffer_bytes=len(buffer) if buffer is not None else None,
+                transport_reading=transport.is_reading()))
         return dict(self.counts, active_shards=sorted(self.active), expected_shards=self.shards,
             bind=f'{self.host}:{self.port}', source='depth5@100ms', max_age_ms=self.max_age_ms,
             allowed_peers=sorted(self.allowed_peers),
@@ -73,6 +88,7 @@ class DepthRelayServer:
             last_frame_age_ms=elapsed(self._last_frame_ns),
             last_accepted_age_ms=elapsed(self._last_accepted_ns),
             last_stale_quote=self.last_stale_quote, last_disconnect=self.last_disconnect,
+            last_reconnect=self.last_reconnect, channels=channels,
             forward_clock_warning=any(row[1] < 0 for row in values),
             event_to_receiver_ms_p50=percentile(0,.5), event_to_receiver_ms_p99=percentile(0,.99),
             forward_ms_p50=percentile(1,.5), forward_ms_p99=percentile(1,.99),
@@ -194,11 +210,29 @@ class DepthRelayServer:
                         or hello.get('groups') != self.group_hash or shard >= self.shards
                         or not isinstance(session,str) or len(session) != 32):
                     raise ValueError('relay version/grouping/session mismatch')
-                if shard in self.active or (self.active and self.session != session):
+                if self.active and self.session != session:
                     raise ValueError('another producer already owns this relay shard/session')
+                previous = self.active.get(shard)
+                old = self._connections.get(previous)
+                connection = dict(reader=reader, writer=writer, peer=peer,
+                                  phase='acknowledging', last_frame_ns=None)
+                # No await until ownership and generation have moved together. A sender
+                # retries with the same session after abandoning its old TCP socket;
+                # waiting for that socket's buffered EOF can otherwise block recovery.
                 self.session, self.active[shard], claimed = session, task, True
+                self._connections[task] = connection
                 groups = self.groups_for(shard)
                 self.invalidate(groups, 'relay connected; waiting for current depth5')
+                if previous is not None:
+                    self.counts['reconnect_handoffs'] += 1
+                    self.last_reconnect = dict(shard=shard, session=session, peer=peer,
+                        old_peer=old['peer'] if old else None, epoch_ms=time.time()*1000,
+                        old_stream_buffer_bytes=len(getattr(old['reader'], '_buffer', b'')) if old else None)
+                    if old is not None:
+                        old['writer'].transport.abort()
+                    previous.cancel()
+                    LOG.info('depth relay reconnect handoff shard=%s session=%s old_peer=%s peer=%s',
+                             shard,session,self.last_reconnect['old_peer'],peer)
                 writer.write(wire.encode(dict(ok=True))+b'\n')
                 await writer.drain()
                 LOG.info('depth relay authenticated peer=%s shard=%s session=%s groups=%s',peer,shard,session,groups)
@@ -214,16 +248,22 @@ class DepthRelayServer:
                             return
                 watchdog = asyncio.create_task(watch())
                 while True:
+                    connection['phase'] = 'waiting_frame'
                     raw = await reader.readline()
                     received_ns, received_us = time.monotonic_ns(), time.time_ns()//1000
+                    if self.active.get(shard) is not task:
+                        return
                     if not raw:
                         raise ConnectionError('relay peer EOF')
+                    connection['phase'] = 'validating_frame'
                     row = wire.unframe(raw,key)
                     current = wire.integer(row.get('seq'),'sequence')
                     if current != sequence+1:
                         raise ValueError('relay sequence gap/replay; old source revoked')
                     sequence, last_wire[0] = current, time.monotonic()
                     self._last_frame_ns = received_ns
+                    connection['last_frame_ns'] = received_ns
+                    connection['phase'] = 'applying_frame'
                     self.apply(row,groups,states,last_u,received_ns,received_us)
                     if sequence % 64 == 0:
                         await asyncio.sleep(0)
@@ -235,9 +275,11 @@ class DepthRelayServer:
                                         epoch_ms=time.time()*1000)
             LOG.warning('depth relay closed peer=%s shard=%s error=%s: %s',peer,shard,type(exc).__name__,exc)
         finally:
-            if claimed:
+            # A superseded socket must not revoke the replacement or its quotes.
+            if claimed and self.active.get(shard) is task:
                 self.invalidate(self.groups_for(shard),'relay disconnected')
                 self.active.pop(shard, None)
+            self._connections.pop(task, None)
             if watchdog is not None:
                 watchdog.cancel()
                 await asyncio.gather(watchdog,return_exceptions=True)
