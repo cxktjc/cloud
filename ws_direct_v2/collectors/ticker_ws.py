@@ -28,7 +28,7 @@ import websockets
 from websockets.exceptions import ConnectionClosed
 
 from . import binance_network
-from .ws_diagnostics import ConnectionDiagnostics, diagnosed_connection
+from .ws_diagnostics import ConnectionDiagnostics, diagnosed_connection, RECEIVE_SLICE_SECONDS
 from v9711_live import config as live_cfg
 
 LOG = logging.getLogger("v9711.ticker_ws")
@@ -265,11 +265,14 @@ async def consume_group(
                 rejected = {}
                 def reject(reason):
                     rejected[reason] = rejected.get(reason, 0) + 1
+                slice_clock = time.perf_counter
+                yield_deadline = slice_clock()+RECEIVE_SLICE_SECONDS
                 while not stop.is_set():
-                    if raw_count and raw_count % 64 == 0:
+                    if raw_count and (raw_count % 64 == 0 or slice_clock() >= yield_deadline):
                         await asyncio.sleep(0)
                         if stop.is_set():
                             break
+                        yield_deadline = slice_clock()+RECEIVE_SLICE_SECONDS
                     now_mono = time.monotonic()
                     if reconnect_before is not None and now_mono - connected_at >= reconnect_before:
                         diagnostic.stage('SCHEDULED_RECONNECT')

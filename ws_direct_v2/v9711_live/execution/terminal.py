@@ -356,8 +356,10 @@ class TradeTerminalView:
                          f'overflow={ws.get("overflow")} p95_us={ws.get("receive_to_decision_us_p95")} '
                          '(decision/dispatch, not exchange ACK; mirror runs after decision) '
                          f'build={(ws.get("runtime") or {}).get("build", "-")}')
-            lines.insert(-1, f'tick/bid0 OR准入: tick有效={ws.get("fresh_symbols", 0)} '
-                         f'bid0有效={ws.get("bid0_symbols", 0)} 任一路有效={ws.get("entry_symbols", 0)}；估值仍用tick。')
+            lines.insert(-1, f'报价缓存: tick可用={ws.get("fresh_symbols", 0)} '
+                         f'bid0可用={ws.get("bid0_symbols", 0)} 任一路可用={ws.get("entry_symbols", 0)}；'
+                         f'这些计数不代表{cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000:g}ms准入通过，'
+                         '准入按逐币复核；估值仍用tick。')
             lines.insert(-1, f'行情负载: 接收={ws.get("receive_per_second", 0):.0f}/s '
                          f'入队={ws.get("enqueue_per_second", 0):.0f}/s '
                          f'决策={ws.get("decide_per_second", 0):.0f}/s 积压={ws.get("queue", 0)} '

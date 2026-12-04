@@ -6,10 +6,12 @@ import contextlib
 import hmac
 import logging
 import os
+import sys
 import time
 import uuid
 
 from collectors import depth_wire as wire
+from collectors.ws_diagnostics import RECEIVE_SLICE_SECONDS
 from .. import config as cfg
 
 LOG = logging.getLogger('v9711.ws_direct.depth_relay')
@@ -60,6 +62,24 @@ class DepthRelayServer:
                 self.market.book.generation[group] += 1
             self.market.book.group_failed(group, reason)
 
+    def receiver_stack(self):
+        """Feedback-side sample only; copy code locations, never frame locals."""
+        receiver = next((thread for thread in self.market._threads
+                         if thread.name == 'direct-market-ws' and thread.ident is not None), None)
+        if receiver is None:
+            return None
+        frame = None
+        try:
+            frame = sys._current_frames().get(receiver.ident)
+            locations = []
+            while frame is not None and len(locations) < 32:
+                locations.append(dict(file=frame.f_code.co_filename,
+                                      function=frame.f_code.co_name, line=frame.f_lineno))
+                frame = frame.f_back
+            return dict(thread_id=receiver.ident, sampled_at_epoch=time.time(), frames=locations)
+        finally:
+            del frame  # Do not retain a live frame or its local object graph.
+
     def metrics(self):
         values = tuple(self.timings)
         now = time.monotonic_ns()
@@ -81,6 +101,8 @@ class DepthRelayServer:
                 phase=connection['phase'], last_frame_age_ms=elapsed(connection['last_frame_ns']),
                 stream_buffer_bytes=len(buffer) if buffer is not None else None,
                 transport_reading=transport.is_reading()))
+        backpressured = any(c['transport_reading'] is False and
+                            (c['stream_buffer_bytes'] or 0) > wire.LIMIT for c in channels)
         return dict(self.counts, active_shards=sorted(self.active), expected_shards=self.shards,
             bind=f'{self.host}:{self.port}', source='depth5@100ms', max_age_ms=self.max_age_ms,
             allowed_peers=sorted(self.allowed_peers),
@@ -89,6 +111,7 @@ class DepthRelayServer:
             last_accepted_age_ms=elapsed(self._last_accepted_ns),
             last_stale_quote=self.last_stale_quote, last_disconnect=self.last_disconnect,
             last_reconnect=self.last_reconnect, channels=channels,
+            receiver_stack=self.receiver_stack() if backpressured else None,
             forward_clock_warning=any(row[1] < 0 for row in values),
             event_to_receiver_ms_p50=percentile(0,.5), event_to_receiver_ms_p99=percentile(0,.99),
             forward_ms_p50=percentile(1,.5), forward_ms_p99=percentile(1,.99),
@@ -247,6 +270,8 @@ class DepthRelayServer:
                             writer.transport.abort()
                             return
                 watchdog = asyncio.create_task(watch())
+                slice_clock = time.perf_counter
+                yield_deadline = slice_clock()+RECEIVE_SLICE_SECONDS
                 while True:
                     connection['phase'] = 'waiting_frame'
                     raw = await reader.readline()
@@ -265,8 +290,9 @@ class DepthRelayServer:
                     connection['last_frame_ns'] = received_ns
                     connection['phase'] = 'applying_frame'
                     self.apply(row,groups,states,last_u,received_ns,received_us)
-                    if sequence % 64 == 0:
+                    if sequence % 64 == 0 or slice_clock() >= yield_deadline:
                         await asyncio.sleep(0)
+                        yield_deadline = slice_clock()+RECEIVE_SLICE_SECONDS
         except asyncio.CancelledError:
             raise
         except Exception as exc:

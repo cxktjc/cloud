@@ -1,0 +1,60 @@
+"""Frozen metric clocks must not acquire the feedback file's publication age."""
+from types import SimpleNamespace
+import threading
+import tempfile
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from collectors.ws_diagnostics import ConnectionDiagnostics
+from scripts.inspect_market_ingress import inspect
+from v9711_live.execution.ws_market import DualMarket
+
+
+class SnapshotClockTests(unittest.TestCase):
+    def test_frame_age_uses_monotonic_snapshot_clock_and_is_independent_of_file_read_time(self):
+        diagnostic=ConnectionDiagnostics('bookTicker',1,'offline',True,1,SimpleNamespace())
+        diagnostic.last_wire_ns=diagnostic.anchor_ns+1_000_000
+        with patch('collectors.ws_diagnostics.time.monotonic_ns',return_value=diagnostic.anchor_ns+8_000_000):
+            connection=diagnostic.snapshot()
+        self.assertEqual(connection['last_wire_age_ms'],7.)
+        feedback=dict(updated_at_epoch=100.,ws_direct=dict(connections=[connection],
+            depth_relay=dict(channels=[dict(stream_buffer_bytes=223747,transport_reading=False)])))
+        first,second=inspect(feedback,102.8),inspect(feedback,105.8)
+        self.assertEqual(first['feedback_age_ms'],2800.)
+        self.assertEqual(second['feedback_age_ms'],5800.)
+        self.assertEqual(first['ws_connections'],second['ws_connections'])
+        self.assertEqual(first['ws_connections'][0]['last_wire_age_ms'],7.)
+        self.assertEqual(first['relay_channels'][0]['stream_buffer_bytes'],223747)
+        self.assertIsNone(first['ws_connections'][0]['pending_frames'])
+
+    def test_old_feedback_without_snapshot_clock_does_not_guess_live_frame_age(self):
+        feedback=dict(entry_diagnostics=dict(ws_direct=dict(connections=[dict(last_wire_received=1.)])))
+        row=inspect(feedback,100.)
+        self.assertIsNone(row['feedback_age_ms'])
+        self.assertIsNone(row['ws_connections'][0]['last_wire_age_ms'])
+
+    def test_receiver_stack_captures_blocked_thread_code_locations_without_locals(self):
+        entered,release=threading.Event(),threading.Event()
+        def blocked_ingress_for_test():
+            entered.set()
+            release.wait(2.)
+        thread=threading.Thread(name='direct-market-ws',target=blocked_ingress_for_test)
+        with tempfile.TemporaryDirectory() as directory:
+            market=DualMarket(['XUSDT'],Path(directory)/'unused.json',book_source='relay',
+                relay_options=dict(host='127.0.0.1',port=0,secret=b'offline-snapshot-secret-32-bytes!!',shards=1))
+            market._threads.append(thread)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(1.))
+                snapshot=market.depth_relay.receiver_stack()
+                self.assertEqual(snapshot['thread_id'],thread.ident)
+                self.assertIn('blocked_ingress_for_test',{r['function'] for r in snapshot['frames']})
+                self.assertTrue(all(set(row)=={'file','function','line'} for row in snapshot['frames']))
+                with patch.object(market.depth_relay,'receiver_stack') as capture:
+                    market.depth_relay.metrics()  # No backpressure: no stack work.
+                    capture.assert_not_called()
+            finally:
+                release.set()
+                thread.join(2.)
+            self.assertFalse(thread.is_alive())

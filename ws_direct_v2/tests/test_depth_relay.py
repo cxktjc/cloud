@@ -412,6 +412,38 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
             await sock.wait_closed()
         await until(lambda:not self.server.active)
 
+    async def test_buffered_relay_burst_yields_by_time_without_skipping_frames(self):
+        reader,writer,key=await self.connect()
+        self.assertTrue((await wire.read_control(reader))['ok'])
+        seen,scheduled_at=[],[]
+        clock=[time.monotonic()]
+        original=self.server.apply
+        def apply(row,*args):
+            result=original(row,*args)
+            seen.append(row['seq'])
+            clock[0]+=.002
+            if len(seen)==1:
+                asyncio.get_running_loop().call_soon(lambda:scheduled_at.append(len(seen)))
+            return result
+        fake_time=SimpleNamespace(time=time.time,time_ns=time.time_ns,
+            monotonic=lambda:clock[0],perf_counter=lambda:clock[0],monotonic_ns=time.monotonic_ns)
+        rows=[dict(t='state',g=1,epoch=1,up=True,seq=1)]+[
+            dict(quote(u=i,bid='1.00' if i%2 else '1.02'),seq=i+1) for i in range(1,129)]
+        with patch('v9711_live.execution.depth_relay.time',fake_time), \
+             patch.object(self.server,'apply',side_effect=apply):
+            writer.write(b''.join(wire.frame(row,key) for row in rows))
+            await writer.drain()
+            await until(lambda:len(seen)==len(rows))
+        self.assertEqual(seen,list(range(1,130)))
+        self.assertEqual(scheduled_at,[1])
+        self.assertEqual(self.server.counts['quotes'],128)
+        prices=[]
+        while not self.market.events.empty():
+            self.market.decide(self.market.events.get_nowait(),lambda row:prices.append(float(row.price)))
+        self.assertEqual(prices,[1. if i%2 else 1.02 for i in range(1,129)])
+        writer.close()
+        await writer.wait_closed()
+
     async def test_untrusted_or_different_session_cannot_replace_authenticated_owner(self):
         reader,writer,key=await self.connect()
         self.assertTrue((await wire.read_control(reader))['ok'])

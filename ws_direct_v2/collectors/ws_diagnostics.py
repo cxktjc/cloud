@@ -12,6 +12,8 @@ from contextlib import asynccontextmanager
 from websockets.exceptions import ConnectionClosed
 
 LOG = logging.getLogger('v9711.ticker_ws')
+# Cooperative scheduling only; retain every frame and the existing 64-frame cap.
+RECEIVE_SLICE_SECONDS = .001
 
 
 def classify_exception(exc, phase):
@@ -103,6 +105,9 @@ class ConnectionDiagnostics:
         return self.epoch+(self.last_valid_ns-self.anchor_ns)/1e9 if self.last_valid_ns is not None else None
 
     def snapshot(self):
+        sampled_ns = time.monotonic_ns()
+        def age_ms(stamp):
+            return round(max(0,sampled_ns-stamp)/1e6,3) if stamp is not None else None
         latency = getattr(self.socket, 'latency', None)
         latency = latency*1000 if isinstance(latency, (int, float)) and math.isfinite(latency) else None
         state = vars(self.state)
@@ -132,6 +137,8 @@ class ConnectionDiagnostics:
             raw_messages=self.raw_count, valid_messages=self.valid_count, subscription_ack=self.acked,
             first_raw_ms=self.first_raw_ms, first_valid_ms=self.first_valid_ms,
             last_wire_received=self.last_wire_epoch, last_valid_quote=self.last_valid_epoch,
+            sampled_at_epoch=self.epoch+(sampled_ns-self.anchor_ns)/1e9,
+            last_wire_age_ms=age_ms(self.last_wire_ns), last_valid_age_ms=age_ms(self.last_valid_ns),
             last_decided_quote=decided, ping_rtt_ms=latency, loop_lag_ms=loop,
             local_overloads=self.overloads, tls_version=self.tls,
             receive_clock_stage='application_recv_return',
