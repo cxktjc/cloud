@@ -4,7 +4,9 @@
 提取bid0/ask0并通过两条带MAC鉴权的持久TCP推送到 `10.7.0.16:18765`。
 公网可用 `--target 43.128.252.22`；交易机仍bind本机 `10.7.0.16`，
 设置 `V9711_DEPTH_RELAY_ALLOWED_PEERS=43.165.186.215` 仅接收该行情机，保留密钥及逐帧MAC验证。
-Trade设置 `V9711_BOOK_SOURCE=relay` 后直接使用该买一行情，继续本机aggTrade；默认仍为原直连模式。
+Trade设置 `V9711_BOOK_SOURCE=relay` 后同时使用转发depth5、本机bookTicker及本机aggTrade；默认仍为原直连模式。
+两路盘口分别记录报价/代次/错误，选有效来源中交易所时间较新的买一；relay断线不禁用本机行情。
+合法但超过150ms的单条转发报价只跳过并计数，不断开分片、不刷新旧报价有效期。
 两机启动命令、只读验证、价格时效及压力测试见[depth5转发说明](VALIDATION_DEPTH_RELAY_20261204.md)。
 
 一次性只清空Trade本地仓位（交易所仓位保留）：停止Trade后运行

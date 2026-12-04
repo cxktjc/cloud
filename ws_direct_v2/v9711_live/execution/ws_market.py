@@ -95,8 +95,8 @@ class QuoteHistory:
         if limit > 0:
             ring = ring[-limit:]
         return [dict(source=t.source, price=t.price, quantity=t.quantity, trade_qty=t.trade_qty,
-                     bid=t.price if t.source == 'bid0' else None,
-                     bid_quantity=t.quantity if t.source == 'bid0' else None,
+                     bid=t.price if t.source != 'tick' else None,
+                     bid_quantity=t.quantity if t.source != 'tick' else None,
                      ask=t.ask, ask_quantity=t.ask_quantity, event_time_ms=t.event_ms,
                      exchange_time_ms=t.exchange_ms, receive_time_epoch_ms=t.received_epoch_ms,
                      receive_time_monotonic_ns=t.received_ns, receive_seq=t.receive_seq,
@@ -213,7 +213,8 @@ class DirectMarket:
                 if recovered and since is not None and now-since >= RECOVERED_ERROR_HIDE_SECONDS:
                     continue  # Retire panel history only; the full log remains on disk.
                 retained.append(row)
-                visible.append(dict(row, source='depth' if self.source == 'bid0' else 'tick',
+                visible.append(dict(row, source=getattr(self, 'error_source',
+                                    'depth' if self.source == 'bid0' else self.source),
                                     recovered=recovered))
             self.error_history[:] = retained
             return visible
@@ -590,6 +591,8 @@ class DirectMarket:
             self._ws_loop_lag_ms = max(samples)*1000
             if hasattr(self, 'book'):
                 self.book._ws_loop_lag_ms = self._ws_loop_lag_ms
+            if getattr(self, 'direct_book', None) is not None:
+                self.direct_book._ws_loop_lag_ms = self._ws_loop_lag_ms
             if self.request_activity is not None:
                 self.request_activity.observe_loop_lag(lag)
 
@@ -655,14 +658,33 @@ class DualMarket(DirectMarket):
         if self.book_source not in ('direct', 'relay'):
             raise ValueError('V9711_BOOK_SOURCE must be direct or relay')
         self.depth_relay = None
+        self.direct_book = None
         if self.book_source == 'relay':
             from .depth_relay import DepthRelayServer
             self.depth_relay = (DepthRelayServer(self, **relay_options) if relay_options is not None
                                 else DepthRelayServer.configured(self))
             self.book.relay_max_age_seconds = self.depth_relay.max_age_ms/1000
+            self.book.error_source = 'relay'
+            self.direct_book = DirectMarket(symbols, output, group_size=book_group_size,
+                                            source='bookTicker', dedupe_unchanged=True, **kwargs)
+            self.direct_book.events = self.events
+            self.direct_book.root_market = self
+            self.events.refresh_quotes['bookTicker'] = self.direct_book.quote_tick
+            self.direct_book.update_book = self.update_direct_book
+        self.book_feeds = (self.book,) if self.direct_book is None else (self.book, self.direct_book)
+        self.quote_feeds = (self, *self.book_feeds)
+        self._direct_book_ids = {}
+
+    def feed_for(self, source):
+        if source == 'bookTicker' and self.direct_book is not None:
+            return self.direct_book
+        return self.book if source == 'bid0' else self
 
     def diagnostics_bar_load(self):
-        ticks, bids = self.bar_volume(), self.book.bar_volume()
+        ticks, bids = self.bar_volume(), {}
+        for feed in self.book_feeds:
+            for bar, count in feed.bar_volume().items():
+                bids[bar] = bids.get(bar, 0)+count
         return {bar: dict(tick_received=ticks.get(bar, 0), depth_received=bids.get(bar, 0))
                 for bar in ticks.keys() | bids.keys()}
 
@@ -670,16 +692,16 @@ class DualMarket(DirectMarket):
         """Require evidence newer than the ingress view that rejected a send."""
         if watermarks is None:
             watermarks = {}
-            for source, feed in (('tick', self), ('bid0', self.book)):
+            for feed in self.quote_feeds:
                 with feed._lock:
                     latest = feed.latest_ingress.get(symbol)
-                    watermarks[source] = latest.receive_seq if latest else 0
+                    watermarks[feed.source] = latest.receive_seq if latest else 0
         previous = self._entry_reject_cutoffs.get(symbol, {})
         self._entry_reject_cutoffs[symbol] = {
             source: max(previous.get(source, 0), int(watermarks.get(source) or 0))
-            for source in ('tick', 'bid0')}
-        self._entry_recheck_symbols.add(symbol)
-        self.book._entry_recheck_symbols.add(symbol)
+            for source in (feed.source for feed in self.quote_feeds)}
+        for feed in self.quote_feeds:
+            feed._entry_recheck_symbols.add(symbol)
 
     def _post_rejection_price(self, feed, symbol, price, cutoff):
         if price is not None:
@@ -691,23 +713,32 @@ class DualMarket(DirectMarket):
 
     def update_book(self, symbol, bid, quantity, stamp, update_id, *, event_time_ms=None,
                     ask=None, ask_quantity=None, relay_timing=None):
+        return self._update_book(self.book, self._book_ids, symbol, bid, quantity, stamp, update_id,
+            event_time_ms=event_time_ms, ask=ask, ask_quantity=ask_quantity, relay_timing=relay_timing)
+
+    def update_direct_book(self, symbol, bid, quantity, stamp, update_id, **kwargs):
+        return self._update_book(self.direct_book, self._direct_book_ids,
+                                 symbol, bid, quantity, stamp, update_id, **kwargs)
+
+    def _update_book(self, feed, ids, symbol, bid, quantity, stamp, update_id, *, event_time_ms=None,
+                     ask=None, ask_quantity=None, relay_timing=None):
         try:
             bid, quantity, update_id = float(bid), float(quantity), int(update_id)
         except (ValueError, TypeError, OverflowError):
             return False
-        if symbol not in self.book.group_for or update_id <= 0 or not all(math.isfinite(v) for v in (bid, quantity)):
+        if symbol not in feed.group_for or update_id <= 0 or not all(math.isfinite(v) for v in (bid, quantity)):
             return False
-        group = self.book.group_for[symbol]
-        key = (self.book.generation[group], update_id)
-        old = self._book_ids.get(symbol)
+        group = feed.group_for[symbol]
+        key = (feed.generation[group], update_id)
+        old = ids.get(symbol)
         if old and key[0] == old[0] and key[1] <= old[1]:
             return False
         valid = bid > 0 and quantity > 0
-        accepted = self.book.update(symbol, str(bid), stamp, valid=valid,
+        accepted = feed.update(symbol, str(bid), stamp, valid=valid,
                                     quantity=str(quantity), event_time_ms=event_time_ms or stamp,
                                     ask=ask, ask_quantity=ask_quantity, relay_timing=relay_timing)
         if accepted:
-            self._book_ids[symbol] = key
+            ids[symbol] = key
         return accepted
 
     @staticmethod
@@ -741,7 +772,36 @@ class DualMarket(DirectMarket):
     def healthy(self):
         clock = self._quote_clock()
         return any(self._quote(feed, symbol, clock=clock) is not None
-                   for symbol in self.symbols for feed in (self, self.book))
+                   for symbol in self.symbols for feed in self.quote_feeds)
+
+    def _book_evidence(self, symbol, clock, *, mode='owner', event=None, watermarks=None):
+        """Select the newest valid book across independently fenced sources.
+
+        A lower, older relay bid cannot override a newer bookTicker rebound.
+        Each source retains its own update IDs, generations and retry watermark.
+        """
+        best_price, best_tick, expired = None, None, False
+        cutoffs = self._entry_reject_cutoffs.get(symbol, {})
+        for feed in self.book_feeds:
+            if mode == 'admission':
+                price, tick, old = self._admission_evidence(
+                    feed, symbol, cutoffs.get(feed.source, 0), clock, event)
+                expired = expired or old
+            else:
+                with feed._lock:
+                    tick = (feed.latest_ingress.get(symbol) if mode == 'send' else
+                            feed.quote_tick(symbol, feed.processed.get(symbol)))
+                    if watermarks is not None:
+                        watermarks[feed.source] = tick.receive_seq if tick else 0
+                    price = self._locked_quote_price(feed, tick, clock)
+                    if tick is not None and (mode == 'send' and
+                            (clock[2]-tick.received_ns)/1e9 > cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS
+                            or mode == 'owner' and tick.receive_seq <= cutoffs.get(feed.source, 0)):
+                        price = None
+            if price is not None and (best_tick is None or
+                    (tick.exchange_ms, tick.received_ns) > (best_tick.exchange_ms, best_tick.received_ns)):
+                best_price, best_tick = price, tick
+        return best_price, best_tick, expired
 
     def order_allowed(self, symbol):
         return self.entry_price(symbol) is not None
@@ -749,11 +809,10 @@ class DualMarket(DirectMarket):
     def entry_price(self, symbol):
         clock = self._quote_clock()
         tick = self._quote(self, symbol, clock=clock)
-        bid = self._quote(self.book, symbol, clock=clock)
+        bid, _, _ = self._book_evidence(symbol, clock)
         cutoffs = self._entry_reject_cutoffs.get(symbol)
         if cutoffs:
             tick = self._post_rejection_price(self, symbol, tick, cutoffs['tick'])
-            bid = self._post_rejection_price(self.book, symbol, bid, cutoffs['bid0'])
         return bid if tick is None else tick if bid is None else min(tick, bid)
 
     def prices(self, symbols=None):
@@ -768,14 +827,13 @@ class DualMarket(DirectMarket):
         ticks, bids, entries = {}, {}, {}
         for symbol in self.symbols if symbols is None else symbols:
             tick = self._quote(self, symbol, clock=clock)
-            bid = self._quote(self.book, symbol, clock=clock)
+            bid, _, _ = self._book_evidence(symbol, clock)
             if tick is not None:
                 ticks[symbol] = tick
             entry_tick = tick
             cutoffs = self._entry_reject_cutoffs.get(symbol)
             if cutoffs:
                 entry_tick = self._post_rejection_price(self, symbol, tick, cutoffs['tick'])
-                bid = self._post_rejection_price(self.book, symbol, bid, cutoffs['bid0'])
             if bid is not None:
                 bids[symbol] = bid
             if admissions is not None and symbol in admissions:
@@ -791,16 +849,13 @@ class DualMarket(DirectMarket):
     def entry_quote(self, symbol):
         clock = self._quote_clock()
         tick = self._quote(self, symbol, clock=clock)
-        bid = self._quote(self.book, symbol, clock=clock)
+        bid, book_tick, _ = self._book_evidence(symbol, clock)
         cutoffs = self._entry_reject_cutoffs.get(symbol)
         if cutoffs:
             tick = self._post_rejection_price(self, symbol, tick, cutoffs['tick'])
-            bid = self._post_rejection_price(self.book, symbol, bid, cutoffs['bid0'])
         candidates = [(price, source) for price, source in ((tick, 'tick'), (bid, 'bid0')) if price is not None]
         selected, source = min(candidates, default=(None, None))
-        with self.book._lock:
-            book_tick = self.book.quote_tick(symbol, self.book.processed.get(symbol))
-            quantity = float(book_tick.quantity or 0) if book_tick and bid is not None else None
+        quantity = float(book_tick.quantity or 0) if book_tick is not None else None
         return dict(tick=tick, bid0=bid, selected=selected, source=source,
                     bid_quantity=quantity)
 
@@ -812,19 +867,19 @@ class DualMarket(DirectMarket):
         at send, including time spent registering the exact durable intent.
         """
         clock = self._quote_clock()
-        prices, quantity, watermarks = {}, None, {}
-        for source, feed in (('tick', self), ('bid0', self.book)):
-            with feed._lock:
-                latest = feed.latest_ingress.get(symbol)
-                watermarks[source] = latest.receive_seq if latest else 0
-                price = self._locked_quote_price(feed, latest, clock)
-                if latest is not None and (clock[2]-latest.received_ns)/1e9 > cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS:
-                    price = None
-                prices[source] = price
-                if source == 'bid0' and price is not None:
-                    quantity = float(latest.quantity or 0)
+        watermarks = {}
+        with self._lock:
+            latest = self.latest_ingress.get(symbol)
+            watermarks['tick'] = latest.receive_seq if latest else 0
+            tick = self._locked_quote_price(self, latest, clock)
+            if latest is not None and (clock[2]-latest.received_ns)/1e9 > cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS:
+                tick = None
+        bid, book_tick, _ = self._book_evidence(symbol, clock, mode='send', watermarks=watermarks)
+        prices = dict(tick=tick, bid0=bid)
+        quantity = float(book_tick.quantity or 0) if book_tick is not None else None
         selected, source = min(((p, s) for s, p in prices.items() if p is not None), default=(None, None))
         return dict(prices, selected=selected, source=source, bid_quantity=quantity,
+                    bid_origin=('depth5_relay' if book_tick.relay_timing else 'bookTicker') if book_tick else None,
                     observed_watermarks=watermarks)
 
     def _admission_evidence(self, feed, symbol, cutoff, clock, event):
@@ -847,7 +902,7 @@ class DualMarket(DirectMarket):
         clock = self._quote_clock()
         cutoffs = self._entry_reject_cutoffs.get(symbol, {})
         tick, _, _ = self._admission_evidence(self, symbol, cutoffs.get('tick', 0), clock, event)
-        bid, _, _ = self._admission_evidence(self.book, symbol, cutoffs.get('bid0', 0), clock, event)
+        bid, _, _ = self._book_evidence(symbol, clock, mode='admission', event=event)
         return bid if tick is None else tick if bid is None else min(tick, bid)
 
     def admission_quote(self, symbol, *, clock=None, event=None):
@@ -856,7 +911,7 @@ class DualMarket(DirectMarket):
             clock = self._quote_clock()
         cutoffs = self._entry_reject_cutoffs.get(symbol, {})
         tick_price, trade, trade_expired = self._admission_evidence(self, symbol, cutoffs.get('tick', 0), clock, event)
-        bid_price, bid, bid_expired = self._admission_evidence(self.book, symbol, cutoffs.get('bid0', 0), clock, event)
+        bid_price, bid, bid_expired = self._book_evidence(symbol, clock, mode='admission', event=event)
         if bid_price is not None and (tick_price is None or bid_price < tick_price
                 or bid_price == tick_price and bid.received_ns >= trade.received_ns):
             selected, source, tick = bid_price, 'bid0', bid
@@ -867,6 +922,8 @@ class DualMarket(DirectMarket):
         timing = (dict(quote_source='depth' if source == 'bid0' else 'tick',
                        exchange_time_ms=tick.exchange_ms, received_epoch_ms=tick.received_epoch_ms,
                        _received_ns=tick.received_ns) if tick is not None else {})
+        if tick is not None and source == 'bid0':
+            timing['quote_origin'] = 'bookTicker'
         if tick is not None and tick.relay_timing is not None:
             timing.update(quote_origin='depth5_relay', relay_origin_received_ms=tick.relay_timing[0],
                           relay_sent_ms=tick.relay_timing[1], relay_received_ms=tick.relay_timing[2],
@@ -882,7 +939,8 @@ class DualMarket(DirectMarket):
         else:
             reason = 'quote_stale_or_disconnected_both_sources'
         result = dict(tick=tick_price, bid0=bid_price, selected=selected, source=source, timing=timing,
-                      missing_reason=reason)
+                      missing_reason=reason,
+                      bid_origin=('depth5_relay' if bid.relay_timing else 'bookTicker') if bid else None)
         if bid is not None and bid_price is not None and bid.relay_timing is not None:
             result['relay_evidence'] = dict(group=bid.group, generation=bid.generation,
                 received_ns=bid.received_ns, source_age_us=bid.relay_timing[3])
@@ -903,18 +961,19 @@ class DualMarket(DirectMarket):
                     <= getattr(self.book,'relay_max_age_seconds',cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS))
 
     def entry_prices(self, symbols=None):
-        if symbols is None or not hasattr(symbols, '__len__') or len(symbols) > 16:
+        if (self.direct_book is not None or symbols is None
+                or not hasattr(symbols, '__len__') or len(symbols) > 16):
             return self.price_maps(symbols)[2]
         # Dual positions and pending groups can reference more than eight
         # symbols. Take each feed lock once, never nest them; rejection
         # watermarks and prices refer to the very same tick.
         clock, entries = self._quote_clock(), {}
-        for feed in (self, self.book):
+        for feed in self.quote_feeds:
             with feed._lock:
                 for symbol in symbols:
                     tick = feed.quote_tick(symbol, feed.processed.get(symbol))
                     cutoffs = self._entry_reject_cutoffs.get(symbol)
-                    if tick is None or (cutoffs and tick.receive_seq <= cutoffs[feed.source]):
+                    if tick is None or (cutoffs and tick.receive_seq <= cutoffs.get(feed.source, 0)):
                         continue
                     value = self._locked_quote_price(feed, tick, clock)
                     if value is not None and (symbol not in entries or value < entries[symbol]):
@@ -924,7 +983,15 @@ class DualMarket(DirectMarket):
     def risk_prices(self, symbols=None):
         symbols = self.symbols if symbols is None else symbols
         clock, prices = self._quote_clock(), {}
-        for feed in (self, self.book):
+        if self.direct_book is not None:
+            for symbol in symbols:
+                tick = self._quote(self, symbol, clock=clock)
+                bid, _, _ = self._book_evidence(symbol, clock, mode='risk')
+                value = bid if tick is None else tick if bid is None else min(tick, bid)
+                if value is not None:
+                    prices[symbol] = value
+            return prices
+        for feed in self.quote_feeds:
             with feed._lock:
                 for symbol in symbols:
                     tick = feed.quote_tick(symbol, feed.processed.get(symbol))
@@ -934,12 +1001,12 @@ class DualMarket(DirectMarket):
         return prices
 
     def entry_timing(self, symbol, source):
-        feed = self.book if source == 'bid0' else self
+        feed = self.feed_for(source)
         with feed._lock:
             tick = feed.quote_tick(symbol, feed.processed.get(symbol))
             if tick is None or self._quote(feed, symbol, tick) is None:
                 return {}
-            return dict(quote_source='depth' if source == 'bid0' else 'tick',
+            return dict(quote_source='tick' if source == 'tick' else 'depth',
                         exchange_time_ms=tick.exchange_ms, received_epoch_ms=tick.received_epoch_ms,
                         _received_ns=tick.received_ns)
 
@@ -948,7 +1015,7 @@ class DualMarket(DirectMarket):
             return 'quote_ready'
         if symbol in self._entry_reject_cutoffs:
             return 'quote_waiting_fresh_after_send_rejection'
-        if symbol not in self.processed and symbol not in self.book.processed:
+        if all(symbol not in feed.processed for feed in self.quote_feeds):
             return 'quote_waiting_first_tick'
         return 'quote_stale_or_disconnected_both_sources'
 
@@ -965,52 +1032,87 @@ class DualMarket(DirectMarket):
         return result
 
     def decide(self, tick, callback):
-        if tick is not None and tick.source == 'bid0':
-            return self.book.decide(tick, callback)
+        if tick is not None and tick.source != 'tick':
+            return self.feed_for(tick.source).decide(tick, callback)
         return super().decide(tick, callback)
 
     def metrics(self):
         ticks, bids, entries = self.price_maps()
         result = super().metrics(fresh_prices=ticks, decision_percentiles=False)
-        values = sorted(self.latencies_us + self.book.latencies_us)
+        values = sorted(self.latencies_us + [v for feed in self.book_feeds for v in feed.latencies_us])
         for suffix, fraction in (('p50', .5), ('p95', .95), ('p99', .99)):
             result['receive_to_decision_us_'+suffix] = values[int((len(values)-1)*fraction)] if values else None
         result['receive_to_decision_us_max'] = values[-1] if values else None
-        book_metrics = self.book.metrics(fresh_prices=bids, decision_percentiles=False)
-        for key in ('received', 'decided', 'rejected_old', 'rejected_backlog', 'overflow',
-                    'enqueued', 'unchanged', 'overload_discarded', 'screened_far'):
-            result[key] += book_metrics[key]
-        result['queue_peak'] = max(self.queue_peak, self.book.queue_peak, self.events.peak)
+        books = [feed.metrics(fresh_prices=bids, decision_percentiles=False) for feed in self.book_feeds]
+        for book_metrics in books:
+            for key in ('received', 'decided', 'rejected_old', 'rejected_backlog', 'overflow',
+                        'enqueued', 'unchanged', 'overload_discarded', 'screened_far',
+                        'receive_per_second', 'decide_per_second', 'enqueue_per_second', 'unchanged_per_second',
+                        'expired_per_second', 'old_per_second', 'discarded_per_second',
+                        'screened_replayed', 'screened_far_per_second'):
+                result[key] += book_metrics[key]
+            result['connections'] += book_metrics.get('connections', [])
+        result['queue_peak'] = max(self.queue_peak, *(feed.queue_peak for feed in self.book_feeds), self.events.peak)
         result['compacted_far'] = self.events.compacted_far
-        for key in ('receive_per_second', 'decide_per_second', 'enqueue_per_second', 'unchanged_per_second',
-                    'expired_per_second', 'old_per_second', 'discarded_per_second'):
-            result[key] += book_metrics[key]
         result.update(bid0_symbols=len(bids), entry_symbols=len(entries),
-                      screened_replayed=result['screened_replayed']+book_metrics['screened_replayed'],
-                      screened_far_per_second=result['screened_far_per_second']+book_metrics['screened_far_per_second'],
-                      book_received=self.book.counts['received'], book_decided=self.book.counts['decided'],
-                      book_rejected_backlog=self.book.counts['rejected_backlog'],
-                      book_overflow=self.book.counts['overflow'])
+                      book_received=sum(feed.counts['received'] for feed in self.book_feeds),
+                      book_decided=sum(feed.counts['decided'] for feed in self.book_feeds),
+                      book_rejected_backlog=sum(feed.counts['rejected_backlog'] for feed in self.book_feeds),
+                      book_overflow=sum(feed.counts['overflow'] for feed in self.book_feeds))
         with self._lock:
             result['tick_errors'] = dict(self.errors)
         with self.book._lock:
             result['depth_errors'] = dict(self.book.errors)
         result['proxy'] = 'disabled/direct'
-        result['connections'] += book_metrics.get('connections', [])
         result['depth_source'] = 'depth5_relay' if self.depth_relay is not None else 'bookTicker'
         result['depth_endpoint'] = (f'tcp://{self.depth_relay.host}:{self.depth_relay.port}'
                                     if self.depth_relay is not None else ticker_ws.BOOK_SUBSCRIBE_WS_BASE)
         if self.depth_relay is not None:
             result['depth_relay'] = self.depth_relay.metrics()
-        result['recent_errors'] = sorted(self.recent_errors()+self.book.recent_errors(),
+            result['depth_relay'].update(book_received=self.book.counts['received'],
+                                         book_decided=self.book.counts['decided'])
+        if self.direct_book is not None:
+            feed = self.direct_book
+            clock = self._quote_clock()
+            with feed._lock:
+                result['bookTicker_errors'] = dict(feed.errors)
+            result['bookTicker'] = dict(received=feed.counts['received'], decided=feed.counts['decided'],
+                fresh_symbols=sum(self._admission_evidence(feed,s,0,clock,None)[0] is not None for s in self.symbols),
+                endpoint=ticker_ws.BOOK_SUBSCRIBE_WS_BASE)
+        result['recent_errors'] = sorted(self.recent_errors()+[r for feed in self.book_feeds for r in feed.recent_errors()],
                                          key=lambda row: row['last_epoch'], reverse=True)[:5]
-        result['socket_failures'] = dict(tick=self.socket_failures, depth=self.book.socket_failures)
+        result['socket_failures'] = dict(tick=self.socket_failures,
+                                        depth=sum(feed.socket_failures for feed in self.book_feeds))
         return result
 
     async def _receive(self):
         if self.depth_relay is not None:
-            await self._receive_feeds(((self, 'aggTrade', ticker_ws.MARKET_SUBSCRIBE_WS_BASE, True),),
-                                      auxiliary=(self.depth_relay.run,))
+            # Launch aggTrade first so a slow direct book handshake cannot hold
+            # up valuation; the relay listener starts independently of both.
+            await self._receive_feeds(((self, 'aggTrade', ticker_ws.MARKET_SUBSCRIBE_WS_BASE, True),
+                (self.direct_book, 'bookTicker', ticker_ws.BOOK_SUBSCRIBE_WS_BASE, True)),
+                auxiliary=(self._run_depth_relay,))
             return
         await self._receive_feeds(((self.book, 'bookTicker', ticker_ws.BOOK_SUBSCRIBE_WS_BASE, True),
                                    (self, 'aggTrade', ticker_ws.MARKET_SUBSCRIBE_WS_BASE, True)))
+
+    async def _run_depth_relay(self, stop):
+        retry = 1.
+        while not stop.is_set():
+            try:
+                await self.depth_relay.run(stop)
+                if not stop.is_set():
+                    raise RuntimeError('depth relay listener exited unexpectedly')
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.depth_relay.counts['listener_failures'] += 1
+                self.depth_relay.last_disconnect = dict(shard=None, error=f'{type(exc).__name__}: {exc}',
+                                                        epoch_ms=time.time()*1000)
+                self.depth_relay.invalidate(tuple(self.book.generation), 'relay listener unavailable: '+str(exc))
+                LOG.exception('depth relay listener stopped; direct bookTicker/aggTrade remain active; retry=%ss', retry)
+                try:
+                    await asyncio.wait_for(stop.wait(), retry)
+                except TimeoutError:
+                    pass
+                retry = min(retry*2, 30.)

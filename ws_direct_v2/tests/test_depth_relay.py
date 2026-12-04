@@ -156,13 +156,67 @@ class ReceiverTests(unittest.TestCase):
         self.assertGreater(self.market.book.latest_ingress['XUSDT'].generation,first.generation)
         self.assertEqual(self.market.book.generation[2],untouched)
 
-    def test_stale_future_wrong_group_and_bad_numeric_quotes_fail_closed(self):
-        bad=[quote(age_ms=250),dict(quote(),r=time.time_ns()//1000+1000000),
-             dict(quote(),s='YUSDT'),dict(quote(),b='nan'),dict(quote(),epoch=2)]
+    def test_future_wrong_group_and_bad_numeric_quotes_fail_closed_even_when_old(self):
+        bad=[dict(quote(),r=time.time_ns()//1000+1000000),dict(quote(),s='YUSDT'),
+             dict(quote(),b='nan'),dict(quote(age_ms=250),b='nan'),dict(quote(),epoch=2)]
         for row in bad:
             with self.subTest(row=row),self.assertRaises((ValueError,TimeoutError)):
                 self.apply(row)
         self.assertNotIn('XUSDT',self.market.book.latest_ingress)
+
+    def test_expired_snapshot_cannot_refresh_authority_or_force_a_group_disconnect(self):
+        self.apply(quote(age_ms=110))
+        self.drain()
+        original=self.market.book.latest_ingress['XUSDT']
+        generations=dict(self.market.book.generation)
+        self.apply(quote(age_ms=250,u=2))
+        self.assertIs(self.market.book.latest_ingress['XUSDT'],original)
+        self.assertEqual(self.market.book.generation,generations)
+        self.assertEqual(self.receiver.counts['stale_rejected'],1)
+        self.assertEqual(self.receiver.last_stale_quote['symbol'],'XUSDT')
+        self.assertEqual(self.last_u['XUSDT'],(1,2))
+        self.assertTrue(self.market.events.empty())
+        self.apply(quote(u=2))  # Replaying the expired update id must not renew it.
+        self.assertIs(self.market.book.latest_ingress['XUSDT'],original)
+        clock=self.market._quote_clock()
+        later=(clock[0]+.06,clock[1]+.06,clock[2]+60_000_000)
+        with patch.object(self.market,'_quote_clock',return_value=later):
+            self.assertIsNone(self.market.send_quote('XUSDT')['bid0'])
+            self.assertIsNone(self.market.admission_quote('XUSDT')['selected'])
+        self.apply(quote(u=3))
+        self.drain()
+        self.assertEqual(self.market.send_quote('XUSDT')['bid0'],1.01)
+        self.assertEqual(self.receiver.counts['quotes'],2)
+
+    def test_expired_symbol_does_not_revoke_other_symbols_on_the_same_shard(self):
+        market=DualMarket(['XUSDT','YUSDT'],Path(self.temp.name)/'other.json')
+        receiver=DepthRelayServer(market,host='127.0.0.1',secret=SECRET,shards=1)
+        states,last_u={},{}
+        def apply(row):
+            receiver.apply(row,(1,),states,last_u,time.monotonic_ns(),time.time_ns()//1000)
+        apply(dict(t='state',g=1,epoch=1,up=True))
+        apply(quote('YUSDT'))
+        before=dict(market.book.generation)
+        apply(quote(age_ms=250))
+        apply(quote('YUSDT',bid='1.02',u=2))
+        while not market.events.empty():
+            market.decide(market.events.get_nowait(),lambda row:None)
+        self.assertEqual(market.book.generation,before)
+        self.assertNotIn('XUSDT',market.book.latest_ingress)
+        self.assertEqual(market.admission_quote('YUSDT')['selected'],1.02)
+        self.assertEqual(receiver.counts['stale_rejected'],1)
+        self.assertEqual(receiver.counts['quotes'],2)
+
+    def test_negative_forward_estimate_is_exposed_as_a_clock_warning_without_clamping(self):
+        now=time.time_ns()//1000
+        row=dict(quote(),x=now+1000)
+        self.receiver.apply(row,(1,),self.states,self.last_u,time.monotonic_ns(),now)
+        metrics=self.receiver.metrics()
+        self.assertEqual(metrics['forward_ms_p50'],-1.)
+        self.assertTrue(metrics['forward_clock_warning'])
+        self.assertEqual(metrics['negative_forward_delay'],1)
+        self.assertIsNotNone(metrics['last_accepted_age_ms'])
+        self.assertFalse(metrics['listening'])  # apply() alone has not bound any socket.
 
     def test_public_listener_or_missing_secret_is_refused(self):
         with self.assertRaises(ValueError):
@@ -389,6 +443,33 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.market.book.generation,original)
         self.assertFalse(self.server.active)
 
+    async def test_expired_frame_keeps_authenticated_socket_open_and_next_fresh_quote_reaches_owner(self):
+        reader,writer,key=await self.connect()
+        self.assertTrue((await wire.read_control(reader))['ok'])
+        for row in (dict(t='state',g=1,epoch=1,up=True,seq=1),dict(quote(bid='1.02'),seq=2)):
+            writer.write(wire.frame(row,key))
+        await writer.drain()
+        await until(lambda:self.server.counts['quotes']==1)
+        generations=dict(self.market.book.generation)
+        for row in (dict(quote(u=2,age_ms=250,bid='0.5'),seq=3),dict(quote(u=3,bid='1.00'),seq=4)):
+            writer.write(wire.frame(row,key))
+        await writer.drain()
+        await until(lambda:self.server.counts['quotes']==2)
+        metrics=self.server.metrics()
+        self.assertEqual(metrics['active_shards'],[0])
+        self.assertTrue(metrics['listening'])
+        self.assertEqual(metrics.get('disconnects',0),0)
+        self.assertEqual(metrics['stale_rejected'],1)
+        self.assertEqual(self.market.book.generation,generations)
+        rows=[]
+        while not self.market.events.empty():
+            self.market.decide(self.market.events.get_nowait(),lambda row:rows.append(row.price))
+        self.assertEqual(rows,['1.02','1.0'])
+        self.assertEqual(self.market.send_quote('XUSDT')['bid0'],1.)
+        writer.close()
+        await writer.wait_closed()
+        await until(lambda:not self.server.active)
+
     async def test_signed_sequence_gap_revokes_queued_quotes_and_tick_remains_usable(self):
         reader,writer,key=await self.connect()
         self.assertTrue((await wire.read_control(reader))['ok'])
@@ -410,12 +491,14 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
             self.market.decide(self.market.events.get_nowait(),lambda row:None)
         self.assertEqual(self.market.send_quote('XUSDT')['selected'],1.04)
 
-    async def test_relay_mode_launches_aggtrade_and_listener_without_local_bookticker(self):
+    async def test_relay_mode_launches_independent_aggtrade_bookticker_and_listener(self):
         with patch.object(self.market,'_receive_feeds',new_callable=AsyncMock) as receive:
             await self.market._receive()
         feeds=receive.call_args.args[0]
-        self.assertEqual([row[1] for row in feeds],['aggTrade'])
-        self.assertEqual(receive.call_args.kwargs['auxiliary'],(self.server.run,))
+        self.assertEqual([row[1] for row in feeds],['aggTrade','bookTicker'])
+        self.assertIs(feeds[1][0],self.market.direct_book)
+        self.assertEqual(feeds[1][2],'wss://fstream.binance.com/public/ws')
+        self.assertEqual(receive.call_args.kwargs['auxiliary'],(self.market._run_depth_relay,))
 
     async def test_sender_overflow_aborts_instead_of_silent_crossing_loss(self):
         publisher=sender.Publisher(self.market.book.groups,1,queue_size=1)
@@ -428,12 +511,135 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(channel.queue)
         await until(lambda:not self.server.active)
 
-    async def test_listener_bind_failure_propagates_after_upstream_startup_finishes(self):
+    async def test_listener_bind_failure_retries_without_stopping_direct_bookticker_or_tick(self):
         other=DualMarket(['XUSDT'],Path(self.temp.name)/'unused2.json',book_source='relay',
             relay_options=dict(host='127.0.0.1',port=self.server.port,secret=SECRET,shards=1))
-        with patch.object(other,'_launch_receivers',new_callable=AsyncMock):
-            with self.assertRaises(OSError):
-                await asyncio.wait_for(other._receive(),1.)
+        async def launch(feeds,tasks):
+            other.group_connected(1)
+            other.direct_book.group_connected(1)
+            other.update('XUSDT','1.04',int(time.time()*1000))
+            other.update_direct_book('XUSDT','1.01','2',int(time.time()*1000),1)
+        with patch.object(other,'_launch_receivers',side_effect=launch):
+            task=asyncio.create_task(other._receive())
+            try:
+                await until(lambda:other.depth_relay.counts['listener_failures']>0)
+                self.assertFalse(task.done())
+                self.assertNotIn(-1,other.errors)
+                self.assertFalse(other.depth_relay.metrics()['listening'])
+                self.assertEqual(other.send_quote('XUSDT')['bid0'],1.01)
+                self.assertEqual(other.send_quote('XUSDT')['tick'],1.04)
+            finally:
+                other._async_stop.set()
+                await task
+
+
+class HybridBookTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.market=DualMarket(['XUSDT'],Path(self.temp.name)/'unused.json',book_source='relay',
+            relay_options=dict(host='127.0.0.1',port=0,secret=SECRET,shards=1))
+        self.receiver=self.market.depth_relay
+        self.states,self.last_u={},{}
+        self.apply(dict(t='state',g=1,epoch=1,up=True))
+        self.market.direct_book.group_connected(1)
+
+    def apply(self,row):
+        self.receiver.apply(row,(1,),self.states,self.last_u,time.monotonic_ns(),time.time_ns()//1000)
+
+    def direct(self,bid='1.02',u=1,age_ms=0):
+        self.market.update_direct_book('XUSDT',bid,'2',int(time.time()*1000)-age_ms,u)
+
+    def drain(self):
+        rows=[]
+        while not self.market.events.empty():
+            self.market.decide(self.market.events.get_nowait(),lambda row:rows.append(row))
+        return rows
+
+    def test_relay_disconnect_does_not_revoke_direct_book_or_tick(self):
+        self.market.group_connected(1)
+        self.market.update('XUSDT','1.04',int(time.time()*1000))
+        self.apply(quote())
+        self.direct()
+        direct_generation=dict(self.market.direct_book.generation)
+        self.receiver.invalidate((1,),'relay disconnected')
+        rows=self.drain()
+        self.assertEqual({r.source for r in rows},{'tick','bookTicker'})
+        self.assertEqual(self.market.direct_book.generation,direct_generation)
+        self.assertEqual(self.market.admission_quote('XUSDT')['bid0'],1.02)
+        self.assertEqual(self.market.send_quote('XUSDT')['bid_origin'],'bookTicker')
+        self.assertEqual(self.market.prices(),{'XUSDT':1.04})
+        self.assertTrue(self.market.healthy())
+        metrics=self.market.metrics()
+        self.assertEqual(metrics['recent_errors'][0]['source'],'relay')
+        self.assertFalse(metrics['bookTicker_errors'])
+
+    def test_direct_failure_does_not_revoke_relay_and_relay_recovers_without_direct(self):
+        self.direct()
+        self.apply(quote())
+        self.market.direct_book.group_failed(1,'local book EOF')
+        self.drain()
+        self.assertEqual(self.market.send_quote('XUSDT')['bid0'],1.01)
+        self.assertEqual(self.market.admission_quote('XUSDT')['timing']['quote_origin'],'depth5_relay')
+        self.assertTrue(self.market.healthy())
+        self.receiver.invalidate((1,),'relay EOF')
+        self.assertIsNone(self.market.send_quote('XUSDT')['bid0'])
+        self.apply(dict(t='state',g=1,epoch=2,up=True))
+        self.apply(quote(epoch=2))
+        self.drain()
+        self.assertEqual(self.market.send_quote('XUSDT')['bid0'],1.01)
+
+    def test_newest_exchange_quote_wins_over_lower_older_quote_arriving_later(self):
+        self.direct(bid='1.03',age_ms=5)
+        self.apply(quote(bid='1.00',age_ms=50))
+        self.drain()
+        for result in (self.market.admission_quote('XUSDT'),self.market.send_quote('XUSDT')):
+            self.assertEqual(result['bid0'],1.03)
+            self.assertEqual(result['bid_origin'],'bookTicker')
+        self.assertEqual(self.market.entry_prices(),{'XUSDT':1.03})
+        self.assertEqual(self.market.entry_prices(['XUSDT']),{'XUSDT':1.03})
+        self.assertEqual(self.market.risk_prices(),{'XUSDT':1.03})
+        self.assertNotIn('relay_evidence',self.market.admission_quote('XUSDT'))
+
+    def test_newer_relay_can_replace_direct_without_update_id_collision(self):
+        self.direct(bid='1.03',u=999,age_ms=50)
+        self.apply(quote(bid='1.01',u=1))
+        self.drain()
+        self.assertEqual(self.market.send_quote('XUSDT')['bid_origin'],'depth5_relay')
+        self.assertEqual(self.market.admission_quote('XUSDT')['bid0'],1.01)
+
+    def test_expired_sources_cannot_be_revived_by_fallback(self):
+        self.direct()
+        self.apply(quote())
+        self.drain()
+        clock=self.market._quote_clock()
+        later=(clock[0]+.2,clock[1]+.2,clock[2]+200_000_000)
+        with patch.object(self.market,'_quote_clock',return_value=later):
+            self.assertIsNone(self.market.admission_quote('XUSDT')['selected'])
+            self.assertIsNone(self.market.send_quote('XUSDT')['selected'])
+
+    def test_rejected_views_wait_for_new_data_independently_on_each_source(self):
+        self.direct()
+        self.apply(quote())
+        self.drain()
+        self.market.reject_entry_quotes('XUSDT',self.market.send_quote('XUSDT')['observed_watermarks'])
+        self.assertIsNone(self.market.admission_quote('XUSDT')['selected'])
+        self.direct(u=2)  # Same price, fresh source update must wake retry.
+        self.drain()
+        self.assertEqual(self.market.admission_quote('XUSDT')['bid0'],1.02)
+        self.assertNotIn('relay_evidence',self.market.admission_quote('XUSDT'))
+
+    def test_ingress_screening_replays_both_book_sources_when_a_template_changes(self):
+        self.drain()
+        queue=self.market.events
+        queue.enable_ingress_screening()
+        queue.set_policy({'XUSDT':dict(limit_price=1.)},set())
+        self.direct(bid='1.024')
+        self.apply(quote(bid='1.025'))
+        self.assertTrue(queue.empty())
+        queue.set_policy({'XUSDT':dict(limit_price=1.02)},set())
+        self.assertEqual({r.source for r in self.drain()},{'bid0','bookTicker'})
+        self.assertEqual(queue.replayed['bookTicker'],1)
 
 
 class TradeIntegrationTests(unittest.TestCase):
@@ -486,6 +692,30 @@ class TradeIntegrationTests(unittest.TestCase):
         self.forward(harness)
         self.assertFalse(harness.batches)
         self.assertTrue(harness.trade.ledger.state['dual_entry_outcomes'])
+
+    def test_relay_disconnect_can_use_fresh_direct_book_at_send_under_the_original_pair_ceiling(self):
+        harness=self.harness()
+        old=harness.trade.market
+        market=DualMarket(old.symbols,old.output,book_source='relay',
+            relay_options=dict(host='127.0.0.1',port=0,secret=SECRET,shards=1))
+        harness.trade.market=market
+        market.group_connected(1)
+        market.update('N0USDT','1.06',int(harness.case.now*1000))
+        receiver=self.forward(harness)
+        self.assertEqual(len(harness.batches),1)
+        cid,row=next(iter(harness.trade.tracked.items()))
+        receiver.invalidate((market.book.group_for['N0USDT'],),'test relay EOF')
+        group=market.direct_book.group_for['N0USDT']
+        market.direct_book.group_connected(group)
+        market.update_direct_book('N0USDT','1.001','2',int(harness.case.now*1000),1)
+        result=harness.trade._entry_quote_send_snapshot('N0USDT',cid,row['limit_price'])
+        self.assertEqual(result['entry_send_check'],'source_failover_passed')
+        self.assertEqual(result['entry_bid_origin'],'bookTicker')
+        self.assertEqual(result['entry_qualified_by'],'depth')
+        market.update_direct_book('N0USDT','1.06','2',int(harness.case.now*1000),2)
+        from v9711_live.execution.submit_errors import EntryQuoteUnavailable
+        with self.assertRaises(EntryQuoteUnavailable):
+            harness.trade._entry_quote_send_snapshot('N0USDT',cid,row['limit_price'])
 
 
 if __name__=='__main__':

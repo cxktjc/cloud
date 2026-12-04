@@ -94,6 +94,8 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
                                     source_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12])
         super().__init__(**kwargs)
         self.market.request_activity = self.market.book.request_activity = self.client.request_activity
+        if self.market.direct_book is not None:
+            self.market.direct_book.request_activity = self.client.request_activity
         self._desired_path_display = str(cfg.DESIRED_FILE.resolve())
         self.client.entry_account_guard = self._account_send_allowed
         self.client.entry_quote_guard = self._entry_quote_send_allowed
@@ -197,11 +199,22 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
         if following or gap is not None and at_most(gap, SEND_RECHECK_GAP):
             evidence = detail.get('entry_relay_evidence')
             if evidence and not self.market.relay_evidence_valid(evidence):
-                self.session_entries.timings.quote_check(cid, dict(entry_send_check='relay_evidence_expired'))
-                raise EntryQuoteUnavailable('relay admission expired or upstream generation revoked before send')
-            result = {key: detail[key] for key in QUOTE_FIELDS if key in detail}
-            result.update(entry_quote_policy='admission_frozen',
-                          entry_send_check='follow_skipped' if following else 'near_skipped')
+                # The old relay evidence cannot authorize a send. A separate
+                # fresh live source may still qualify under the same ceiling.
+                live_quote = self.market.send_quote(symbol)
+                result = qualify_quote(live_quote, limit,
+                    gate.get('entry_gap_limits', {}).get(cid, detail.get('entry_gap_ceiling')),
+                    following=following)
+                result.update(entry_quote_policy='source_failover_rechecked',
+                    entry_send_check='source_failover_passed' if result['entry_qualified_by'] != 'none' else 'relay_evidence_expired')
+                if result['entry_qualified_by'] == 'none':
+                    self.session_entries.timings.quote_check(cid, result)
+                    raise EntryQuoteUnavailable('relay admission expired and no fresh source qualifies before send',
+                        quote_watermarks=live_quote.get('observed_watermarks'))
+            else:
+                result = {key: detail[key] for key in QUOTE_FIELDS if key in detail}
+                result.update(entry_quote_policy='admission_frozen',
+                              entry_send_check='follow_skipped' if following else 'near_skipped')
         else:
             # Far entries recheck latest ingress only at send, after durability
             # and socket readiness; near entries perform no secondary WS read.
@@ -683,7 +696,7 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
 
     def on_tick(self, tick):
         started = self._quote_mark = time.perf_counter_ns()
-        feed = self.market.book if tick.source == 'bid0' else self.market
+        feed = self.market.feed_for(tick.source)
         dequeued = getattr(feed, '_dequeued_context', None)
         dequeued_ns, dequeued_ms = ((dequeued[1], dequeued[2]) if dequeued and dequeued[0] is tick
                                    else (time.monotonic_ns(), time.time()*1000))
@@ -723,7 +736,7 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
             excluded.add(candidate.symbol)
             def accept(event):
                 self._admission_events[event.symbol] = event
-                feed = self.market.book if event.source == 'bid0' else self.market
+                feed = self.market.feed_for(event.source)
                 _, stamp_ns, stamp_ms = feed._dequeued_context
                 self._batch_event_contexts[event.symbol] = dict(
                     event_received_epoch_ms=event.received_epoch_ms, _event_received_ns=event.received_ns,

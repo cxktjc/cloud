@@ -486,17 +486,30 @@ class TradeTerminalView:
             lines.insert(-1, f'depth {depth_transport}: endpoint={ws.get("depth_endpoint", "-")} proxy={ws.get("proxy", "-")}')
             if ws.get('depth_source') == 'depth5_relay':
                 relay = ws.get('depth_relay', {})
-                lines.insert(-1, f'depth5内网转发: 分片={relay.get("active_shards", [])} '
+                lines.insert(-1, f'depth5转发: 监听={int(bool(relay.get("listening")))} '
+                    f'分片={relay.get("active_shards", [])} '
+                    f'接收/已处理={relay.get("book_received", 0)}/{relay.get("book_decided", 0)} '
+                    f'最近有效接收距今={relay.get("last_accepted_age_ms", "-")}ms '
+                    f'过期跳过={relay.get("stale_rejected", 0)}')
+                lines.insert(-1,
                     f'有效入场报价年龄上限={relay.get("max_age_ms", "-")}ms '
                     f'转发P99={relay.get("forward_ms_p99", "-")}ms '
                     f'接收处理P99={relay.get("receiver_processing_us_p99", "-")}us '
-                    f'过期拒绝={relay.get("stale_rejected", 0)}')
-            for source in ('tick', 'depth'):
+                    f'跨机时钟={"有负延迟样本，需核对时钟" if relay.get("forward_clock_warning") else "未见负延迟样本"}')
+            if ws.get('bookTicker') is not None:
+                book = ws['bookTicker']
+                lines.insert(-1, f'本机bookTicker独立订阅: 接收/已处理={book.get("received", 0)}/{book.get("decided", 0)} '
+                    f'有效币对={book.get("fresh_symbols", 0)} endpoint={book.get("endpoint", "-")}；'
+                    '盘口取有效来源中较新报价，relay断线不禁用本路或tick。')
+            for source in ('tick', 'depth', 'bookTicker'):
                 for group, error in list((ws.get(source+'_errors') or {}).items())[:3]:
-                    lines.insert(-1, f'  {source} group={group} error={error}')
+                    label = 'relay' if source == 'depth' and ws.get('depth_relay') is not None else source
+                    lines.insert(-1, f'  {label} group={group} error={error}')
             recent = ws.get('recent_errors') or []
             if recent:
                 block = ['WS 最近报错（UTC，恢复后连续正常 10 分钟隐藏；相同错误合并计数）:']
+                if ws.get('depth_relay') is not None:
+                    block.append('  按来源独立记录：relay为转发TCP；其故障不代表bookTicker/aggTrade断线。')
                 for row in recent[:5]:
                     status = '已恢复' if row.get('recovered') else '未恢复'
                     block.append(f'  {iso(row["last_epoch"]*1000)} {row["source"]} group={row["group"]} '

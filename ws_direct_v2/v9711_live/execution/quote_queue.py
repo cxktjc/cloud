@@ -111,7 +111,7 @@ class QuoteQueue(queue.Queue):
                 item = refresh(item.symbol, item)
             self._put(item)
             self.unfinished_tasks += 1
-            self.replayed[item.source] += 1
+            self.replayed[item.source] = self.replayed.get(item.source, 0) + 1
             self.not_empty.notify()
 
     def depth_hint(self):
@@ -306,7 +306,7 @@ class QuoteQueue(queue.Queue):
                         if self._near(item) or item.symbol in self._watched}
                 else:
                     for symbol in changed_watch & watched:
-                        for key in ((symbol, 'tick'), (symbol, 'bid0')):
+                        for key in ((symbol, source) for source in {'tick', 'bid0', *self.refresh_quotes}):
                             if key in self._screened:
                                 self._rescreen[key] = self._screened[key]
                 self._replay_screened()
@@ -326,7 +326,7 @@ class QuoteQueue(queue.Queue):
             self._compact()
 
             if self._screen_ingress and active:
-                for key in ((symbol, 'tick'), (symbol, 'bid0')):
+                for key in ((symbol, source) for source in {'tick', 'bid0', *self.refresh_quotes}):
                     if key in self._screened:
                         self._rescreen[key] = self._screened[key]
                 self._replay_screened()

@@ -36,6 +36,8 @@ class DepthRelayServer:
         self.session, self.active, self.clients = None, {}, set()
         self.counts, self.timings = Counter(), deque(maxlen=4096)
         self.server = None
+        self._last_frame_ns = self._last_accepted_ns = None
+        self.last_stale_quote = self.last_disconnect = None
         self.ready = asyncio.Event()
         self._leases = asyncio.Semaphore(shards+4)
 
@@ -58,12 +60,20 @@ class DepthRelayServer:
 
     def metrics(self):
         values = tuple(self.timings)
+        now = time.monotonic_ns()
+        def elapsed(stamp):
+            return round(max(0,now-stamp)/1e6,3) if stamp is not None else None
         def percentile(column, p):
             ordered = sorted(row[column] for row in values)
             return round(ordered[int((len(ordered)-1)*p)],3) if ordered else None
         return dict(self.counts, active_shards=sorted(self.active), expected_shards=self.shards,
             bind=f'{self.host}:{self.port}', source='depth5@100ms', max_age_ms=self.max_age_ms,
             allowed_peers=sorted(self.allowed_peers),
+            listening=bool(self.server is not None and self.server.is_serving()),
+            last_frame_age_ms=elapsed(self._last_frame_ns),
+            last_accepted_age_ms=elapsed(self._last_accepted_ns),
+            last_stale_quote=self.last_stale_quote, last_disconnect=self.last_disconnect,
+            forward_clock_warning=any(row[1] < 0 for row in values),
             event_to_receiver_ms_p50=percentile(0,.5), event_to_receiver_ms_p99=percentile(0,.99),
             forward_ms_p50=percentile(1,.5), forward_ms_p99=percentile(1,.99),
             receiver_processing_us_p99=percentile(2,.99))
@@ -107,13 +117,19 @@ class DepthRelayServer:
                 or origin > sent+20000):
             self.counts['clock_rejected'] += 1
             raise ValueError('relay clock offset/invalid time order exceeds 20ms')
-        age_us = max(0, received_us-min(event*1000, transaction*1000, origin))
-        if age_us > self.max_age_ms*1000:
-            self.counts['stale_rejected'] += 1
-            raise TimeoutError(f'relay total quote age {age_us/1000:.3f}ms exceeds {self.max_age_ms:.3f}ms')
         bid, quantity, ask, aqty = (wire.number(row.get(k)) for k in ('b','B','a','A'))
         if bid > 0 and ask > 0 and bid >= ask:
             raise ValueError('crossed relay book')
+        age_us = max(0, received_us-min(event*1000, transaction*1000, origin))
+        if age_us > self.max_age_ms*1000:
+            self.counts['stale_rejected'] += 1
+            self.last_stale_quote = dict(symbol=symbol, age_ms=round(age_us/1000,3),
+                                         received_epoch_ms=received_us/1000)
+            # A valid, ordered but expired snapshot grants no price authority.
+            # Consume its update id without refreshing any quote or cancelling
+            # other symbols on this shard. The next fresh frame may qualify.
+            last_u[symbol] = epoch, update_id
+            return
         if ask <= 0 or aqty <= 0:
             quantity = 0.
         # Keep the real B receive clock for honest queue/processing measurements.
@@ -129,6 +145,8 @@ class DepthRelayServer:
         last_u[symbol] = epoch, update_id
         self.counts['quotes'] += 1
         self.counts['accepted'] += int(accepted)
+        if accepted:
+            self._last_accepted_ns = received_ns
         if received_us < sent:
             self.counts['negative_forward_delay'] += 1
         self.timings.append((age_us/1000, (received_us-sent)/1000,
@@ -190,6 +208,7 @@ class DepthRelayServer:
                     if current != sequence+1:
                         raise ValueError('relay sequence gap/replay; old source revoked')
                     sequence, last_wire[0] = current, time.monotonic()
+                    self._last_frame_ns = received_ns
                     self.apply(row,groups,states,last_u,received_ns,received_us)
                     if sequence % 64 == 0:
                         await asyncio.sleep(0)
@@ -197,6 +216,8 @@ class DepthRelayServer:
             raise
         except Exception as exc:
             self.counts['disconnects' if claimed else 'handshake_rejected'] += 1
+            self.last_disconnect = dict(peer=peer, shard=shard, error=f'{type(exc).__name__}: {exc}',
+                                        epoch_ms=time.time()*1000)
             LOG.warning('depth relay closed peer=%s shard=%s error=%s: %s',peer,shard,type(exc).__name__,exc)
         finally:
             if claimed:
