@@ -1,8 +1,8 @@
-# depth5@100ms → 腾讯云内网 → Trade v2
+# depth5@100ms → 腾讯云内网/公网TCP → Trade v2
 
 新增可选行情源；本次没有部署、启动生产Trade、改账本或执行真实订单。
 采集服务器A主动向当前交易服务器B `10.7.0.16:18765/TCP` 推送。
-B只在指定的内网IP监听，不绑定公网或0.0.0.0。
+B在本机内网IP监听；公网模式通过腾讯云公网IP映射接入同一监听，来源IP必须显式允许。
 
 ## 文件和处理链路
 
@@ -16,7 +16,63 @@ B只在指定的内网IP监听，不绑定公网或0.0.0.0。
 订阅使用官方public入口；采用前五档快照，不把增量depth变更项误认成买一，也不构建全量订单簿。
 [官方Partial Book Depth接口](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public#partial-book-depth-streams)。
 
-## 准备
+## 公网测试：行情机43.165.186.215 → 交易机43.128.252.22
+
+两机先在仓库根目录执行 `git pull --ff-only`，使用完全相同的币池及共享密钥文件。
+公网IP经NAT映射到本机内网地址；本交易机已经确认可监听 `10.7.0.16`，继续使用它作为bind。
+公网目标 `43.128.252.22` 只填在采集端 `--target`，无需给网卡添加公网IP或修改系统路由。
+[腾讯云公网服务说明](https://cloud.tencent.com.cn/document/product/213/5224)。
+
+交易机安全组入站允许来源 `43.165.186.215/32` 的TCP18765；若行情机出站受限，允许目标
+`43.128.252.22/32` 的TCP18765。允许规则应先于匹配的拒绝规则生效。
+[腾讯云安全组说明](https://cloud.tencent.com/document/product/213/112610)。
+当前传输是未加密TCP，逐帧HMAC验证完整性和来源密钥；不把MAC鉴权称为TLS加密。
+若两边密钥文件尚未同步，先通过公网SSH复制A现有文件到B：
+`scp /opt/v9711-live/depth-relay.key root@43.128.252.22:/opt/v9711-live/depth-relay.key`。
+
+交易机B先启动只读接收端（不与relay模式Trade同时占用端口）：
+
+```bash
+cd /opt/v9711-live/cloud/ws_direct_v2
+/opt/v9711-live/cloud/.venv/bin/python -B -u -m scripts.probe_depth_relay \
+  --bind 10.7.0.16 --port 18765 --seconds 600 \
+  --allow-peer 43.165.186.215 \
+  --secret-file /opt/v9711-live/depth-relay.key
+```
+
+行情机A测试公网连通后，启动采集转发：
+
+```bash
+nc -vz -w 3 43.128.252.22 18765
+
+cd /opt/v9711-live/cloud/ws_direct_v2
+/opt/v9711-live/cloud/.venv/bin/python -B -u -m collectors.depth_relay \
+  --target 43.128.252.22 --port 18765 --group-size 50 --shards 2 \
+  --secret-file /opt/v9711-live/depth-relay.key
+```
+
+成功时A出现两条 `relay connected`，B的 `active_shards` 是 `[0,1]`，`quotes`/`book_received`持续增加。
+`nc`只验证TCP连通，短连接未发送HELLO会产生一条接收端拒绝日志，不代表正式鉴权失败。
+
+探针结束后，B启动Trade前设置：
+
+```bash
+export V9711_BOOK_SOURCE=relay
+export V9711_DEPTH_RELAY_BIND=10.7.0.16
+export V9711_DEPTH_RELAY_PORT=18765
+export V9711_DEPTH_RELAY_SHARDS=2
+export V9711_DEPTH_RELAY_ALLOWED_PEERS=43.165.186.215
+export V9711_DEPTH_RELAY_SECRET_FILE=/opt/v9711-live/depth-relay.key
+```
+
+随后执行原Trade启动命令；systemd需设置服务自己的环境配置。
+`--allow-peer` 可重复，显式参数覆盖探针的同名环境配置；环境变量支持逗号分隔的精确IP列表。
+配置非空名单后，只接受名单中的来源（包括内网/loopback来源也必须列出）；未配置时保留原私网来源策略。
+匹配来源后仍需完成共享密钥、币组、分片及逐帧MAC/seq校验；拒绝未列出的来源发生在读取HELLO前，
+不会改变任何行情代次或交易状态。名单检查只在建连时执行，逐条报价路径不增加IP判断。
+时效限制沿用150ms；公网实际延迟及过期拒绝情况用上述两机探针观察。
+
+## 内网模式准备
 
 两机都更新同一份代码，并保持 `ws_direct_v2/config/symbols.txt` 完全一致。
 双方握手验证实际币组SHA256、协议版本和分片数；不一致则拒绝接入，不猜测币组映射。
@@ -39,7 +95,7 @@ scp /opt/v9711-live/depth-relay.key root@10.7.0.16:/opt/v9711-live/depth-relay.k
 `V9711_DEPTH_RELAY_SECRET`，程序不打印密钥。内网数据未加密，但逐帧MAC验证完整性。
 挑战绑定每条TCP连接；抓取旧连接的合法帧不能在新连接重放，正文被改动也会拒绝。
 
-## 先跑只读验证
+## 先跑只读验证（内网）
 
 B先停止旧Trade，避免与只读探针争用端口；Signal无需停止。然后在B运行：
 
@@ -69,7 +125,7 @@ A每5秒输出连接、队列、发送数及离线丢弃数；B每5秒输出已�
 `--symbols-file`。不要只在A截断币池却让B验证完整币组。正式Trade使用它自己的完整配置币池。
 两条链路分片按上游组号固定分配，同币事件始终在同一TCP连接中按序传输。
 
-## 切到Trade v2
+## 切到Trade v2（内网）
 
 只读探针结束后，A采集进程可以继续运行，期间它不会缓存行情等B恢复。
 在B启动Trade的同一个shell设置：
@@ -119,7 +175,7 @@ TCP断线、MAC失败、seq缺口、超时或过期积压撤销该转发分片�
 
 ## 本地验证与性能
 
-完整回归 `unittest discover -s tests`：992项通过，57.560秒。新增测试覆盖：真实模拟Binance WS到TCP到owner；
+完整回归 `unittest discover -s tests`：997项通过，57.337秒。新增测试覆盖：真实模拟Binance WS到TCP到owner；
 远端报价独立通过准入并登记/模拟发送双腿；ask保留、A→B→A、空量失效、重连组隔离、重复u、
 时钟/过期拒绝、MAC篡改及跨连接重放、身份错误、seq缺口、转发过载、监听失败和停止清理。
 落盘延迟200ms后，原本近价通过的转发双腿单两张都不发送；来源断开也使原授权失效。
@@ -183,3 +239,5 @@ nc成功后才检查共享密钥、两端相同的币组配置及分片数。nc�
 进程退出前会打印 `depth relay stopping reason=signal:SIGINT/SIGTERM` 或主任务异常堆栈；
 内部关键任务异常退出/意外取消会标出具体分片或上游组，不再留下一个缺少关键任务的表面存活进程。
 离线测试覆盖五个连接阶段的超时重试、SIGTERM退出原因、内部异常原始堆栈及关键任务意外取消。
+公网扩展测试覆盖公有目标地址CLI、精确来源名单与默认私网策略、Trade环境配置，以及模拟公网来源
+经过真实HELLO/MAC/seq/owner路径；错误来源或错误密钥均不得改变行情代次。没有连接真实公网接收服务器。

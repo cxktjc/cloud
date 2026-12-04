@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 from pathlib import Path
 import signal
 import time
@@ -16,7 +17,8 @@ from v9711_live.execution.ws_market import DualMarket
 
 async def run(args):
     market=DualMarket(load_symbols(args.symbols_file),cfg.PRICE_FILE,book_source='relay',book_group_size=args.group_size,
-        relay_options=dict(host=args.bind,port=args.port,secret=wire.secret_from_env(args.secret_file),shards=args.shards))
+        relay_options=dict(host=args.bind,port=args.port,secret=wire.secret_from_env(args.secret_file),shards=args.shards,
+            allowed_peers=args.allow_peer if args.allow_peer is not None else os.environ.get('V9711_DEPTH_RELAY_ALLOWED_PEERS','')))
     stop=asyncio.Event()
     loop=asyncio.get_running_loop()
     for sig in (signal.SIGINT,signal.SIGTERM):
@@ -55,6 +57,8 @@ def main():
     parser.add_argument('--group-size',type=int,default=50)
     parser.add_argument('--seconds',type=float,default=120)
     parser.add_argument('--secret-file')
+    parser.add_argument('--allow-peer',action='append',
+        help='Exact permitted source IP; repeat for multiple peers. Overrides V9711_DEPTH_RELAY_ALLOWED_PEERS.')
     args=parser.parse_args()
     if args.seconds <= 0:
         parser.error('--seconds must be positive')

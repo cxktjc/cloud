@@ -29,6 +29,38 @@ def quote(symbol='XUSDT', bid='1.01', u=1, group=1, epoch=1, age_ms=0):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_public_destination_and_exact_source_ip_policy(self):
+        for host in ('43.128.252.22','43.165.186.215','10.7.0.16','127.0.0.1','::1'):
+            self.assertTrue(wire.relay_address(host),host)
+        for host in ('0.0.0.0','::','224.0.0.1','255.255.255.255','fe80::1','example.com'):
+            self.assertFalse(wire.relay_address(host),host)
+        allowed=wire.peer_addresses('43.165.186.215,43.165.186.215')
+        self.assertEqual(allowed,frozenset(('43.165.186.215',)))
+        self.assertTrue(wire.peer_permitted('43.165.186.215',allowed))
+        for host in ('43.165.186.216','10.7.0.9','127.0.0.1'):
+            self.assertFalse(wire.peer_permitted(host,allowed),host)
+        self.assertTrue(wire.peer_permitted('10.7.0.9',frozenset()))
+        self.assertFalse(wire.peer_permitted('43.165.186.215',frozenset()))
+        for host in ('0.0.0.0','43.165.186.215/32','example.com'):
+            with self.assertRaises(ValueError):
+                wire.peer_addresses([host])
+
+    def test_sender_cli_accepts_public_target_without_changing_subscription_or_defaults(self):
+        with patch('sys.argv',['depth_relay','--target','43.128.252.22']), \
+             patch.object(sender,'run',new_callable=AsyncMock) as run, \
+             patch.object(sender.logging,'basicConfig'):
+            self.assertEqual(sender.main(),0)
+        args=run.await_args.args[0]
+        self.assertEqual((args.target,args.port,args.group_size,args.shards),('43.128.252.22',18765,50,2))
+
+    def test_probe_cli_accepts_explicit_public_source(self):
+        from scripts import probe_depth_relay as probe
+        with patch('sys.argv',['probe_depth_relay','--allow-peer','43.165.186.215']), \
+             patch.object(probe,'run',new_callable=AsyncMock) as run, \
+             patch.object(probe.logging,'basicConfig'):
+            self.assertEqual(probe.main(),0)
+        self.assertEqual(run.await_args.args[0].allow_peer,['43.165.186.215'])
+
     def test_depth5_selects_best_positive_levels_and_preserves_decimal_text(self):
         data = event()
         data['b'] = [['1.000000','4'],['1.020000','0'],['1.010000','7']]
@@ -137,6 +169,15 @@ class ReceiverTests(unittest.TestCase):
             DepthRelayServer(self.market,host='0.0.0.0',secret=SECRET)
         with self.assertRaises(ValueError):
             DepthRelayServer(self.market,host='127.0.0.1',secret=b'weak')
+
+    def test_trade_reads_exact_public_source_allowlist_from_environment(self):
+        with patch.dict('os.environ',dict(V9711_DEPTH_RELAY_BIND='127.0.0.1',
+                V9711_DEPTH_RELAY_PORT='0',V9711_DEPTH_RELAY_SHARDS='1',
+                V9711_DEPTH_RELAY_ALLOWED_PEERS='43.165.186.215')), \
+             patch.object(wire,'secret_from_env',return_value=SECRET):
+            receiver=DepthRelayServer.configured(self.market)
+        self.assertEqual(receiver.allowed_peers,frozenset(('43.165.186.215',)))
+        self.assertEqual(receiver.metrics()['allowed_peers'],['43.165.186.215'])
 
 
 async def until(predicate,timeout=3.):
@@ -277,6 +318,38 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         writer.write(wire.encode(dict(hello=hello,proof=proof))+b'\n')
         await writer.drain()
         return reader,writer,key
+
+    async def test_public_ingress_still_requires_exact_peer_and_valid_mac_before_market_changes(self):
+        # Simulate the public source address seen after the CVM public-to-private mapping.
+        # Real authentication/frame parsing/owner ingestion runs; no public socket is opened.
+        for peer,secret,allowed in (('43.165.186.215',SECRET,True),
+                                   ('43.165.186.216',SECRET,False),
+                                   ('43.165.186.215',b'wrong-secret-for-offline-tests!!!!!',False)):
+            with self.subTest(peer=peer,allowed=allowed):
+                receiver=DepthRelayServer(self.market,host='127.0.0.1',secret=SECRET,shards=1,
+                    allowed_peers=['43.165.186.215'])
+                hello=dict(v=1,session='a'*32,shard=0,shards=1,groups=receiver.group_hash)
+                proof,key=wire.keys(secret,'b'*64,hello)
+                reader,writer=asyncio.StreamReader(),Mock()
+                writer.get_extra_info.side_effect=lambda name:(peer,12345) if name=='peername' else None
+                writer.drain,writer.wait_closed=AsyncMock(),AsyncMock()
+                reader.feed_data(wire.encode(dict(hello=hello,proof=proof))+b'\n')
+                reader.feed_data(wire.frame(dict(t='state',g=1,epoch=1,up=True,seq=1),key))
+                reader.feed_data(wire.frame(dict(quote(),seq=2),key))
+                reader.feed_eof()
+                original=dict(self.market.book.generation)
+                with patch('v9711_live.execution.depth_relay.uuid.uuid4',return_value=SimpleNamespace(hex='b'*32)), \
+                     self.assertLogs('v9711.ws_direct.depth_relay',level='WARNING'):
+                    await receiver.handle(reader,writer)
+                self.assertFalse(receiver.active)
+                self.assertFalse(receiver.clients)
+                self.assertEqual(receiver.counts['quotes'],int(allowed))
+                if allowed:
+                    self.assertEqual(receiver.counts['connections'],1)
+                    self.assertEqual(self.market.book.latest_ingress['XUSDT'].ask,'1.03')
+                else:
+                    self.assertEqual(self.market.book.generation,original)
+                    self.assertEqual(receiver.counts['connections'],0)
 
     async def test_actual_binance_ws_parser_to_tcp_to_owner_pipeline(self):
         publisher=sender.Publisher(self.market.book.groups,1)

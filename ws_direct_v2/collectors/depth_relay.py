@@ -1,4 +1,4 @@
-"""Collect Binance depth5@100ms and push bid0/ask0 to Trade over private TCP.
+"""Collect Binance depth5@100ms and push bid0/ask0 to Trade over authenticated TCP.
 
 No exchange API keys, accounts, orders, state files or per-quote disk writes.
 """
@@ -295,8 +295,8 @@ def main():
     parser.add_argument('--shards', type=int, default=2)
     parser.add_argument('--secret-file', type=Path)
     args = parser.parse_args()
-    if not wire.private_address(args.target) or not 0 < args.port < 65536:
-        parser.error('target must be a private/loopback literal IP and port 1..65535')
+    if not wire.relay_address(args.target) or not 0 < args.port < 65536:
+        parser.error('target must be a private/loopback or public unicast literal IP and port 1..65535')
     if not 1 <= args.group_size <= 100 or not 1 <= args.shards <= 8:
         parser.error('group-size 1..100 and shards 1..8 required; match the Trade grouping')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')

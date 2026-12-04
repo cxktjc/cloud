@@ -38,6 +38,39 @@ def private_address(host):
         ipaddress.ip_network('192.168.0.0/16')) if net.version == address.version)
 
 
+def relay_address(host):
+    """Literal private/loopback or public unicast destination, without DNS."""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return not address.is_multicast and (private_address(host) or address.is_global)
+
+
+def peer_addresses(values):
+    """Normalize exact permitted source IPs; empty preserves private-only ingress."""
+    values = values.split(',') if isinstance(values, str) else values
+    result = set()
+    for value in values:
+        if not isinstance(value, str):
+            raise ValueError('relay allowed peers must be exact literal IP addresses')
+        value = value.strip()
+        if not value:
+            continue
+        if not relay_address(value):
+            raise ValueError('invalid relay allowed peer IP: '+value)
+        result.add(str(ipaddress.ip_address(value)))
+    return frozenset(result)
+
+
+def peer_permitted(host, allowed_peers):
+    try:
+        address = str(ipaddress.ip_address(host))
+    except ValueError:
+        return False
+    return address in allowed_peers if allowed_peers else private_address(address)
+
+
 def tune_socket(writer):
     sock = writer.get_extra_info('socket')
     if sock is not None:

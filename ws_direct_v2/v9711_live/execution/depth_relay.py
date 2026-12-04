@@ -1,4 +1,4 @@
-"""Private authenticated depth5 ingress, directly into the existing bid0 owner path."""
+"""Authenticated private or source-pinned public depth5 ingress into the bid0 owner."""
 from __future__ import annotations
 import asyncio
 from collections import Counter, deque
@@ -17,12 +17,13 @@ LOG = logging.getLogger('v9711.ws_direct.depth_relay')
 
 class DepthRelayServer:
     def __init__(self, market, *, host='10.7.0.16', port=wire.PORT, secret=None,
-                 shards=2, max_age_ms=None, heartbeat_timeout=3.):
+                 shards=2, max_age_ms=None, heartbeat_timeout=3., allowed_peers=()):
         if not wire.private_address(host):
             raise ValueError('depth relay must bind a private/loopback IP, not a public/wildcard address')
         if not 0 <= port < 65536 or not 1 <= shards <= 8:
             raise ValueError('invalid depth relay port/shards')
         self.market, self.host, self.port = market, host, port
+        self.allowed_peers = wire.peer_addresses(allowed_peers)
         self.secret = wire.secret_from_env() if secret is None else secret
         if not isinstance(self.secret, bytes) or len(self.secret) < 32:
             raise ValueError('depth relay secret must contain at least 32 bytes')
@@ -42,7 +43,8 @@ class DepthRelayServer:
     def configured(cls, market):
         return cls(market, host=os.environ.get('V9711_DEPTH_RELAY_BIND', '10.7.0.16'),
             port=int(os.environ.get('V9711_DEPTH_RELAY_PORT', wire.PORT)),
-            shards=int(os.environ.get('V9711_DEPTH_RELAY_SHARDS', '2')))
+            shards=int(os.environ.get('V9711_DEPTH_RELAY_SHARDS', '2')),
+            allowed_peers=os.environ.get('V9711_DEPTH_RELAY_ALLOWED_PEERS', ''))
 
     def groups_for(self, shard):
         return tuple(g for g in self.market.book.generation if (g-1) % self.shards == shard)
@@ -61,6 +63,7 @@ class DepthRelayServer:
             return round(ordered[int((len(ordered)-1)*p)],3) if ordered else None
         return dict(self.counts, active_shards=sorted(self.active), expected_shards=self.shards,
             bind=f'{self.host}:{self.port}', source='depth5@100ms', max_age_ms=self.max_age_ms,
+            allowed_peers=sorted(self.allowed_peers),
             event_to_receiver_ms_p50=percentile(0,.5), event_to_receiver_ms_p99=percentile(0,.99),
             forward_ms_p50=percentile(1,.5), forward_ms_p99=percentile(1,.99),
             receiver_processing_us_p99=percentile(2,.99))
@@ -137,9 +140,10 @@ class DepthRelayServer:
         shard, claimed, watchdog = None, False, None
         peer = writer.get_extra_info('peername')
         try:
+            if not peer or not wire.peer_permitted(peer[0], self.allowed_peers):
+                self.counts['peer_rejected'] += 1
+                raise ValueError('relay peer not permitted; configure exact V9711_DEPTH_RELAY_ALLOWED_PEERS for public ingress')
             async with self._leases:
-                if not peer or not wire.private_address(peer[0]):
-                    raise ValueError('relay peer must use the private network')
                 wire.tune_socket(writer)
                 nonce = uuid.uuid4().hex+uuid.uuid4().hex
                 writer.write(wire.encode(dict(v=wire.VERSION, nonce=nonce))+b'\n')
@@ -210,8 +214,9 @@ class DepthRelayServer:
         self.server = await asyncio.start_server(self.handle,self.host,self.port,limit=wire.LIMIT,backlog=16)
         self.port = self.server.sockets[0].getsockname()[1]
         self.ready.set()
-        LOG.info('depth relay listening tcp://%s:%s shards=%s age_limit_ms=%.1f',
-                 self.host,self.port,self.shards,self.max_age_ms)
+        LOG.info('depth relay listening tcp://%s:%s shards=%s age_limit_ms=%.1f allowed_peers=%s',
+                 self.host,self.port,self.shards,self.max_age_ms,
+                 sorted(self.allowed_peers) if self.allowed_peers else 'private-only')
         try:
             async with self.server:
                 await stop.wait()
