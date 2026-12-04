@@ -60,13 +60,14 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_sync_cancel_after = float('-inf')
         self._dual_opportunity_bars = OrderedDict()
         self._dual_capacity_wait = OrderedDict()
+        self._dual_touch_events = OrderedDict()
         self._dual_capacity_retry_queue = deque()
         self._dual_capacity_release_seq = 0
         self._dual_capacity_last_slots = MAX_LEGS
         self._dual_capacity_available = 0
         self._dual_admission_blocked_this_turn = False
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261203-dual-speed-integrity-v18'
+        self._runtime_source['build'] = '20261204-dual-relay-touch-v19'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -761,6 +762,15 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         payload, status = self._io_signal
         if status != 'valid' or not payload.get('signal_ready') or not self._dual_templates.get(symbol):
             return False
+        touches = self._dual_touch_events
+        if self.market.touch_quote(symbol,tick) is not None:
+            touches[symbol] = tick
+        remembered = touches.get(symbol)
+        if remembered is not None:
+            if self.market.touch_quote(symbol,remembered) is not None:
+                tick = remembered
+            else:
+                touches.pop(symbol,None)
         if not self._account_send_allowed():
             self._record_dual_admission_failure(symbol,'account_not_ready_before_registration')
             return False
@@ -897,6 +907,19 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_capacity_wait.move_to_end(symbol)
         LOG.info('dual capacity waiter added symbol=%s bar=%s waiters=%s',
                  symbol, candidate['order_bar_open_ms'], len(self._dual_capacity_wait))
+
+    def _retry_dual_touches(self, now):
+        # Bounded maintenance retry: no next market message is required after
+        # an actual touch. Do not resubmit existing exact legs or an unknown CID.
+        for _ in range(min(8,len(self._dual_touch_events))):
+            symbol, tick = self._dual_touch_events.popitem(last=False)
+            if self.market.touch_quote(symbol,tick) is None:
+                continue
+            self._dual_touch_events[symbol] = tick
+            plans = self._dual_templates.get(symbol) or {}
+            identities = {r.get('plan_key') for r in (*self.tracked.values(),*self.positions.values())}
+            if plans and any(r.get('plan_key') not in identities for r in plans.values()):
+                self._admit_symbol(symbol,tick,now)
 
     def _retry_dual_capacity_waiters(self, now):
         """Retry capacity-blocked current-bar candidates only after a real slot release."""
@@ -1037,6 +1060,9 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 self._retry_dual_capacity_waiters(now)
                 self._quote_checkpoint('risk_exits')
                 self._continue_dual_rotation(now)
+                # Original current-bar touches survive later rebounds and a
+                # transient local gate. Exact CID/outcome checks prevent a
+                # second physical order when one is already accepted/unknown.
                 candidates = tuple(self._dual_templates.get(tick.symbol, {}).values())
                 if tick.valid and candidates:
                     self._count_dual_opportunity(candidates[0], 'owner_events')
@@ -1103,6 +1129,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                         self._cancel_entry(cid, row['cancel_reason'])
             self._check_exits(self._risk_prices(), now)
             self._retry_dual_capacity_waiters(now)
+            self._retry_dual_touches(now)
             self._continue_dual_rotation(now)
             self._publish_entry_gate()
             self._maintenance_checkpoint('entry_cancels_exits_gate')

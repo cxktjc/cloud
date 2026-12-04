@@ -56,10 +56,13 @@ def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
     valuation_missing = any(r['symbol'] not in prices for r in trade.positions.values())
     for symbol in sorted(symbols,key=rank)[:limit]:
         feature, legs = features.get(symbol,{}), groups.get(symbol,{})
-        quote = trade.market.admission_quote(symbol)
+        remembered = getattr(trade,'_dual_touch_events',{}).get(symbol)
+        quote = trade.market.admission_quote(symbol,event=remembered)
         price = quote.get('selected')
         anchor = legs.get('NEW') or legs.get('BASE')
         output = dict(symbol=symbol, qv20=feature.get('qv20'), legs={})
+        if quote.get('selected') is None:
+            output['quote_ages'] = trade.market.quote_diagnostics(symbol)
         for leg in ('NEW','BASE'):
             plan = legs.get(leg)
             current = next((r for r in trade.tracked.values()
@@ -114,7 +117,9 @@ def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
                     check = trade.dual_book.check_entry(plan,prices=dict(prices,**{symbol:price}),
                                                        prepare=trade.client.prepare_limit)
                     if check['ok']:
-                        reason = '当前检查通过，等待WS调度；发送前再次复核'
+                        reason = ('本bar触价记录已保留，按原限价等待发送条件；不等待下一条行情'
+                                  if quote.get('touch_evidence') else
+                                  '当前检查通过，等待WS调度；发送前再次复核')
                     else:
                         reason = RISK_LABELS.get(check['reason'],check['reason'])
                         if check.get('detail'):
@@ -141,6 +146,15 @@ def pair_lines(data):
                      ' '.join(f'{labels.get(k,k)}={v}' for k,v in sorted(counts.items())))
     for row in data.get('rows',[]):
         lines.append('  '+row['symbol'])
+        if row.get('quote_ages'):
+            labels = dict(no_quote='未收到',disconnected='断线',generation_revoked='旧连接代次',
+                invalid_book='无效盘口',quote_age_exceeded='超过150ms',available='有效',unavailable='不可用')
+            parts = []
+            for source, ages in row['quote_ages'].items():
+                age = ages.get('effective_age_ms')
+                parts.append(source+'='+('无数据' if age is None else f'{age:.1f}ms')+
+                             '/'+labels.get(ages['reason'],ages['reason']))
+            lines.append('    当前报价年龄: '+' '.join(parts)+'（报价过期不等于连接断开）')
         for leg,offset in (('NEW',2.5),('BASE',3)):
             item = row['legs'][leg]
             price = item['limit_price']

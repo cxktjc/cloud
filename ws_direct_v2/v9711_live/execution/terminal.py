@@ -146,7 +146,8 @@ def entry_timing_lines(timing):
     save_parts = ' '.join(f'{label}={delays[key]:.3f}ms' for key, label in (
         ('journal_prepare', '准备'), ('journal_write', '写入'),
         ('journal_sync', '同步'), ('journal_receipt', '回执')) if key in delays)
-    checks = {'near_skipped': '准入距离≤1.5%，免二次行情检查',
+    checks = {'touch_preserved': '本bar真实触价已记录，按原限价发单；未用旧报价覆盖当前价',
+              'near_skipped': '准入距离≤1.5%，免二次行情检查',
               'follow_skipped': '补挂单沿用原规则',
               'paired_leg_passed': '同组另一腿通过，双腿共用准入',
               'far_passed': '准入距离>1.5%，二次行情检查通过',

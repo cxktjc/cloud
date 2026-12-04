@@ -196,7 +196,22 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
             raise ConfirmedSubmitRejection('signal limit missing before send')
         gap = admission_gap(detail, limit)
         following = cid in gate.get('follow_entries', {}) or detail['entry_qualified_by'] == 'signal_follow'
-        if following or gap is not None and at_most(gap, SEND_RECHECK_GAP):
+        touch = detail.get('entry_touch_evidence')
+        if touch and not following:
+            entry = gate.get('dual_entries', {}).get(cid) or {}
+            bar = touch.get('bar_ms')
+            if (touch.get('symbol') != symbol or entry.get('bar_ms') != bar
+                    or not isinstance(bar,int) or not bar <= time.time()*1000 < bar+cfg.BAR_MS
+                    or not 0 < self._finite(touch.get('price')) <= self._finite(touch.get('limit'))
+                    or not bar <= self._finite(touch.get('exchange_ms')) < bar+cfg.BAR_MS
+                    or cid not in gate.get('allowed', ())):
+                raise EntryQuoteUnavailable('original touch plan ended or was withdrawn before send')
+            # The exact current-bar touch is a historical observation, not a
+            # claim about today's bid. The fixed limit and normal account,
+            # identity, capacity, plan-TTL and bar gates still apply at send.
+            result = {key: detail[key] for key in QUOTE_FIELDS if key in detail}
+            result.update(entry_quote_policy='same_bar_touch',entry_send_check='touch_preserved')
+        elif following or gap is not None and at_most(gap, SEND_RECHECK_GAP):
             evidence = detail.get('entry_relay_evidence')
             if evidence and not self.market.relay_evidence_valid(evidence):
                 # The old relay evidence cannot authorize a send. A separate

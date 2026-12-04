@@ -22,6 +22,7 @@ class QuoteQueue(queue.Queue):
         self._templates = None
         self._thresholds = {}
         self._limits = {}
+        self._touch_plans = {}  # Immutable owner publication; never a latest-price cache.
         self._watched = frozenset()
         self._enabled = False
         self._urgent_run = 0
@@ -40,6 +41,27 @@ class QuoteQueue(queue.Queue):
     def enable_ingress_screening(self):
         with self.mutex:
             self._screen_ingress = True
+
+    def touch_plan(self, symbol, price, exchange_ms, now_ms):
+        """A real touch may authorize the original limit within its own bar.
+
+        Read one immutable mapping without taking the hot queue mutex. Only
+        dual ordinary templates carry these exact identities and bar bounds.
+        """
+        plan = self._touch_plans.get(symbol)
+        if (plan is not None and 0 < price <= plan[1]
+                and plan[0] <= exchange_ms < plan[0]+180000
+                and plan[0] <= now_ms < plan[0]+180000):
+            return plan
+        return None
+
+    def touch_valid(self, item, now_ms):
+        if not self._touch_plans:
+            return False
+        proof = getattr(item, 'touch', None) or self.touch_plan(
+            item.symbol, float(item.price), item.exchange_ms, now_ms)
+        return bool(proof and self.touch_plan(item.symbol, float(item.price),
+                                             item.exchange_ms, now_ms) == proof)
 
     def notify_owner(self):
         # Notifications carry no payload: flags and exact results stay in their
@@ -283,6 +305,10 @@ class QuoteQueue(queue.Queue):
             self._templates, self._watched = templates, watched
             if changed_limits:
                 from .. import config as cfg
+                self._touch_plans = {s: (int(row['order_bar_open_ms']), float(row['limit_price']), row['plan_key'])
+                    for s, row in templates.items() if row.get('strategy_leg') in ('NEW', 'BASE')
+                    and row.get('plan_key') and isinstance(row.get('order_bar_open_ms'), int)
+                    and float(row.get('limit_price') or 0) > 0}
                 self._limits = {s: float(row['limit_price'])
                     for s, row in templates.items() if float(row.get('limit_price') or 0) > 0}
                 self._thresholds = {s: p*(1+cfg.CANCEL_GAP+1e-12) for s, p in self._limits.items()}

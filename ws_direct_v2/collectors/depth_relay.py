@@ -60,7 +60,10 @@ class PushChannel:
             for original in rows:
                 now = time.time_ns()//1000
                 if original['t'] == 'q' and now-original['r'] > 150000:
-                    raise TimeoutError('relay sender queue exceeded 150ms; stale batch not sent')
+                    # Keep authenticated observations in order. B separates an
+                    # old snapshot from a same-bar touch; age alone is not a
+                    # transport fault and must not close a healthy connection.
+                    self.counts['late_sent'] += 1
                 seq += 1
                 output.append(wire.frame(dict(original, seq=seq, x=now), key))
             writer.write(b''.join(output))

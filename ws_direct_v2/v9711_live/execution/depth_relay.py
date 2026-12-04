@@ -38,6 +38,7 @@ class DepthRelayServer:
         self.server = None
         self._last_frame_ns = self._last_accepted_ns = None
         self.last_stale_quote = self.last_disconnect = None
+        self.stale_quotes = {}  # Diagnostic clocks only, bounded by the configured symbol universe.
         self.ready = asyncio.Event()
         self._leases = asyncio.Semaphore(shards+4)
 
@@ -121,15 +122,19 @@ class DepthRelayServer:
         if bid > 0 and ask > 0 and bid >= ask:
             raise ValueError('crossed relay book')
         age_us = max(0, received_us-min(event*1000, transaction*1000, origin))
-        if age_us > self.max_age_ms*1000:
-            self.counts['stale_rejected'] += 1
+        stale = age_us > self.max_age_ms*1000
+        if stale:
+            self.counts['stale_received'] += 1
+            self.stale_quotes[symbol] = age_us, received_ns, transaction
             self.last_stale_quote = dict(symbol=symbol, age_ms=round(age_us/1000,3),
                                          received_epoch_ms=received_us/1000)
-            # A valid, ordered but expired snapshot grants no price authority.
-            # Consume its update id without refreshing any quote or cancelling
-            # other symbols on this shard. The next fresh frame may qualify.
-            last_u[symbol] = epoch, update_id
-            return
+            touch = (quantity > 0 and aqty > 0 and ask > 0 and
+                self.market.events.touch_plan(symbol,bid,transaction,received_us/1000))
+            if not touch:
+                self.counts['stale_rejected'] += 1
+                last_u[symbol] = epoch, update_id
+                return
+            self.counts['late_touches'] += 1
         if ask <= 0 or aqty <= 0:
             quantity = 0.
         # Keep the real B receive clock for honest queue/processing measurements.
@@ -138,14 +143,15 @@ class DepthRelayServer:
         try:
             accepted = self.market.update_book(symbol, row['b'], str(quantity), transaction, update_id,
                 event_time_ms=event, ask=row['a'], ask_quantity=row['A'],
-                relay_timing=(origin/1000, sent/1000, received_us/1000, age_us))
+                relay_timing=(origin/1000, sent/1000, received_us/1000, age_us),
+                observation_only=stale)
         except BufferError:
             self.counts['owner_overflow'] += 1
             accepted = False  # Existing owner overflow revokes quotes; keep draining TCP.
         last_u[symbol] = epoch, update_id
         self.counts['quotes'] += 1
         self.counts['accepted'] += int(accepted)
-        if accepted:
+        if accepted and not stale:
             self._last_accepted_ns = received_ns
         if received_us < sent:
             self.counts['negative_forward_delay'] += 1
@@ -238,10 +244,18 @@ class DepthRelayServer:
         LOG.info('depth relay listening tcp://%s:%s shards=%s age_limit_ms=%.1f allowed_peers=%s',
                  self.host,self.port,self.shards,self.max_age_ms,
                  sorted(self.allowed_peers) if self.allowed_peers else 'private-only')
+        stopping = asyncio.create_task(stop.wait())
+        accepting = asyncio.create_task(self.server.serve_forever())
         try:
-            async with self.server:
-                await stop.wait()
+            done, _ = await asyncio.wait((stopping,accepting),return_when=asyncio.FIRST_COMPLETED)
+            if accepting in done and not stop.is_set():
+                if not accepting.cancelled():
+                    await accepting
+                raise ConnectionError('relay listening socket stopped unexpectedly; rebind required')
         finally:
+            stopping.cancel()
+            accepting.cancel()
+            await asyncio.gather(stopping,accepting,return_exceptions=True)
             self.server.close()
             await self.server.wait_closed()
             clients = tuple(self.clients)
