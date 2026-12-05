@@ -3,6 +3,8 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+/PUSH_WORKFLOW_LOCAL.md
+/ssh_config_empty
 var/*.json
 var/*.trigger
 var/state/*
