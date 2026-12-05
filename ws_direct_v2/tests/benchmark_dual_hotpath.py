@@ -127,14 +127,37 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
                 case.orders[cid]=result
                 case.trade._entry_result(cid,result)
             assert len(case.trade.positions)==2
+        if scenario == 'vacancy_rejected':
+            for cid,row in list(case.trade.tracked.items()):
+                if row['symbol']=='N7USDT':
+                    result=dict(case.orders[cid],status='CANCELED')
+                    case.orders[cid]=result
+                    case.trade._entry_result(cid,result)
+            assert len(case.trade.dual_book.pending_groups())==7
+        if scenario == 'pending_unrelated':
+            market.update('N8USDT','1.005',stamp)
+            while not market.events.empty():
+                event=market.events.get_nowait()
+                market.decide(event,lambda _:None)
+                market.events.task_done()
+            quote=market.admission_quote('N8USDT')
+            case.trade._dual_admission_ceiling('N8USDT',case.trade._dual_templates['N8USDT'],quote,
+                dict(case.trade._dual_prices(),N8USDT=quote['selected']),case.case.now)
+            assert case.trade.ledger.state['dual_pending_rotation']['victim']=='N7USDT'
+            # Real reservation, held by the original account gate; all measured
+            # updates belong to other existing coins, not this challenger/victim.
+            case.trade._account_deadline=0.
         expected_pending=len(case.trade.tracked)
         initial={key:sum(feed.counts.get(key,0) for feed in market.quote_feeds)
                  for key in ('received','decided','screened_far','rejected_backlog','overflow')}
         raws=[]
         hot = scenario in ('owned_hot','held_hot')
         for i in range(frames):
-            index=i%(8 if hot else 700)
-            value=(1.01 if index<8 or scenario=='broad_near' else 1.03)+(i//(8 if hot else 700)%2)*.0001
+            index=(i%7 if scenario=='pending_unrelated' else
+                   8+i%692 if scenario=='vacancy_rejected' else i%(8 if hot else 700))
+            value=(1.02 if scenario=='vacancy_rejected' else
+                1.01 if index<8 or scenario=='broad_near' else 1.03)+(i//(692 if scenario=='vacancy_rejected'
+                    else 8 if hot else 700)%2)*.0001
             raws.append(json.dumps(dict(s=symbols[index],p=str(value),b=str(value),B='2',E=stamp,T=stamp,u=i+2)))
         clock=patch.object(time,'monotonic_ns',time.perf_counter_ns)
         delays=[]
@@ -191,7 +214,8 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
         delays.sort()
         return dict(case=scenario,frames=frames,
             elapsed_s=round(elapsed,4),cpu_s=round(cpu,4),frames_per_second=round(frames/elapsed),
-            counters=counters,pending_legs=expected_pending,position_legs=len(case.trade.positions),groups=8,target_rate=rate,
+            counters=counters,pending_legs=expected_pending,position_legs=len(case.trade.positions),
+            groups=len(case.trade.dual_book.pending_groups()),target_rate=rate,
             receive_to_owner_finished_p99_ms=round(delays[int((len(delays)-1)*.99)],3) if delays else None,
             queue_peak=market.events.peak)
     finally:
@@ -234,7 +258,8 @@ def main():
     parser.add_argument('--history',type=int,default=5000)
     parser.add_argument('--repeats',type=int,default=3)
     parser.add_argument('--rate',type=int,default=0,help='open-loop frames/sec in a separate producer thread')
-    parser.add_argument('--cases',nargs='+',choices=('mixed_pool','owned_hot','held_hot','broad_near','exact_account','feedback'),
+    parser.add_argument('--cases',nargs='+',choices=('mixed_pool','owned_hot','held_hot','broad_near','exact_account','feedback',
+        'vacancy_rejected','pending_unrelated'),
         default=['mixed_pool','owned_hot','broad_near','exact_account'])
     parser.add_argument('--profile-dir',type=Path)
     parser.add_argument('--output',type=Path,required=True)

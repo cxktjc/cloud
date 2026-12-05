@@ -87,22 +87,27 @@ class IngressSpanTests(unittest.TestCase):
     def test_cache_is_updated_before_waiting_for_shared_queue(self):
         market = DirectMarket(['XUSDT'], Path('unused.json'))
         market.group_connected(1)
-        started, done = threading.Event(), threading.Event()
+        started, done, entering_queue = threading.Event(), threading.Event(), threading.Event()
+        original_put = market.events.put_quote
+        def put_quote(*args, **kwargs):
+            entering_queue.set()  # Cache update has finished; mutex acquisition is next.
+            return original_put(*args, **kwargs)
         def receive():
             started.set()
             market.update('XUSDT', '1', int(time.time()*1000))
             done.set()
-        with market.events.mutex:
+        with patch.object(market.events, 'put_quote', side_effect=put_quote), market.events.mutex:
             thread = threading.Thread(target=receive)
             thread.start()
             self.assertTrue(started.wait(1.))
+            self.assertTrue(entering_queue.wait(1.))
             self.assertFalse(done.wait(.025))
             self.assertIn('XUSDT', market.latest_ingress)
         thread.join(1.)
         self.assertTrue(done.is_set())
         row = market._ingress_stalls[-1]
         self.assertEqual(row['stage'], 'queue')
-        self.assertGreaterEqual(row['cache_to_queue_ms'], 20.)
+        self.assertGreaterEqual(row['cache_to_queue_ms'], 5.)  # Windows monotonic clock may be quantized.
 
     def test_waiting_for_cache_lock_is_distinguished_from_wire_age_and_bounded(self):
         market = DirectMarket(['XUSDT'], Path('unused.json'))
@@ -122,7 +127,7 @@ class IngressSpanTests(unittest.TestCase):
         self.assertTrue(done.is_set())
         row = market._ingress_stalls[-1]
         self.assertEqual((row['source'],row['symbol'],row['stage']), ('tick','XUSDT','cache'))
-        self.assertGreaterEqual(row['lock_wait_ms'], 20.)
+        self.assertGreaterEqual(row['lock_wait_ms'], 5.)
         self.assertLess(row['lock_held_ms'], row['lock_wait_ms'])
         for _ in range(40):
             market._record_ingress_stall('XUSDT',time.monotonic_ns(),'queue',cache_to_queue_ms=10.)

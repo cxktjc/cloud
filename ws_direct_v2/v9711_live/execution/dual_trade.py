@@ -58,6 +58,9 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_retention_only = False
         self._dual_policy_template_source = None
         self._dual_policy_follow_key = None
+        self._dual_policy_follow_source = None
+        self._dual_policy_owned_keys = None
+        self._dual_policy_watched = frozenset()
         self._dual_queue_templates = {}
         self._dual_error = ''
         self._dual_external_barriers = {}
@@ -72,7 +75,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_capacity_available = 0
         self._dual_admission_blocked_this_turn = False
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261205-dual-ingress-locks-v28'
+        self._runtime_source['build'] = '20261205-dual-symbol-path-v29'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -194,7 +197,11 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 self._templates = {}
             self._dual_last_signal_revision = -1  # Revalidate same bytes after a transient gate.
         follow_templates = self._dual_follow_policy_templates
-        follow_key = tuple(sorted((s, r['limit_price']) for s, r in follow_templates.items()))
+        if follow_templates is self._dual_policy_follow_source:
+            follow_key = self._dual_policy_follow_key
+        else:
+            follow_key = tuple(sorted((s, r['limit_price']) for s, r in follow_templates.items()))
+            self._dual_policy_follow_source = follow_templates
         if (self._dual_policy_template_source is not self._templates
                 or self._dual_policy_follow_key != follow_key):
             # QuoteQueue detects limit changes by mapping identity. A fresh
@@ -204,8 +211,14 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             self._dual_policy_template_source = self._templates
             self._dual_policy_follow_key = follow_key
             self.market.quote_history.set_limits(self._dual_queue_templates)
-        self.market.events.set_policy(self._dual_queue_templates,
-            {r['symbol'] for r in (*self.tracked.values(), *self.positions.values())})
+        # Exact CID keys cannot change symbol. Quote/quantity updates need
+        # neither another walk of all order rows nor another watch-set build.
+        owned_keys = tuple(self.tracked), tuple(self.positions)
+        if owned_keys != self._dual_policy_owned_keys:
+            self._dual_policy_watched = frozenset(r['symbol']
+                for r in (*self.tracked.values(), *self.positions.values()))
+            self._dual_policy_owned_keys = owned_keys
+        self.market.events.set_policy(self._dual_queue_templates, self._dual_policy_watched)
         return payload, status
 
     def _dual_prices(self):
@@ -290,7 +303,10 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             return 0
         with self.ledger.batch_saves():
             completed = self._network_io.drain()
-        if self._network_io._query_keys:
+        # Query pruning is housekeeping. Exact results still drain on every
+        # quote; an unchanged outstanding query set needs no per-quote scan.
+        if self._network_io._query_keys and (completed or self._maintenance_mark is not None
+                or getattr(self._network_io,'_valid_query_keys',None) is None):
             valid = set()
             for row, field, oid_field in [(r, 'client_order_id', 'order_id') for r in self.tracked.values()] + [
                     (p, 'close_client_order_id', 'close_order_id') for p in self.positions.values()]:
@@ -844,11 +860,6 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         if price is None:
             self._record_dual_admission_failure(symbol,quote.get('reason') or 'dual_no_admission_quote',quote)
             return False
-        prices = self._dual_prices()
-        prices[symbol] = price
-        if any(row['symbol'] not in prices for row in self.positions.values()):
-            self._record_dual_admission_failure(symbol,'dual_position_valuation_unavailable',quote)
-            return False  # No new risk while an existing leg cannot be valued.
         paired = 'NEW' in plans and 'BASE' in plans
         if paired:
             candidates = [plans[leg] for leg in ('NEW','BASE')]
@@ -862,7 +873,23 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             past = self.ledger.state['dual_entry_outcomes'].get(anchor['plan_key'])
             if past and (not past.get('retry') or now < past.get('retry_after',0)):
                 return False
-        ceiling = self._dual_admission_ceiling(symbol,plans,quote,prices,now)
+        # With vacancies the decision is just the fixed 1.85% comparison.
+        # Do that before reading/valuing any incumbent. Full-capacity rotation
+        # retains the exact existing comparison and valuation path.
+        active_groups = (None if self.ledger.state.get('dual_pending_rotation') else self.dual_book.pending_groups())
+        vacancy = active_groups is not None and len(active_groups) < MAX_PENDING_GROUPS
+        ceiling = self._dual_admission_ceiling(symbol,plans,quote,{},now,
+            active_groups=active_groups) if vacancy else None
+        if vacancy and ceiling is None:
+            self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
+            return False
+        prices = self._dual_prices()
+        prices[symbol] = price
+        if any(row['symbol'] not in prices for row in self.positions.values()):
+            self._record_dual_admission_failure(symbol,'dual_position_valuation_unavailable',quote)
+            return False  # No new risk while an existing leg cannot be valued.
+        if not vacancy:
+            ceiling = self._dual_admission_ceiling(symbol,plans,quote,prices,now,active_groups=active_groups)
         if ceiling is None:
             self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
             return False
@@ -1103,8 +1130,10 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         try:
             now = time.time()
             with self.ledger.batch_saves():
-                self._drain_network()
+                completed = self._drain_network()
                 self._quote_checkpoint('network_callbacks')
+                previous_signal = self._io_signal
+                previous_revision = self._dual_last_signal_revision
                 self._load_dual_signal(now)
                 self._quote_checkpoint('signal_queue_policy')
                 symbols = {p['symbol'] for p in self.positions.values()}
@@ -1123,7 +1152,16 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 self._check_exits(prices, now)
                 self._retry_dual_capacity_waiters(now)
                 self._quote_checkpoint('risk_exits')
-                self._continue_dual_rotation(now)
+                pending = self.ledger.state.get('dual_pending_rotation')
+                if pending and (completed or tick.symbol in symbols
+                        or tick.symbol in (pending['challenger'],pending['victim'])
+                        or self._io_signal[0] is not previous_signal[0]
+                        or self._io_signal[1] != previous_signal[1]
+                        or self._dual_last_signal_revision != previous_revision):
+                    # Unrelated market activity does not change this pending
+                    # challenger. Exact callbacks, relevant quotes and the
+                    # maintenance/expiry timer still retry it independently.
+                    self._continue_dual_rotation(now)
                 # Original current-bar touches survive later rebounds and a
                 # transient local gate. Exact CID/outcome checks prevent a
                 # second physical order when one is already accepted/unknown.

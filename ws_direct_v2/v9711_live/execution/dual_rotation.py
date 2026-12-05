@@ -75,7 +75,7 @@ class DualRotationMixin:
                 blocking_reason=(blockers or checks)[0]['reason'])
         return allowed
 
-    def _dual_admission_ceiling(self, symbol, plans, quote, prices, now):
+    def _dual_admission_ceiling(self, symbol, plans, quote, prices, now, *, active_groups=None):
         """Compare at most eight incumbents; no pool scan, network or new identity."""
         anchor = plans.get('NEW') or plans['BASE']
         gap = quote['selected']/anchor['limit_price']-1
@@ -110,7 +110,8 @@ class DualRotationMixin:
                     minimum_improvement=pending['minimum_improvement'],ceiling=ceiling)
                 return None
             return ceiling
-        active_groups = self.dual_book.pending_groups()
+        if active_groups is None:
+            active_groups = self.dual_book.pending_groups()
         if len(active_groups) < MAX_PENDING_GROUPS:
             # Vacancies use ordinary admission. Do not withdraw an incumbent
             # or borrow the wider replacement ceiling before all eight fill.

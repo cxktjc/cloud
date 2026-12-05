@@ -658,7 +658,9 @@ class SubscribeReceiverTests(unittest.IsolatedAsyncioTestCase):
         class Connection:
             async def __aenter__(self): return Socket()
             async def __aexit__(self, *args): pass
-        async def backoff(seconds): stop.set()
+        async def backoff(seconds):
+            if seconds > 0:
+                stop.set()  # A fairness sleep(0) is not a reconnect backoff.
         with patch.object(ticker_ws.websockets, 'connect', return_value=Connection()), \
                 patch.object(ticker_ws.asyncio, 'sleep', side_effect=backoff):
             await self.consume(state, stop)

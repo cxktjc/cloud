@@ -296,6 +296,10 @@ class QuoteQueue(queue.Queue):
     def set_policy(self, templates, watched):
         """Owner publishes immutable limits and the current protected symbols."""
         watched = frozenset(watched)
+        # Only the owner publishes policy/watch changes. Unchanged quotes
+        # must not compete with receivers for the shared queue mutex.
+        if templates is self._templates and watched == self._watched and self._enabled:
+            return
         with self.mutex:
             changed_limits = templates is not self._templates
             changed_watch = watched ^ self._watched
