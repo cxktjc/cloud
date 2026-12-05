@@ -7,11 +7,11 @@ import time
 from v9711_live import config as cfg
 
 
-def inspect(feedback, now):
+def inspect(feedback, now, *, summary=False):
     ws=feedback.get('ws_direct') or (feedback.get('entry_diagnostics') or {}).get('ws_direct') or {}
     relay=ws.get('depth_relay') or {}
     updated=feedback.get('updated_at_epoch')
-    return dict(clock=feedback.get('clock_utc'),read_only=True,
+    result = dict(clock=feedback.get('clock_utc'),read_only=True,
         runtime=ws.get('runtime'),
         feedback_age_ms=round((now-updated)*1000,3) if isinstance(updated,(int,float)) else None,
         age_basis='quote/frame ages are frozen at the metrics snapshot; not time since this file was read',
@@ -26,6 +26,18 @@ def inspect(feedback, now):
             sampled_at_epoch=c.get('sampled_at_epoch'),last_wire_age_ms=c.get('last_wire_age_ms'),
             pending_frames=c.get('pending_ws_frames'),reading_paused=c.get('ws_reading_paused'),
             ingress_clocks_enabled=c.get('ingress_clocks_enabled')) for c in ws.get('connections',[])])
+    if summary:
+        for field in ('relay_channels', 'receiver_stack', 'ws_connections'):
+            result.pop(field, None)
+        result['queue_pressure'] = {k:ws.get(k) for k in (
+            'queue','queue_peak','overflow','overload_discarded','discarded_per_second')}
+        result['owner_work'] = ws.get('owner_work')
+        latency = ws.get('entry_latency') or feedback.get('entry_latency') or {}
+        result['quote_to_send'] = {k:latency.get(k) for k in ('samples','p50_ms','p95_ms','p99_ms','max_ms')}
+        entries = feedback.get('session_entry_stats') or {}
+        result['entries'] = {k:entries.get(k) for k in (
+            'signal_entries','trade_filled_entries','unfilled_entries')}
+    return result
 
 
 def main():
@@ -33,12 +45,13 @@ def main():
     parser.add_argument('--feedback',type=Path,default=cfg.EXECUTION_FEEDBACK_FILE)
     parser.add_argument('--samples',type=int,default=2)
     parser.add_argument('--interval',type=float,default=3.)
+    parser.add_argument('--summary',action='store_true',help='show freshness/owner/queue/send counters without per-socket detail')
     args=parser.parse_args()
     if args.samples<1 or not 0<args.interval<=60:
         parser.error('positive samples and 0 < interval <= 60 required')
     for i in range(args.samples):
         feedback=json.loads(args.feedback.read_text(encoding='utf-8-sig'))
-        print(json.dumps(inspect(feedback,time.time()),ensure_ascii=False),flush=True)
+        print(json.dumps(inspect(feedback,time.time(),summary=args.summary),ensure_ascii=False),flush=True)
         if i+1<args.samples:
             time.sleep(args.interval)
 

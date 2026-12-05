@@ -34,6 +34,23 @@ class SnapshotClockTests(unittest.TestCase):
         self.assertIsNone(row['feedback_age_ms'])
         self.assertIsNone(row['ws_connections'][0]['last_wire_age_ms'])
 
+    def test_summary_keeps_backlog_freshness_and_misses_without_socket_dump(self):
+        feedback = dict(updated_at_epoch=10., session_entry_stats=dict(
+            signal_entries=109,trade_filled_entries=72,unfilled_entries=37),
+            ws_direct=dict(runtime=dict(build='test'),queue=25,queue_peak=8192,
+                overflow=72,overload_discarded=67308,owner_work=dict(maintenance=dict(p95_ms=137.)),
+                entry_latency=dict(p95_ms=112.,max_ms=210.),
+                depth_relay=dict(active_shards=[0,1],forward_ms_p99=108857.,last_accepted_age_ms=19076.)))
+        first,second = inspect(feedback,11.,summary=True),inspect(feedback,15.,summary=True)
+        self.assertNotIn('ws_connections',first)
+        self.assertNotIn('relay_channels',first)
+        self.assertEqual(first['queue_pressure']['overload_discarded'],67308)
+        self.assertEqual(first['entries']['unfilled_entries'],37)
+        self.assertEqual(first['quote_to_send']['p95_ms'],112.)
+        self.assertEqual(first['relay_freshness']['last_accepted_age_ms'],19076.)
+        self.assertEqual(first['owner_work'],second['owner_work'])
+        self.assertEqual(second['feedback_age_ms'],5000.)
+
     def test_receiver_stack_captures_blocked_thread_code_locations_without_locals(self):
         entered,release=threading.Event(),threading.Event()
         def blocked_ingress_for_test():

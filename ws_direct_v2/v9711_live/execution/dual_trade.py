@@ -72,7 +72,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_capacity_available = 0
         self._dual_admission_blocked_this_turn = False
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261204-dual-relay-isolation-v25'
+        self._runtime_source['build'] = '20261205-dual-ack-replay-v26'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -339,6 +339,18 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             LOG.warning('dual stale entry cumulative quantity ignored symbol=%s leg=%s cid=%s '
                         'reported=%s accounted=%s status=%s', row['symbol'], row['strategy_leg'],
                         cid, qty, accounted, status)
+            return
+        if (status == 'NEW' and qty == accounted == 0.
+                and row.get('last_status') == 'NEW' and row.get('entry_ack_observed')
+                and not row.get('fate_unknown') and row.get('order_id')
+                and not row.get('entry_fill_pending') and not row.get('confirmed_filled_qty')
+                and str(row['order_id']) == str(result.get('orderId') or '')):
+            # Exact account queries repeat unchanged resting ACKs every owner
+            # maintenance turn. Identity/quantity checks above still run; no
+            # fill, first ACK, changed ID, unknown outcome or partial is cached.
+            # Reapplying this ACK used to rebuild the entire send/cancel gate
+            # once per order and request a journal comparison with no mutation.
+            # The maintenance turn publishes one current gate after its checks.
             return
         result = self._priced_fill_result(row,result,phase='entry')
         if result is None:
@@ -1182,6 +1194,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             self._continue_dual_rotation(now)
             self._publish_entry_gate()
             self._maintenance_checkpoint('entry_cancels_exits_gate')
+        self._maintenance_checkpoint('durability_capture')
         if now-self._dual_last_feedback >= 3 or self.once:
             self._dual_reservation_log.flush(now=now,
                 session=payload.get('signal_session_id', ''), bar_ms=payload.get('bar_open_ms', 0))
@@ -1239,6 +1252,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 ws['durability_writer'] = self.ledger._background.health()
             if self._feedback_writer is not None:
                 ws['feedback_writer'] = self._feedback_writer.health()
+            self._maintenance_checkpoint('feedback_market_metrics')
             diagnostics = dict(desired_status=status,signal_ready=status=='valid' and bool(payload.get('signal_ready')),
                 plan_ready=status=='valid' and bool(payload.get('signal_ready')),published=len(templates),
                 template_total=len(templates),priced_executable=priced,ws_direct=ws,
@@ -1256,18 +1270,23 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 close_quantity=p.get('close_quantity'),close_accounted_qty=p.get('close_accounted_qty'),
                 integrity_pending=p.get('close_integrity_pending')) for p in self.positions.values()
                 if p.get('close_client_order_id') or p.get('exit_reason')}
+            self._maintenance_checkpoint('feedback_order_details')
+            session_stats = self.session_entries.snapshot(max_rows=12)
+            self._maintenance_checkpoint('feedback_session_stats')
+            pairs = pair_diagnostics(self,payload,status,now=now,
+                prices=dict(prices,**template_prices))
+            self._maintenance_checkpoint('feedback_pair_diagnostics')
             feedback = dict(schema_version=1, strategy_version=cfg.DUAL_VERSION,dual_mode=True,
                 clock_utc=datetime.fromtimestamp(now,timezone.utc).isoformat(timespec='seconds'),
                 enabled=self.client.enabled,dry_run=self.client.dry_run,
                 signal_session_id=payload.get('signal_session_id'),signal_revision=payload.get('signal_revision'),
-                comparison=comparison,session_entry_stats=self.session_entries.snapshot(max_rows=12),
+                comparison=comparison,session_entry_stats=session_stats,
                 forced_close_history=self.ledger.state.get('forced_close_history') or {},
                 manual_close_history=self.ledger.state.get('manual_close_history') or {},
                 forced_close_cleanup=self.ledger.state.get('forced_close_cleanup') or {},
                 retired_manual_records=self.ledger.state.get('dual_retired_closes') or {},
                 entry_diagnostics=diagnostics,stream_health=health,close_orders=closes,
-                dual_pair_diagnostics=pair_diagnostics(self,payload,status,now=now,
-                    prices=dict(prices,**template_prices)),
+                dual_pair_diagnostics=pairs,
                 warmup_file=payload.get('warmup_file'),warmup_error=payload.get('warmup_error'),
                 price_reference=payload.get('price_reference'),
                 runtime=self._runtime_source, updated_at_epoch=now, readiness=status,
@@ -1291,6 +1310,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 ws_direct=ws,
                 network_io=self._network_io.health() if self._network_io else dict(enabled=False))
             self._write_feedback_payload(feedback)
+            self._maintenance_checkpoint('feedback_encode_submit')
             self.view.render(force=self.once, **feedback)
             self._maintenance_checkpoint('feedback_diagnostics_publish')
             self._dual_last_feedback = now

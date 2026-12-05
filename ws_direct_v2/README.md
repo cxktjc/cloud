@@ -1,5 +1,13 @@
 # v9711 WS-DIRECT v2：dual_final 双挂单
 
+2026-12-05减少重复接单回报计算（dual v26，运行标识`20261205-dual-ack-replay-v26`）：
+每轮仍查询全部精确委托；已确认、相同OID/CID、零成交的重复NEW回报不再重复保存账本或逐张重建门控，
+每轮维护末尾照常发布当前门控。首次接单、未知结果、部分成交、缺成交均价及终态继续完整处理。
+8组16张挂单/8192条历史的离线维护对照，中位数约3.33→0.36ms；不是生产延迟或成交率保证。
+维护细分增加账本快照、行情统计、未成交明细、诊断及反馈编码阶段；
+`scripts.inspect_market_ingress --summary --samples 5`汇总报价新鲜度、队列、owner耗时与漏开计数。
+本次日志归因、复现及局限见[重复回报维护验证](VALIDATION_ACK_REPLAY_20261205.md)。
+
 2026-12-04隔离转发接收循环（dual v25，运行标识`20261204-dual-relay-isolation-v25`）：
 relay TCP使用独立`direct-relay-tcp`线程/循环，本机bookTicker与aggTrade继续在原接收循环运行；
 共用原盘口缓存、事件队列和唯一订单owner，保留消息顺序、有效期、重连与监听重试。
