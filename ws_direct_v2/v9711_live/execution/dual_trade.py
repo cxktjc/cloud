@@ -72,7 +72,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_capacity_available = 0
         self._dual_admission_blocked_this_turn = False
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261205-dual-display-work-v27'
+        self._runtime_source['build'] = '20261205-dual-ingress-locks-v28'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -1208,14 +1208,31 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 history = self.ledger.state[name]
                 for key in list(history)[:-keep]:
                     history.pop(key)
+            self._maintenance_admission_turn()
+            # Presentation only: retain original diagnostics at the existing
+            # three-second cadence, outside quote admission and request work.
+            presentation = self.market.presentation_prices()
+            presentation_views = presentation.views
+            ws = self.market.metrics(presentation=presentation)
+            ws.update(runtime=self._runtime_source,entry_latency=self.session_entries.timings.summary(),
+                owner_work=self._owner_work.snapshot(),
+                dual_opportunity_bars=self._dual_opportunity_snapshot(now),
+                request_activity=self.client.request_activity.snapshot(queue_peaks=self.market.events.bar_peaks(),
+                    market_load=self.market.diagnostics_bar_load()))
+            if self.ledger._background is not None:
+                ws['durability_writer'] = self.ledger._background.health()
+            if self._feedback_writer is not None:
+                ws['feedback_writer'] = self._feedback_writer.health()
+            self._maintenance_checkpoint('feedback_market_metrics')
+            # All full-pool display work above may be slow. Give queued
+            # transitions a turn before capturing any order/position fields;
+            # never interleave mutations inside the coherent feedback tree.
+            self._maintenance_admission_turn()
+            payload, status = self._io_signal
+            templates = payload.get('candidate_templates') or []
             position_prices = self._dual_prices()
             prices = dict(position_prices)
             prices.update(self.market.entry_prices({p['symbol'] for p in (payload.get('portfolio') or {}).get('positions',{}).values()}))
-            # Presentation only: retain original diagnostics at the existing
-            # three-second cadence, outside quote admission and request work.
-            templates = payload.get('candidate_templates') or []
-            presentation = self.market.presentation_prices()
-            presentation_views = presentation.views
             template_symbols = {r['symbol'] for r in templates}
             template_prices = {s:p for s,p in presentation_views[2].items() if s in template_symbols}
             priced = sum(r['symbol'] in template_prices for r in templates)
@@ -1246,17 +1263,6 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                                                     for r in self.tracked.values()),
                 pending_cap_unit='symbol_entry_bar',total_entry_order_leg_count=len(self.tracked))
             self._maintenance_checkpoint('feedback_comparison')
-            ws = self.market.metrics(presentation=presentation)
-            ws.update(runtime=self._runtime_source,entry_latency=self.session_entries.timings.summary(),
-                owner_work=self._owner_work.snapshot(),
-                dual_opportunity_bars=self._dual_opportunity_snapshot(now),
-                request_activity=self.client.request_activity.snapshot(queue_peaks=self.market.events.bar_peaks(),
-                    market_load=self.market.diagnostics_bar_load()))
-            if self.ledger._background is not None:
-                ws['durability_writer'] = self.ledger._background.health()
-            if self._feedback_writer is not None:
-                ws['feedback_writer'] = self._feedback_writer.health()
-            self._maintenance_checkpoint('feedback_market_metrics')
             diagnostics = dict(desired_status=status,signal_ready=status=='valid' and bool(payload.get('signal_ready')),
                 plan_ready=status=='valid' and bool(payload.get('signal_ready')),published=len(templates),
                 template_total=len(templates),priced_executable=priced,ws_direct=ws,

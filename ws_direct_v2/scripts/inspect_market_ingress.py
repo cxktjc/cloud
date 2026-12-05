@@ -17,6 +17,7 @@ def inspect(feedback, now, *, summary=False):
         age_basis='quote/frame ages are frozen at the metrics snapshot; not time since this file was read',
         relay_active=relay.get('active_shards'),relay_frame_age_ms=relay.get('last_frame_age_ms'),
         relay_receiver_thread=relay.get('receiver_thread'),
+        ingress_stalls=ws.get('ingress_stalls', []),
         relay_loop_lag_max_ms=relay.get('receiver_loop_lag_max_ms'),
         relay_freshness={k:relay.get(k) for k in ('quotes','accepted','stale_received','stale_rejected',
             'last_accepted_age_ms','last_stale_quote','event_to_receiver_ms_p50',
@@ -29,6 +30,8 @@ def inspect(feedback, now, *, summary=False):
     if summary:
         for field in ('relay_channels', 'receiver_stack', 'ws_connections'):
             result.pop(field, None)
+        result['ingress_stalls'] = sorted(result['ingress_stalls'],
+            key=lambda row:row.get('received_epoch_ms',0))[-6:]
         result['queue_pressure'] = {k:ws.get(k) for k in (
             'queue','queue_peak','overflow','overload_discarded','discarded_per_second')}
         result['owner_work'] = ws.get('owner_work')

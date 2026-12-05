@@ -38,6 +38,8 @@ class SnapshotClockTests(unittest.TestCase):
         feedback = dict(updated_at_epoch=10., session_entry_stats=dict(
             signal_entries=109,trade_filled_entries=72,unfilled_entries=37),
             ws_direct=dict(runtime=dict(build='test'),queue=25,queue_peak=8192,
+                ingress_stalls=[dict(source='bid0',stage='cache',lock_wait_ms=20.,received_epoch_ms=i)
+                                for i in reversed(range(10))],
                 overflow=72,overload_discarded=67308,owner_work=dict(maintenance=dict(p95_ms=137.)),
                 entry_latency=dict(p95_ms=112.,max_ms=210.),
                 depth_relay=dict(active_shards=[0,1],forward_ms_p99=108857.,last_accepted_age_ms=19076.)))
@@ -49,6 +51,8 @@ class SnapshotClockTests(unittest.TestCase):
         self.assertEqual(first['quote_to_send']['p95_ms'],112.)
         self.assertEqual(first['relay_freshness']['last_accepted_age_ms'],19076.)
         self.assertEqual(first['owner_work'],second['owner_work'])
+        self.assertEqual([row['received_epoch_ms'] for row in first['ingress_stalls']],list(range(4,10)))
+        self.assertEqual(first['ingress_stalls'][-1]['lock_wait_ms'],20.)
         self.assertEqual(second['feedback_age_ms'],5000.)
 
     def test_receiver_stack_captures_blocked_thread_code_locations_without_locals(self):

@@ -207,6 +207,8 @@ class DirectMarket:
         self._ws_loop_lag_ms = 0.
         self.request_activity = None
         self.socket_failures = 0
+        from collections import deque
+        self._ingress_stalls = deque(maxlen=32)  # Only >=5ms spans; no per-message dictionaries.
         self._volume_bar = self._volume_bar_base = 0
         self._volume_bars = {}
         self.quote_history = QuoteHistory() if source == 'tick' else None
@@ -311,80 +313,90 @@ class DirectMarket:
         book_feed = getattr(self, 'book', None)
         retry_wake = (symbol in self._entry_recheck_symbols
                       or book_feed is not None and symbol in book_feed._entry_recheck_symbols)
+        lock_requested_ns = time.monotonic_ns()
         with self._lock:
-            generation = self.generation[group]
-            old = self.latest_ingress.get(symbol)
-            if old and stamp < old.exchange_ms:
-                self.counts['rejected_old'] += 1
-                self.record_quote_rejection(symbol, stamp, received_ns, 'exchange_time_regressed',
-                    event_ms=event_time_ms, relay_timing=relay_timing)
-                if touch is None:
+            lock_acquired_ns = time.monotonic_ns()
+            try:
+                generation = self.generation[group]
+                old = self.latest_ingress.get(symbol)
+                if old and stamp < old.exchange_ms:
+                    self.counts['rejected_old'] += 1
+                    self.record_quote_rejection(symbol, stamp, received_ns, 'exchange_time_regressed',
+                        event_ms=event_time_ms, relay_timing=relay_timing)
+                    if touch is None:
+                        return False
+                    observation_only = True
+                if observation_only and touch is None:
                     return False
-                observation_only = True
-            if observation_only and touch is None:
-                return False
-            if self.request_activity is not None and not self._volume_bar <= now < self._volume_bar+180:
-                bar = int(now)//180*180
-                if self._volume_bar:
-                    self._volume_bars[self._volume_bar] = self.counts['received']-self._volume_bar_base
-                self._volume_bars = {k: v for k, v in self._volume_bars.items() if k >= bar-59*180}
-                self._volume_bar, self._volume_bar_base = bar, self.counts['received']
-            self.counts['received'] += 1
-            tick = Tick(symbol, str(price), stamp, received_ns, group, generation, self.source, valid, quantity,
-                        received_epoch_ms, self.counts['received'], int(event_time_ms or stamp),
-                        None if trade_qty is None else str(trade_qty),
-                        None if ask is None else str(ask),
-                        None if ask_quantity is None else str(ask_quantity), relay_timing, touch, observation_only)
-            if observation_only:
-                # Preserve the observed crossing without changing any live
-                # cache, receipt, generation, valuation or unchanged-price run.
-                self.counts['touch_observations'] = self.counts.get('touch_observations', 0)+1
-            else:
-                unchanged = (old is not None and old.generation == generation and old.valid == valid
-                             and old.price == tick.price)
-                if not unchanged:
-                    self._price_run_start[symbol] = tick.receive_seq
-                self.latest_ingress[symbol] = tick
-                history = self.quote_history or getattr(getattr(self, 'root_market', None), 'quote_history', None)
-                if history is not None:
-                    history.add(tick)
-                if group in self._overflow_groups:
-                    # Keep draining this socket after explicit queue pressure.
-                    watermark = min(256, self.events.maxsize//4) if self.events.maxsize else 256
-                    if self.events.depth_hint() > watermark:
-                        self.counts['overload_discarded'] += 1
-                        if self.request_activity is not None:
-                            self.request_activity.market_pressure('overload_discarded', now=now)
-                        return True
-                    self._overflow_groups.discard(group)
-                    old = None
-                receipt_time = time.monotonic()
-                previous_receipt = self.receipts.get(group)
-                if (group in self.errors or previous_receipt is None
-                        or receipt_time-previous_receipt[0] > ticker_ws.MAX_SILENCE_SECONDS):
-                    self._recovered_since[group] = receipt_time
+                if self.request_activity is not None and not self._volume_bar <= now < self._volume_bar+180:
+                    bar = int(now)//180*180
+                    if self._volume_bar:
+                        self._volume_bars[self._volume_bar] = self.counts['received']-self._volume_bar_base
+                    self._volume_bars = {k: v for k, v in self._volume_bars.items() if k >= bar-59*180}
+                    self._volume_bar, self._volume_bar_base = bar, self.counts['received']
+                self.counts['received'] += 1
+                tick = Tick(symbol, str(price), stamp, received_ns, group, generation, self.source, valid, quantity,
+                            received_epoch_ms, self.counts['received'], int(event_time_ms or stamp),
+                            None if trade_qty is None else str(trade_qty),
+                            None if ask is None else str(ask),
+                            None if ask_quantity is None else str(ask_quantity), relay_timing, touch, observation_only)
+                if observation_only:
+                    # Preserve the observed crossing without changing any live
+                    # cache, receipt, generation, valuation or unchanged-price run.
+                    self.counts['touch_observations'] = self.counts.get('touch_observations', 0)+1
                 else:
-                    self._recovered_since.setdefault(group, receipt_time)
-                self.receipts[group] = (receipt_time, now)
-                self.errors.pop(group, None)
-                if (self.dedupe_unchanged and not self.overloaded and old and unchanged
-                        and not retry_wake
-                        and (received_ns-old.received_ns)/1e9
-                            +(old.relay_timing[3]/1e6 if old.relay_timing else 0.)
-                            <= getattr(self, 'relay_max_age_seconds', cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS)):
-                    self.counts['unchanged'] += 1
-                    return True
-                if self.coalesce_equal_trades:
-                    if (unchanged and old is not None and not self.overloaded and valid
+                    unchanged = (old is not None and old.generation == generation and old.valid == valid
+                                 and old.price == tick.price)
+                    if not unchanged:
+                        self._price_run_start[symbol] = tick.receive_seq
+                    self.latest_ingress[symbol] = tick
+                    history = self.quote_history or getattr(getattr(self, 'root_market', None), 'quote_history', None)
+                    if history is not None:
+                        history.add(tick)
+                    if group in self._overflow_groups:
+                        # Keep draining this socket after explicit queue pressure.
+                        watermark = min(256, self.events.maxsize//4) if self.events.maxsize else 256
+                        if self.events.depth_hint() > watermark:
+                            self.counts['overload_discarded'] += 1
+                            if self.request_activity is not None:
+                                self.request_activity.market_pressure('overload_discarded', now=now)
+                            return True
+                        self._overflow_groups.discard(group)
+                        old = None
+                    receipt_time = time.monotonic()
+                    previous_receipt = self.receipts.get(group)
+                    if (group in self.errors or previous_receipt is None
+                            or receipt_time-previous_receipt[0] > ticker_ws.MAX_SILENCE_SECONDS):
+                        self._recovered_since[group] = receipt_time
+                    else:
+                        self._recovered_since.setdefault(group, receipt_time)
+                    self.receipts[group] = (receipt_time, now)
+                    self.errors.pop(group, None)
+                    if (self.dedupe_unchanged and not self.overloaded and old and unchanged
                             and not retry_wake
-                            and received_ns-self._last_tick_wake.get(symbol, 0) < 50_000_000
-                            and (received_ns-old.received_ns)/1e9 <= cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS):
+                            and (received_ns-old.received_ns)/1e9
+                                +(old.relay_timing[3]/1e6 if old.relay_timing else 0.)
+                                <= getattr(self, 'relay_max_age_seconds', cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS)):
                         self.counts['unchanged'] += 1
                         return True
-                    self._last_tick_wake[symbol] = received_ns
-                self._entry_recheck_symbols.discard(symbol)
-                if book_feed is not None:
-                    book_feed._entry_recheck_symbols.discard(symbol)
+                    if self.coalesce_equal_trades:
+                        if (unchanged and old is not None and not self.overloaded and valid
+                                and not retry_wake
+                                and received_ns-self._last_tick_wake.get(symbol, 0) < 50_000_000
+                                and (received_ns-old.received_ns)/1e9 <= cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS):
+                            self.counts['unchanged'] += 1
+                            return True
+                        self._last_tick_wake[symbol] = received_ns
+                    self._entry_recheck_symbols.discard(symbol)
+                    if book_feed is not None:
+                        book_feed._entry_recheck_symbols.discard(symbol)
+            finally:
+                cache_done_ns = time.monotonic_ns()
+                if cache_done_ns-received_ns >= 5_000_000:
+                    self._record_ingress_stall(symbol, received_ns, 'cache',
+                        app_to_update_ms=(clock_ns-received_ns)/1e6,
+                        lock_wait_ms=(lock_acquired_ns-lock_requested_ns)/1e6,
+                        lock_held_ms=(cache_done_ns-lock_acquired_ns)/1e6)
         try:
             enqueued = self.events.put_quote(tick, (lambda _: False) if observation_only else self._complete_far, price=value)
         except queue.Full:
@@ -401,10 +413,19 @@ class DirectMarket:
                 self._record_failure_locked(group, 'WS owner queue overflow; old generation revoked; socket kept open', False)
             self._wake()
             raise BufferError('WS decision queue overflow; old generation revoked; draining without reconnect')
+        queued_ns = time.monotonic_ns()
+        if queued_ns-cache_done_ns >= 5_000_000:
+            self._record_ingress_stall(symbol, received_ns, 'queue',
+                cache_to_queue_ms=(queued_ns-cache_done_ns)/1e6)
         if not enqueued:
             return True
         self.counts['enqueued'] += 1
         return True
+
+    def _record_ingress_stall(self, symbol, received_ns, stage, **segments):
+        self._ingress_stalls.append(dict(source=self.source, symbol=symbol, stage=stage,
+            received_epoch_ms=round(time.time()*1000-(time.monotonic_ns()-received_ns)/1e6,3),
+            **{name:round(value,3) for name,value in segments.items()}))
 
     def _complete_far(self, tick):
         # Called under the policy mutex; no order mutation or network/disk IO.
@@ -535,19 +556,35 @@ class DirectMarket:
 
     def snapshot(self):
         with self._lock:
-            ready = self.healthy() and all(index in self.committed_receipts
-                    and self.committed_receipts[index][0] == generation
-                    for index,generation in self.generation.items())
-            success = min((row[1] for row in self.committed_receipts.values()), default=0)
             self.sequence += 1
-            return dict(schema_version=1, source='trade_internal_aggTrade_after_decision',
-                        status='ok' if ready else 'error', sequence=self.sequence,
-                        updated_at_utc=utc_now_iso(), last_success_epoch=success or None,
-                        prices={symbol:dict(price=tick.price, exchange_time_ms=tick.exchange_ms)
-                                for symbol,tick in self.committed.items()
-                                if tick.generation == self.generation[tick.group]},
-                        groups_total=len(self.groups), groups_ready=len(self.receipts),
-                        error='; '.join(self.errors.values()), decision_before_mirror=True)
+            sequence = self.sequence
+            committed = dict(self.committed)
+            committed_receipts = dict(self.committed_receipts)
+            state = SimpleNamespace(generation=dict(self.generation), receipts=dict(self.receipts),
+                errors=dict(self.errors), overloaded=self.overloaded,
+                latest_ingress=dict(self.latest_ingress), _price_run_start=dict(self._price_run_start),
+                dedupe_unchanged=self.dedupe_unchanged, coalesce_equal_trades=self.coalesce_equal_trades)
+        # The mirror is a file consumer, not a price authority. Never retain
+        # an ingress lock while filtering/formatting the pool, or call virtual
+        # healthy() here: DualMarket's implementation also reads book locks.
+        mono = time.monotonic()
+        ready = (not state.overloaded and not state.errors
+            and len(state.receipts) == len(state.generation)
+            and all(mono-row[0] <= ticker_ws.MAX_SILENCE_SECONDS for row in state.receipts.values())
+            and all(index in committed_receipts and committed_receipts[index][0] == generation
+                    for index,generation in state.generation.items()))
+        success = min((row[1] for row in committed_receipts.values()), default=0)
+        return dict(schema_version=1, source='trade_internal_aggTrade_after_decision',
+            status='ok' if ready else 'error', sequence=sequence,
+            updated_at_utc=utc_now_iso(), last_success_epoch=success or None,
+            prices=self._mirror_prices(state, committed),
+            groups_total=len(state.generation), groups_ready=len(state.receipts),
+            error='; '.join(state.errors.values()), decision_before_mirror=True)
+
+    def _mirror_prices(self, state, committed):
+        return {symbol:dict(price=tick.price, exchange_time_ms=tick.exchange_ms)
+                for symbol,tick in committed.items()
+                if tick.generation == state.generation[tick.group]}
 
     def write_mirror(self):
         atomic_write_json(self.output, self.snapshot())
@@ -567,6 +604,7 @@ class DirectMarket:
                 self._rates = {key: (self.counts[key]-counts[key])/(now-previous) for key in self._rate_keys}
                 self._rate_sample = (now, {key: self.counts[key] for key in self._rate_keys})
             counts, rates = dict(self.counts), dict(self._rates)
+            ingress_stalls = list(self._ingress_stalls)
             counts['enqueued'] += self.events.replayed.get(self.source, 0)
             counts['screened_replayed'] = self.events.replayed.get(self.source, 0)
             samples = list(self.latencies_us) if decision_percentiles else ()
@@ -576,7 +614,7 @@ class DirectMarket:
         # evaluating the quote map. Receivers keep draining during this work.
         values = sorted(samples)
         percentile = lambda p: values[min(len(values)-1, int((len(values)-1)*p))] if values else None
-        return dict(counts, queue=self.events.qsize(), queue_peak=peak,
+        return dict(counts, ingress_stalls=ingress_stalls, queue=self.events.qsize(), queue_peak=peak,
                         receive_per_second=rates['received'], decide_per_second=rates['decided'],
                         enqueue_per_second=rates['enqueued'], unchanged_per_second=rates['unchanged'],
                         expired_per_second=rates['rejected_backlog'], old_per_second=rates['rejected_old'],
@@ -1345,17 +1383,11 @@ class DualMarket(DirectMarket):
             return 'quote_waiting_first_tick'
         return 'quote_stale_or_disconnected_both_sources'
 
-    def snapshot(self):
-        result = super().snapshot()
+    def _mirror_prices(self, state, committed):
         clock = self._quote_clock()
-        with self._lock:
-            result['prices'] = {s: dict(price=tick.price, exchange_time_ms=tick.exchange_ms)
-                                for s, tick in self.committed.items()
-                                if self._quote(self, s, tick, clock=clock) is not None}
-            tick_ready = (not self.overloaded and not self.errors and len(self.receipts) == len(self.groups)
-                          and all(time.monotonic()-r[0] <= ticker_ws.MAX_SILENCE_SECONDS for r in self.receipts.values()))
-            result['status'] = 'ok' if tick_ready and result['status'] == 'ok' else 'error'
-        return result
+        return {s:dict(price=tick.price, exchange_time_ms=tick.exchange_ms)
+                for s,tick in committed.items()
+                if self._locked_quote_price(state, DirectMarket.quote_tick(state,s,tick),clock) is not None}
 
     def decide(self, tick, callback):
         if tick is not None and tick.source != 'tick':
@@ -1385,6 +1417,7 @@ class DualMarket(DirectMarket):
                         'screened_replayed', 'screened_far_per_second'):
                 result[key] += book_metrics[key]
             result['connections'] += book_metrics.get('connections', [])
+            result['ingress_stalls'] += book_metrics['ingress_stalls']
         result['queue_peak'] = max(self.queue_peak, *(feed.queue_peak for feed in self.book_feeds), self.events.peak)
         result['compacted_far'] = self.events.compacted_far
         result.update(bid0_symbols=len(bids), entry_symbols=len(entries),

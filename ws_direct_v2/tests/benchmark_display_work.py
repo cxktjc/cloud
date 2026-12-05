@@ -52,7 +52,7 @@ def memory_case(market_module, timing_class, compact):
         tracemalloc.stop()
 
 
-def run_case(case, market, *, seconds, rate, label):
+def run_case(case, market, *, seconds, rate, label, mirror=False):
     trade, stats = case.trade, case.trade.session_entries
     stats.started_at = case.case.bar/1000-181
     targets=[dict(symbol=f'OLD{i}USDT',quantity=1.,entry_bar_open_ms=case.case.bar-180000,
@@ -82,7 +82,7 @@ def run_case(case, market, *, seconds, rate, label):
     # Production equal-price trade wake policy; all price transitions remain.
     market.coalesce_equal_trades=True
     stop,errors=threading.Event(),[]
-    samples,windows=[],[]
+    samples,windows,mirror_samples=[],[],[]
     start=time.perf_counter()
     def producer():
         count=0
@@ -108,9 +108,22 @@ def run_case(case, market, *, seconds, rate, label):
         finally:
             stop.set()
     thread=threading.Thread(target=producer,name='offline-three-feeds')
+    def publish_mirror():
+        try:
+            while not stop.is_set():
+                began=time.perf_counter()
+                market.write_mirror()
+                mirror_samples.append((time.perf_counter()-began)*1000)
+                stop.wait(.1)
+        except Exception as exc:
+            errors.append(repr(exc))
+            stop.set()
+    mirror_thread=threading.Thread(target=publish_mirror,name='offline-price-mirror') if mirror else None
     previous={key:sum(feed.counts.get(key,0) for feed in market.quote_feeds)
               for key in ('received','decided','overflow','rejected_backlog')}
     with hot.production_gil():
+        if mirror_thread is not None:
+            mirror_thread.start()
         thread.start()
         maintenance,feedback,report=start,start,start+min(30.,seconds)
         try:
@@ -158,10 +171,15 @@ def run_case(case, market, *, seconds, rate, label):
             assert len(trade.tracked)==16 and len(case.batches)==8
             return dict(windows=windows,counters=counts,queue_peak=market.events.peak,
                 final_queue=market.events.qsize(),latency_cache_entries=len(stats.timings._rows),
-                skips_retained=len(stats.timings._skips))
+                skips_retained=len(stats.timings._skips),
+                mirror_writes=len(mirror_samples),
+                mirror_p50_ms=round(statistics.median(mirror_samples),3) if mirror_samples else None,
+                mirror_p99_ms=round(sorted(mirror_samples)[int((len(mirror_samples)-1)*.99)],3) if mirror_samples else None)
         finally:
             stop.set()
             thread.join(5.)
+            if mirror_thread is not None:
+                mirror_thread.join(5.)
 
 
 def main():
@@ -171,6 +189,7 @@ def main():
     parser.add_argument('--rate',type=int,default=8000)
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--memory',action='store_true',help='measure retained pre-order evidence instead of sustained traffic')
+    parser.add_argument('--mirror',action='store_true',help='also run the production mirror writer every 100ms')
     parser.add_argument('--versions',nargs='+',choices=('before','after'),default=['before','after'])
     args=parser.parse_args()
     if not 1<=args.seconds<=600 or args.rate<1:
@@ -201,7 +220,7 @@ def main():
             continue
         gc.collect()
         def capture(case,market,*unused):
-            return run_case(case,market,seconds=args.seconds,rate=args.rate,label=label)
+            return run_case(case,market,seconds=args.seconds,rate=args.rate,label=label,mirror=args.mirror)
         with patch.object(hot,'feedback_case',capture),patch.object(runner,'SessionEntryStats',stats_class):
             result=hot.owner_case(trade_class,market_class,1,'feedback')
         results.append(dict(version=label,**result))
