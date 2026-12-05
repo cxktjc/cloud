@@ -238,12 +238,15 @@ class DualBook:
             return None
         return self._register_checked(candidate, check)
 
-    def reserve_pair(self, candidates, *, prices, prepare):
+    def reserve_pair(self, candidates, *, prices, prepare, checks=None):
         """One admission decision, two prepared identities, no singleton fallback."""
         if (len(candidates) != 2 or {r['strategy_leg'] for r in candidates} != {'NEW','BASE'}
                 or len({(r['symbol'],r['order_bar_open_ms']) for r in candidates}) != 1):
             raise ValueError('dual pair must share symbol and entry bar')
-        checks = [self.check_entry(r,prices=prices,prepare=prepare,paired=True) for r in candidates]
+        checks = (list(checks) if checks is not None else
+                  [self.check_entry(r,prices=prices,prepare=prepare,paired=True) for r in candidates])
+        if len(checks) != 2:
+            raise ValueError('dual pair requires two admission checks')
         # Identity, account/slot locks and valid exchange quantities remain
         # mandatory. Admission/risk is shared: either leg passing admits both.
         blockers = [(r,c) for r,c in zip(candidates,checks)

@@ -852,10 +852,11 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         # Resolve that exact identity before reading three feeds or valuing
         # unrelated incumbents; the original CID still receives all updates.
         plan_keys = {r['plan_key'] for r in plans.values()}
-        for row in (*self.tracked.values(),*self.positions.values()):
-            if row.get('plan_key') in plan_keys:
-                self._dual_owned_admission[symbol] = self._dual_templates.get(symbol), row, row['plan_key']
-                return False
+        owned_row = next((row for row in (*self.tracked.values(),*self.positions.values())
+                          if row.get('plan_key') in plan_keys),None)
+        if owned_row is not None:
+            self._dual_owned_admission[symbol] = self._dual_templates.get(symbol), owned_row, owned_row['plan_key']
+            return False
         quote = self.market.admission_quote(symbol, event=tick)
         price = quote.get('selected')
         plan_bar = next(iter(plans.values()))['order_bar_open_ms']
@@ -883,6 +884,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         # With vacancies the decision is just the fixed 1.85% comparison.
         # Do that before reading/valuing any incumbent. Full-capacity rotation
         # retains the exact existing comparison and valuation path.
+        if self.ledger.state.get('dual_pending_rotation'):
+            self._advance_dual_rotation(now)
         active_groups = (None if self.ledger.state.get('dual_pending_rotation') else self.dual_book.pending_groups())
         vacancy = active_groups is not None and len(active_groups) < MAX_PENDING_GROUPS
         ceiling = self._dual_admission_ceiling(symbol,plans,quote,{},now,
@@ -890,7 +893,17 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         if vacancy and ceiling is None:
             self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
             return False
-        prices = self._dual_prices()
+        if (not vacancy and active_groups is not None
+                and not self.ledger.state.get('dual_pending_rotation')
+                and self.dual_book.rotation_backlog_groups()):
+            self._dual_admission_ceiling(symbol,plans,quote,{},now,active_groups=active_groups)
+            self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
+            return False
+        position_symbols = {row['symbol'] for row in self.positions.values()}
+        prices = (self.market.risk_prices(position_symbols) if position_symbols else {})
+        if not vacancy and active_groups is not None:
+            incumbent_symbols = {key[0] for key in active_groups}
+            prices.update(self.market.entry_prices(incumbent_symbols))
         prices[symbol] = price
         if any(row['symbol'] not in prices for row in self.positions.values()):
             self._record_dual_admission_failure(symbol,'dual_position_valuation_unavailable',quote)
@@ -900,12 +913,29 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         if ceiling is None:
             self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
             return False
+        pair_checks = None
+        if paired:
+            rotation = self.ledger.state.get('dual_pending_rotation')
+            authorized_rotation = bool(rotation and rotation['challenger'] == symbol
+                and rotation['order_bar_open_ms'] == plan_bar)
+            pair_checks = [self.dual_book.check_entry(row,prices=prices,
+                prepare=self.client.prepare_limit,paired=True,
+                ignore_pending_capacity=authorized_rotation) for row in candidates]
+            blockers = [check for check in pair_checks
+                        if not check['ok'] and check['reason'] != 'filled_plus_entry_gross_cap']
+            if blockers or not any(check['ok'] for check in pair_checks):
+                self.dual_book.last_entry_check = dict((blockers or pair_checks)[0],
+                    paired_blocking_leg=candidates[(blockers or pair_checks).index((blockers or pair_checks)[0])]['strategy_leg'])
+                for candidate in candidates:
+                    self._record_dual_reservation_failure(candidate,prices)
+                return False
         entries = []
         source_clocks = None
         with self.ledger.dispatch_group():
             pair_rows = {}
             if paired:
-                reserved = self.dual_book.reserve_pair(candidates,prices=prices,prepare=self.client.prepare_limit)
+                reserved = self.dual_book.reserve_pair(candidates,prices=prices,
+                    prepare=self.client.prepare_limit,checks=pair_checks)
                 if reserved is None:
                     for candidate in candidates:
                         self._record_dual_reservation_failure(candidate,prices)

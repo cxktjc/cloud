@@ -72,7 +72,10 @@ class DualRotationTests(unittest.TestCase):
 
     def test_full_eight_groups_send_new_batch_before_any_cancel_ack(self):
         self.build()
-        self.h.event('N8USDT',price=1.015)
+        incumbent_reads = Mock(wraps=self.trade.market.entry_prices)
+        with patch.object(self.trade.market,'entry_prices',incumbent_reads):
+            self.h.event('N8USDT',price=1.015)
+        incumbent_reads.assert_called_once_with({f'N{i}USDT' for i in range(8)})
         origin = self.origin()
         self.assertEqual(len(origin['victims']),2)
         self.assertEqual(len(self.trade.dual_book.pending_groups()),8)
@@ -146,11 +149,29 @@ class DualRotationTests(unittest.TestCase):
         self.assertTrue(all(not row.get('cancel_requested') for row in self.trade.tracked.values()))
         self.assertIsNone(self.pending())
 
+    def test_pair_sizing_checks_are_not_repeated_during_reservation(self):
+        self.build(1)
+        original = self.trade.dual_book.check_entry
+        with patch.object(self.trade.dual_book,'check_entry',wraps=original) as checks:
+            self.h.event('N8USDT',price=1.0185)
+        self.assertEqual(checks.call_count,2)
+        self.assertEqual(len(self.h.batches),2)
+
+    def test_full_capacity_rotation_backlog_rejects_before_reading_market_prices(self):
+        self.build()
+        self.h.event('N8USDT',price=1.015)
+        with patch.object(self.trade.market,'entry_prices',side_effect=AssertionError(
+                'rotation backlog must not rank incumbents')):
+            with patch.object(self.trade.market,'risk_prices',side_effect=AssertionError(
+                    'rotation backlog rejection must not value positions')):
+                self.h.event('BUSDT',price=1.013)
+        self.assertEqual(len(self.h.batches),9)
+        self.assertEqual(self.trade._dual_rotation_last['reason'],'retiring_backlog')
+
     def test_vacancy_does_not_need_incumbent_quotes_to_add_at_initial_boundary(self):
         self.build(1)
-        original = self.trade._dual_prices
-        with patch.object(self.trade,'_dual_prices',side_effect=lambda:
-                {s:p for s,p in original().items() if s!='N0USDT'}):
+        with patch.object(self.trade.market,'entry_prices',side_effect=AssertionError(
+                'vacancy admission must not read incumbent quotes')):
             self.h.event('N8USDT',price=1.0185)
         self.assertEqual(len(self.h.batches),2)
         self.assertEqual(len(self.trade.dual_book.pending_groups()),2)
@@ -177,9 +198,11 @@ class DualRotationTests(unittest.TestCase):
 
     def test_missing_fresh_incumbent_quote_does_not_guess_a_victim(self):
         self.build()
-        original = self.trade._dual_prices
-        with patch.object(self.trade,'_dual_prices',side_effect=lambda:
-                {s:p for s,p in original().items() if s!='N0USDT'}):
+        original = self.trade.market.entry_prices
+        def missing(symbols=None):
+            prices = original(symbols)
+            return {symbol:price for symbol,price in prices.items() if symbol!='N0USDT'}
+        with patch.object(self.trade.market,'entry_prices',side_effect=missing):
             self.h.event('N8USDT',price=1.010)
         self.assertIsNone(self.pending())
         self.trade.client.cancel.assert_not_called()

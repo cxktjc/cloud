@@ -124,13 +124,13 @@ class DualRotationMixin:
             self._rotation_note('fill_vacancies_first',challenger=symbol,
                 active_groups=len(active_groups),challenger_gap=gap)
             return .0185 if at_most(gap,.0185) else None
-        policy = POLICY
-        if not at_most(gap,policy.cancel_gap):
-            return None
         retiring = self.dual_book.rotation_backlog_groups()
         if retiring:
             self._rotation_note('retiring_backlog',challenger=symbol,
                 retiring_groups=len(retiring),challenger_gap=gap)
+            return None
+        policy = POLICY
+        if not at_most(gap,policy.cancel_gap):
             return None
         grouped = {}
         for row in self.tracked.values():
