@@ -209,7 +209,8 @@ class TradeViewConfig(ViewConfig):
 
 WS_DIRECT_MODE = "ws_direct_v2"
 WS_BOOK_SOURCE = os.environ.get('V9711_BOOK_SOURCE', 'direct').strip().lower()
-WS_MIRROR_SECONDS = env_float("V9711_WS_MIRROR_SECONDS", 0.1)
+# Signal price-file mirror only; Trade decisions use in-memory market feeds.
+WS_MIRROR_SECONDS = max(5.0, env_float("V9711_WS_MIRROR_SECONDS", 5.0))
 WS_MAX_QUEUE_AGE_SECONDS = env_float("V9711_WS_MAX_QUEUE_AGE_SECONDS", 0.5)
 # Separate the age of ordinary-order evidence from market/mirror backlog policy.
 WS_ENTRY_QUOTE_MAX_AGE_SECONDS = min(WS_MAX_QUEUE_AGE_SECONDS, max(.01,

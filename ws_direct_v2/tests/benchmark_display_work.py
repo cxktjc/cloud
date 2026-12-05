@@ -114,7 +114,7 @@ def run_case(case, market, *, seconds, rate, label, mirror=False):
                 began=time.perf_counter()
                 market.write_mirror()
                 mirror_samples.append((time.perf_counter()-began)*1000)
-                stop.wait(.1)
+                stop.wait(max(.02, cfg.WS_MIRROR_SECONDS))
         except Exception as exc:
             errors.append(repr(exc))
             stop.set()
@@ -189,7 +189,7 @@ def main():
     parser.add_argument('--rate',type=int,default=8000)
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--memory',action='store_true',help='measure retained pre-order evidence instead of sustained traffic')
-    parser.add_argument('--mirror',action='store_true',help='also run the production mirror writer every 100ms')
+    parser.add_argument('--mirror',action='store_true',help='also run the production mirror writer at its configured interval')
     parser.add_argument('--versions',nargs='+',choices=('before','after'),default=['before','after'])
     args=parser.parse_args()
     if not 1<=args.seconds<=600 or args.rate<1:
