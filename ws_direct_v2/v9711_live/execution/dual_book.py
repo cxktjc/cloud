@@ -106,6 +106,12 @@ class DualBook:
     def rotation_retiring_groups(self):
         return self.physical_pending_groups()-self.pending_groups()
 
+    def rotation_backlog_groups(self):
+        # A partly marked pair is not yet credited out of the active limit,
+        # but it still belongs to the one-at-a-time rotation backlog.
+        return {pending_group_key(row) for row in self.orders.values()
+                if not row.get('signal_follow') and row.get('rotation_retiring')}
+
     def follow_count(self):
         return sum(bool(row.get('signal_follow')) for row in self.orders.values())
 

@@ -190,7 +190,10 @@ def rotation_lines(data):
         return []
     lines = ['普通挂单距离换组: 已启用；先补满8组，未满按1.85%新增，不因比较撤旧；'
              '满8组改善≥0.22个百分点，旧组距离相近时≥0.10个百分点；'
-             '新组直接batch，换单旧组单独待撤，不等撤单确认。']
+             '新组直接batch，换单旧组单独待撤，不等撤单确认；上一旧组待撤积压清零前暂停下一轮满组换单。']
+    backlog = int(data.get('rotation_backlog_groups') or 0)
+    if backlog:
+        lines.append(f'  换单积压保护: 旧组待撤{backlog}组，暂停再次满组替换；普通空位仍按1.85%准入补位。')
     pending = data.get('pending')
     if pending:
         lines.append(f'  换组进行中: {pending["victim"]} → {pending["challenger"]} '
@@ -205,6 +208,7 @@ def rotation_lines(data):
         victim_filled='旧组成交，取消换组预留',challenger_plan_changed='新候选计划已变化',
         signal_unavailable='Signal不可用',order_bar_expired='原入场bar到期',
         reserved='换组预留已登记',replacement_registered='新组已登记发送',
+        retiring_backlog='旧换单组仍待撤，暂停第二轮满组替换',
         fill_vacancies_first='未满8组，优先新增，不比较撤旧',
         rotation_requires_full_capacity='旧版未满8组换单许可已失效，原委托继续精确核对')
     if last:

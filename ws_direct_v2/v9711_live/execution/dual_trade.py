@@ -75,7 +75,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_capacity_available = 0
         self._dual_admission_blocked_this_turn = False
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261205-dual-quote-retry-dispatch-v30'
+        self._runtime_source['build'] = '20261205-dual-rotation-backlog-v31'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -1306,6 +1306,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             comparison['capacity'].update(pending_counts, pending_group_count=len(groups),
                 physical_pending_group_count=len(self.dual_book.physical_pending_groups()),
                 rotation_retiring_group_count=len(self.dual_book.rotation_retiring_groups()),
+                rotation_backlog_group_count=len(self.dual_book.rotation_backlog_groups()),
                 pending_order_leg_count=len(ordinary),
                 pending_cancel_leg_count=sum(bool(r.get('cancel_requested')) for r in ordinary),
                 signal_follow_max_pending_orders=MAX_FOLLOW_ORDERS,signal_follow_position_stop=MAX_LEGS,

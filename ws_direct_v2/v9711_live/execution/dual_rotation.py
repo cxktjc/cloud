@@ -40,6 +40,11 @@ class DualRotationMixin:
             reason = 'signal_unavailable'
         elif self._rotation_plan_signature(plans) != pending['challenger_plans']:
             reason = 'challenger_plan_changed'
+        pending_cids = {victim['client_order_id'] for victim in pending['victims']}
+        older_backlog = {pending_group_key(row) for cid,row in self.tracked.items()
+                         if row.get('rotation_retiring') and cid not in pending_cids}
+        if older_backlog:
+            reason = 'retiring_backlog'
         terminal = []
         for victim in pending['victims']:
             cid = victim['client_order_id']
@@ -52,7 +57,8 @@ class DualRotationMixin:
             terminal.append(not row and past.get('cid') == cid and past.get('status') in TERMINAL
                             and float(past.get('executed_qty') or 0) == 0)
         if reason:
-            self._rotation_note(reason,victim=pending['victim'],challenger=pending['challenger'])
+            self._rotation_note(reason,victim=pending['victim'],challenger=pending['challenger'],
+                retiring_groups=len(older_backlog) if reason == 'retiring_backlog' else None)
             self.ledger.state['dual_pending_rotation'] = None
             self.ledger.save()
             LOG.info('dual rotation cleared victim=%s challenger=%s reason=%s',
@@ -120,6 +126,11 @@ class DualRotationMixin:
             return .0185 if at_most(gap,.0185) else None
         policy = POLICY
         if not at_most(gap,policy.cancel_gap):
+            return None
+        retiring = self.dual_book.rotation_backlog_groups()
+        if retiring:
+            self._rotation_note('retiring_backlog',challenger=symbol,
+                retiring_groups=len(retiring),challenger_gap=gap)
             return None
         grouped = {}
         for row in self.tracked.values():
@@ -231,6 +242,7 @@ class DualRotationMixin:
 
     def _dual_rotation_feedback(self):
         pending = self.ledger.state.get('dual_pending_rotation')
+        backlog = self.dual_book.rotation_backlog_groups()
         return dict(enabled=True,comparison='signed_gap_to_NEW_anchor_or_BASE_only',
             minimum_groups=MAX_PENDING_GROUPS,fill_vacancies_first=True,
             improvement=POLICY.improvement,crowded_improvement=POLICY.crowded_improvement,
@@ -238,6 +250,8 @@ class DualRotationMixin:
             pending=dict(pending) if pending else None,last=getattr(self,'_dual_rotation_last',{}),
             cancel_terminal_before_slot_reuse=False,max_groups=MAX_PENDING_GROUPS,
             retiring_groups=len(self.dual_book.rotation_retiring_groups()),
+            rotation_backlog_groups=len(backlog),
+            rotation_blocked_by_backlog=bool(backlog),
             physical_groups=len(self.dual_book.physical_pending_groups()))
 
     def _restore_dual_rotation(self, rejected):
