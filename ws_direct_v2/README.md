@@ -282,16 +282,16 @@ signal 文件改为后台读取，行情判断不再逐条检查文件；读取�
 trade 同时订阅相同 `config/symbols.txt` 币池的 `aggTrade` 与逐币 `bookTicker`。
 bookTicker 从 `/public/ws` 的单条批量 `SUBSCRIBE` 读取 `b`（买一价）、`B`（买一量），只使用最优一档，不维护多档深度簿；aggTrade 使用 `/market/ws` 后发送 `SUBSCRIBE`。
 两路独立分组、连接和重连代次，任意有效事件都进入同一状态线程触发判断。
-aggTrade 每连接最多 100 个币对；bookTicker 每连接最多 50 个币对，继续订阅完整币池；647 币时分别为 aggTrade 7 组、bookTicker 13 组。
+aggTrade 每连接最多 100 个币对；bookTicker 每连接最多 135 个币对，继续订阅完整币池；647 币时分别为 aggTrade 7 组、bookTicker 5 组（135×4+107）。
 aggTrade 每组连接 `/market/ws` 后发送一次 `SUBSCRIBE`，`params` 包含本组全部
-`symbol@aggTrade`，每次重连重新发送。bookTicker 每组连接 `/public/ws` 后发送一条包含最多 50 个
+`symbol@aggTrade`，每次重连重新发送。bookTicker 每组连接 `/public/ws` 后发送一条包含最多 135 个
 `symbol@bookTicker` 的 `SUBSCRIBE`，每次重连重新发送。订阅确认不代替首笔有效行情，不刷新行情时效。
 启动时先按组号逐个连接全部 depth，再逐个连接 tick；前组握手并发送订阅后等 1 秒再启动后组。
 首轮连接失败也会记录错误并等待 1 秒后继续后组，该组独立按原规则重试；不把失败当作行情就绪。
 该间隔只用于首次启动，已建立连接继续接收，不阻塞交易状态线程；启动中停止也会取消待启动组。
 单组握手/发送订阅最多等待35秒，超时后继续后组，该组独立恢复。所有行情组共享最多2个并发建连、
 建连开始至少间隔0.25秒；故障重试另加随机错峰，已连接的读取循环不受此限制。
-bookTicker 去重使用自己的50币分组代次，独立于 aggTrade 的100币分组。
+bookTicker 去重使用自己的135币分组代次，独立于 aggTrade 的100币分组。
 连接日志包含唯一ID、远端及本地端口、首次异常堆栈和原始/有效/已决策三类时间。
 只读原始接收与正式consumer对照命令、测速及未确认事项见
 [WS诊断与修复记录](VALIDATION_WS_DIAGNOSTICS_20261203.md)。

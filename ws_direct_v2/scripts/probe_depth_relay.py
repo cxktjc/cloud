@@ -16,7 +16,7 @@ from v9711_live.execution.ws_market import DualMarket
 
 
 async def run(args):
-    market=DualMarket(load_symbols(args.symbols_file),cfg.PRICE_FILE,book_source='relay',book_group_size=args.group_size,
+    market=DualMarket(load_symbols(args.symbols_file),cfg.PRICE_FILE,book_source='relay',relay_group_size=args.group_size,
         relay_options=dict(host=args.bind,port=args.port,secret=wire.secret_from_env(args.secret_file),shards=args.shards,
             allowed_peers=args.allow_peer if args.allow_peer is not None else os.environ.get('V9711_DEPTH_RELAY_ALLOWED_PEERS','')))
     stop=asyncio.Event()

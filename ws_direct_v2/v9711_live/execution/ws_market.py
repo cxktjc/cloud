@@ -783,10 +783,16 @@ class DirectMarket:
 
 class DualMarket(DirectMarket):
     """Independent aggTrade/bookTicker feeds; only aggTrade values mark positions."""
-    def __init__(self, symbols, output, *, group_size=100, book_group_size=50,
-                 book_source=None, relay_options=None, **kwargs):
+    def __init__(self, symbols, output, *, group_size=100, book_group_size=135,
+                 relay_group_size=50, book_source=None, relay_options=None, **kwargs):
         super().__init__(symbols, output, group_size=group_size, **kwargs)
-        self.book = DirectMarket(symbols, output, group_size=book_group_size,
+        self.book_source = cfg.WS_BOOK_SOURCE if book_source is None else book_source
+        if self.book_source not in ('direct', 'relay'):
+            raise ValueError('V9711_BOOK_SOURCE must be direct or relay')
+        # Relay shard/group IDs are produced upstream using the configured
+        # relay group size; local direct bookTicker has its own 135-symbol map.
+        book_cache_group_size = relay_group_size if self.book_source == 'relay' else book_group_size
+        self.book = DirectMarket(symbols, output, group_size=book_cache_group_size,
                                  source='bid0', dedupe_unchanged=True, **kwargs)
         self.book.events = self.events  # one owner, distinct per-feed generations
         self.book.root_market = self
@@ -794,9 +800,6 @@ class DualMarket(DirectMarket):
         self.book.update_book = self.update_book
         self._book_ids = {}
         self._entry_reject_cutoffs = {}  # Owner-only, process-local; never a valuation cutoff.
-        self.book_source = cfg.WS_BOOK_SOURCE if book_source is None else book_source
-        if self.book_source not in ('direct', 'relay'):
-            raise ValueError('V9711_BOOK_SOURCE must be direct or relay')
         self.depth_relay = None
         self.direct_book = None
         if self.book_source == 'relay':

@@ -753,26 +753,26 @@ class BookReceiverTests(unittest.IsolatedAsyncioTestCase):
         state.group_received.assert_called_once_with(1)
         state.group_failed.assert_not_called()
 
-    async def test_dual_receiver_uses_50_symbol_book_and_100_symbol_trade_groups(self):
+    async def test_dual_receiver_uses_135_symbol_book_and_100_symbol_trade_groups(self):
         with tempfile.TemporaryDirectory() as directory:
             symbols = [f'TEST{i:04d}USDT' for i in range(647)]
             market = DualMarket(symbols, Path(directory)/'prices.json')
             self.assertEqual([len(group) for group in market.groups], [100]*6+[47])
-            self.assertEqual([len(group) for group in market.book.groups], [50]*12+[47])
+            self.assertEqual([len(group) for group in market.book.groups], [135]*4+[107])
             calls = []
             async def consume(group, state, **kw):
                 self.assertIsNone(kw['read_timeout'])
                 self.assertIsNone(kw['reconnect_before'])
                 calls.append((kw['stream_kind'], tuple(group), kw['base'], kw['subscribe']))
                 kw['startup_done'].set()
-                if len(calls) == 20:
+                if len(calls) == 12:
                     kw['stop'].set()
                 await kw['stop'].wait()
             with patch.object(ticker_ws, 'consume_group', side_effect=consume), \
                     patch.object(market, '_startup_pause', new_callable=AsyncMock) as pause:
                 await market._receive()
-            self.assertEqual(pause.await_count, 19)
-            self.assertEqual([s for s,g,b,sub in calls], ['bookTicker']*13+['aggTrade']*7)
+            self.assertEqual(pause.await_count, 11)
+            self.assertEqual([s for s,g,b,sub in calls], ['bookTicker']*5+['aggTrade']*7)
             self.assertEqual([g for s,g,b,sub in calls if s == 'aggTrade'],
                              [tuple(group) for group in market.groups])
             for stream in ('aggTrade', 'bookTicker'):
@@ -782,6 +782,17 @@ class BookReceiverTests(unittest.IsolatedAsyncioTestCase):
                                 for s,g,b,sub in calls if s == 'bookTicker'))
             self.assertTrue(all('/market/ws' in b and sub for s,g,b,sub in calls
                                 if s == 'aggTrade'))
+
+    async def test_relay_grouping_stays_independent_of_135_symbol_bookticker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            symbols = [f'TEST{i:04d}USDT' for i in range(647)]
+            market = DualMarket(symbols, Path(directory)/'prices.json', book_source='relay',
+                relay_group_size=50,
+                relay_options=dict(host='127.0.0.1', port=0, secret=b'x'*32, shards=2))
+            self.assertEqual([len(group) for group in market.book.groups], [50]*12+[47])
+            self.assertEqual([len(group) for group in market.direct_book.groups], [135]*4+[107])
+            self.assertEqual(market.book.group_for[symbols[50]], 2)
+            self.assertEqual(market.direct_book.group_for[symbols[50]], 1)
 
     async def test_next_connection_waits_one_second_after_previous_subscription(self):
         with tempfile.TemporaryDirectory() as directory:
