@@ -38,6 +38,7 @@ class FeedbackWriter:
             self._max_encode_ms = max(self._max_encode_ms, encode_ms)
             self._pending = (self._submitted, snapshot)
             self._condition.notify_all()
+        return snapshot  # Also serves the terminal; serialize the same owner tree only once.
 
     def health(self):
         with self._condition:

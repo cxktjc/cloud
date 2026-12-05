@@ -164,7 +164,7 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
     def _write_feedback_payload(self, payload):
         if self._feedback_writer is None:
             return super()._write_feedback_payload(payload)
-        self._feedback_writer.submit(payload)
+        return self._feedback_writer.submit(payload)
 
     def _refresh_precision_readiness(self):
         # Only startup/maintenance reads the cache; no extra file read per tick.

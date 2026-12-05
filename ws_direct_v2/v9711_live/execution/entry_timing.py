@@ -22,6 +22,21 @@ class EntryTimings:
         self._skip_evidence = {}
         self._summary_cache = None
         self.revision = 0
+        self._order_revision = 0  # Skipped candidate reasons do not change send-time percentiles.
+        self._skip_plan_versions = OrderedDict()
+
+    def diagnostic_revision(self, entries):
+        """Unrelated candidates cannot invalidate old unfilled-entry details."""
+        with self._lock:
+            return (self._order_revision, tuple(self._skip_plan_versions.get(
+                (row['symbol'],row['entry_bar_open_ms'],row['signal_session_id']),0) for row in entries))
+
+    def _skip_plan_changed(self, key):
+        plan = key[:3]
+        self._skip_plan_versions[plan] = self.revision+1
+        self._skip_plan_versions.move_to_end(plan)
+        while len(self._skip_plan_versions) > 8192:
+            self._skip_plan_versions.popitem(last=False)
 
     def register(self, symbol, cid, row, *, session_id=''):
         context = dict(row.get('_entry_timing_context') or {})
@@ -51,12 +66,14 @@ class EntryTimings:
             # The 512-sample panel is not the eviction queue for the 2048-row index.
             if len(self._rows) > 2048:
                 _, evicted = self._rows.popitem(last=False)
+                self._errors.pop(evicted['client_order_id'],None)
                 plan = (evicted['symbol'], evicted['order_bar_open_ms'], evicted['signal_session_id'])
                 bucket = self._plans[plan]
                 bucket.popleft()  # global oldest is also the oldest of this plan
                 if not bucket:
                     del self._plans[plan]
             self.revision += 1
+            self._order_revision += 1
 
     def mark(self, cid, stage, *, transport=None):
         self.mark_at(cid, stage, time.monotonic_ns(), time.time()*1000, transport=transport)
@@ -71,6 +88,7 @@ class EntryTimings:
             if transport is not None:
                 row['transport'] = transport
             self.revision += 1
+            self._order_revision += 1
 
     def outcome(self, cid, **fields):
         """Thread-safe diagnostics; status/fill updates remain owner-only."""
@@ -98,6 +116,7 @@ class EntryTimings:
                 if len(self._errors) > 64:
                     self._errors.popitem(last=False)
             self.revision += 1
+            self._order_revision += 1
 
     def quote_check(self, cid, detail):
         """Worker-only quote audit; no status, fills or execution-ledger writes."""
@@ -240,9 +259,11 @@ class EntryTimings:
                 self._skip_evidence.setdefault(key,{})[reason] = record
             self._skips[key] = reason
             self._skips.move_to_end(key)
+            self._skip_plan_changed(key)
             if len(self._skips) > 8192:
                 evicted,_ = self._skips.popitem(last=False)
                 self._skip_evidence.pop(evicted,None)
+                self._skip_plan_changed(evicted)
             self.revision += 1
             return copy.deepcopy(record)
 
@@ -252,7 +273,7 @@ class EntryTimings:
                   'socket_entered', 'socket_ready', 'checked', 'encoded', 'send')
         keys = tuple('_'+name+'_ns' for name in fields)
         with self._lock:
-            revision = self.revision
+            revision = self._order_revision
             if self._summary_cache is not None and self._summary_cache[0] == revision:
                 return self._summary_cache[1]
             # Copy only bounded timestamp fields, then sort outside the lock.
@@ -307,7 +328,7 @@ class EntryTimings:
             ('encoded_to_send', 'encoded', 'send'),
             ('worker_to_send', 'worker', 'send'))}
         with self._lock:
-            if self.revision == revision:
+            if self._order_revision == revision:
                 self._summary_cache = (revision, result)
         return result
 

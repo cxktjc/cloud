@@ -59,5 +59,17 @@ class ReservationLogTests(unittest.TestCase):
         detail = json.loads(self.logger.debug.call_args.args[1])
         self.assertEqual(len(detail['occupied_legs']),16)
 
+    def test_info_admission_log_is_compact_without_mutating_full_evidence(self):
+        evidence=self.evidence(1)
+        evidence.update(stage='admission',quote_history=[dict(source='bookTicker',price='1.01',
+            event_time_ms=10,exchange_time_ms=9,receive_time_epoch_ms=11,
+            unused='x'*4000) for _ in range(96)])
+        self.log.record(evidence,now=100.)
+        summary=self.last_summary()
+        self.assertNotIn('quote_history',summary)
+        self.assertEqual(summary['last_quote']['event_time_ms'],10)
+        self.assertLess(len(self.logger.info.call_args.args[1]),1000)
+        self.assertEqual(len(evidence['quote_history']),96)
+
 
 if __name__=='__main__':unittest.main()

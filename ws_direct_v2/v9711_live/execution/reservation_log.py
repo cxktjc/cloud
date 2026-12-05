@@ -28,7 +28,12 @@ class ReservationLog:
                 ('stage','tick','bid0','selected','quote_reason','quote_time_ms','quote_received_ms','rotation')})
             quote_history = evidence.get('quote_history') or []
             if quote_history:
-                bucket['state']['quote_history'] = quote_history[-24:]
+                # Full near-limit histories stay in exact diagnostic evidence
+                # and opt-in DEBUG. INFO only needs the most recent clock/price;
+                # encoding 24 complete frames here blocks the order owner.
+                latest = quote_history[-1]
+                bucket['state']['last_quote'] = {field:latest.get(field) for field in (
+                    'source','price','event_time_ms','exchange_time_ms','receive_time_epoch_ms')}
         self._emit(key, bucket, now=now)
         if self.logger.isEnabledFor(logging.DEBUG):
             self.logger.debug('dual reservation rejected snapshot=%s',

@@ -16,6 +16,7 @@ from .quote_queue import QuoteQueue
 import threading
 import time
 from dataclasses import dataclass
+from types import SimpleNamespace
 from pathlib import Path
 from .. import config as cfg
 from ..contracts import atomic_write_json, utc_now_iso
@@ -27,7 +28,7 @@ RECEIVER_STARTUP_TIMEOUT = 35.
 RECOVERED_ERROR_HIDE_SECONDS = 10 * 60
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Tick:
     symbol: str
     price: str
@@ -49,13 +50,22 @@ class Tick:
     observation_only: bool = False  # Historical event; must never replace current/valuation prices.
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class QuoteObservation:
     received_ns: int
     exchange_ms: int
     event_ms: int
     outcome: str
     relay_timing: tuple | None = None
+
+
+@dataclass(frozen=True)
+class PresentationPrices:
+    """Read-only display snapshot, never admission, valuation or send authority."""
+    views: tuple
+    direct_book_fresh: int | None
+    healthy: bool
+    captured_epoch: float
 
 
 @dataclass(frozen=True)
@@ -123,13 +133,20 @@ class QuoteHistory:
             ring.append(tick)
             self.rows.move_to_end(tick.symbol)
 
-    def snapshot(self, symbol, *, since_ns=None, until_ns=None, limit=256):
+    def snapshot(self, symbol, *, since_ns=None, until_ns=None, limit=256, latest_per_source=False):
         with self.lock:
             ring = tuple(self.rows.get(symbol, ()))
         if since_ns is not None:
             ring = tuple(t for t in ring if t.received_ns >= since_ns)
         if until_ns is not None:
             ring = tuple(t for t in ring if t.received_ns <= until_ns)
+        if latest_per_source:
+            latest = {}
+            for tick in reversed(ring):
+                latest.setdefault(tick.source,tick)
+                if len(latest) == 3:
+                    break
+            ring = tuple(reversed(tuple(latest.values())))
         if limit > 0:
             ring = ring[-limit:]
         return [dict(source=t.source, price=t.price, quantity=t.quantity, trade_qty=t.trade_qty,
@@ -542,7 +559,7 @@ class DirectMarket:
                 rows[self._volume_bar] = self.counts['received']-self._volume_bar_base
             return rows
 
-    def metrics(self, *, fresh_prices=None, decision_percentiles=True):
+    def metrics(self, *, fresh_prices=None, decision_percentiles=True, stream_healthy=None):
         with self._lock:
             now = time.monotonic()
             previous, counts = self._rate_sample
@@ -563,7 +580,8 @@ class DirectMarket:
                         receive_per_second=rates['received'], decide_per_second=rates['decided'],
                         enqueue_per_second=rates['enqueued'], unchanged_per_second=rates['unchanged'],
                         expired_per_second=rates['rejected_backlog'], old_per_second=rates['rejected_old'],
-                        discarded_per_second=rates['overload_discarded'], healthy=self.healthy(),
+                        discarded_per_second=rates['overload_discarded'],
+                        healthy=self.healthy() if stream_healthy is None else stream_healthy,
                         screened_far_per_second=rates['screened_far'],
                         subscribed=len(self.symbols), received_symbols=received_symbols,
                         fresh_symbols=len(self.prices() if fresh_prices is None else fresh_prices),
@@ -935,6 +953,54 @@ class DualMarket(DirectMarket):
                 entries[symbol] = selected
         return ticks, bids, entries
 
+    def presentation_prices(self):
+        """Copy feed references under three short locks; calculate outside them.
+
+        This replaces thousands of lock acquisitions in each full feedback
+        scan. It deliberately leaves live owner/admission/send reads alone.
+        Frozen quote references preserve each feed's processed-price ordering,
+        equal-price refresh, generations, health, TTL and retry watermarks.
+        """
+        clock = self._quote_clock()
+        feeds = []
+        for feed in self.quote_feeds:
+            with feed._lock:
+                feeds.append(SimpleNamespace(source=feed.source,
+                    processed=dict(feed.processed), latest_ingress=dict(feed.latest_ingress),
+                    generation=dict(feed.generation), errors=dict(feed.errors),
+                    receipts=dict(feed.receipts), overloaded=feed.overloaded,
+                    dedupe_unchanged=feed.dedupe_unchanged, coalesce_equal_trades=feed.coalesce_equal_trades,
+                    _price_run_start=dict(feed._price_run_start),
+                    relay_max_age_seconds=getattr(feed,'relay_max_age_seconds',cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS)))
+        ticks, bids, entries = {}, {}, {}
+        healthy, fresh_direct = False, 0 if self.direct_book is not None else None
+        for symbol in self.symbols:
+            cutoffs = self._entry_reject_cutoffs.get(symbol, {})
+            best_tick, best_bid, entry_tick = None, None, None
+            for index, feed in enumerate(feeds):
+                tick = DirectMarket.quote_tick(feed,symbol,feed.processed.get(symbol))
+                price = self._locked_quote_price(feed,tick,clock)
+                healthy = healthy or price is not None
+                if index == 0:
+                    if price is not None:
+                        ticks[symbol] = price
+                        if tick.receive_seq > cutoffs.get(feed.source,0):
+                            entry_tick = price
+                elif price is not None and tick.receive_seq > cutoffs.get(feed.source,0):
+                    if best_tick is None or (tick.exchange_ms,tick.received_ns) > (best_tick.exchange_ms,best_tick.received_ns):
+                        best_tick, best_bid = tick, price
+                if feed.source == 'bookTicker':
+                    latest = feed.latest_ingress.get(symbol)
+                    fresh_direct += int(latest is not None and latest.receive_seq > 0
+                        and (clock[2]-latest.received_ns)/1e9 <= cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS
+                        and self._locked_quote_price(feed,latest,clock) is not None)
+            if best_bid is not None:
+                bids[symbol] = best_bid
+            selected = best_bid if entry_tick is None else entry_tick if best_bid is None else min(entry_tick,best_bid)
+            if selected is not None:
+                entries[symbol] = selected
+        return PresentationPrices((ticks,bids,entries),fresh_direct,healthy,clock[1])
+
     def entry_quote(self, symbol):
         clock = self._quote_clock()
         tick = self._quote(self, symbol, clock=clock)
@@ -1296,12 +1362,16 @@ class DualMarket(DirectMarket):
             return self.feed_for(tick.source).decide(tick, callback)
         return super().decide(tick, callback)
 
-    def metrics(self, *, price_views=None):
+    def metrics(self, *, price_views=None, presentation=None):
         # A feedback cycle already values the full candidate pool. Reuse that
         # presentation snapshot instead of locking and scanning every feed a
         # second time. Admission and send guards never consume this argument.
-        ticks, bids, entries = self.price_maps() if price_views is None else price_views
-        result = super().metrics(fresh_prices=ticks, decision_percentiles=False)
+        ticks, bids, entries = (presentation.views if presentation is not None else
+                               self.price_maps() if price_views is None else price_views)
+        result = super().metrics(fresh_prices=ticks, decision_percentiles=False,
+            stream_healthy=presentation.healthy if presentation is not None else None)
+        if presentation is not None:
+            result['price_snapshot_epoch'] = presentation.captured_epoch
         values = sorted(self.latencies_us + [v for feed in self.book_feeds for v in feed.latencies_us])
         for suffix, fraction in (('p50', .5), ('p95', .95), ('p99', .99)):
             result['receive_to_decision_us_'+suffix] = values[int((len(values)-1)*fraction)] if values else None
@@ -1342,7 +1412,8 @@ class DualMarket(DirectMarket):
             with feed._lock:
                 result['bookTicker_errors'] = dict(feed.errors)
             result['bookTicker'] = dict(received=feed.counts['received'], decided=feed.counts['decided'],
-                fresh_symbols=sum(self._admission_evidence(feed,s,0,clock,None)[0] is not None for s in self.symbols),
+                fresh_symbols=(presentation.direct_book_fresh if presentation is not None else
+                    sum(self._admission_evidence(feed,s,0,clock,None)[0] is not None for s in self.symbols)),
                 endpoint=ticker_ws.BOOK_SUBSCRIBE_WS_BASE)
         result['recent_errors'] = sorted(self.recent_errors()+[r for feed in self.book_feeds for r in feed.recent_errors()],
                                          key=lambda row: row['last_epoch'], reverse=True)[:5]

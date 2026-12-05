@@ -72,7 +72,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_capacity_available = 0
         self._dual_admission_blocked_this_turn = False
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261205-dual-ack-replay-v26'
+        self._runtime_source['build'] = '20261205-dual-display-work-v27'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -1036,6 +1036,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 continue
             def details():
                 rotation = getattr(self,'_dual_rotation_last',{})
+                full_history = LOG.isEnabledFor(logging.DEBUG)
                 return dict(stage='admission',reason=reason,symbol=symbol,
                     strategy_leg=candidate['strategy_leg'],order_bar_open_ms=candidate['order_bar_open_ms'],
                     signal_limit_price=candidate['limit_price'],
@@ -1045,7 +1046,9 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                     pending_groups=len(self.dual_book.pending_groups()),pending_group_cap=MAX_PENDING_GROUPS,
                     follow_orders=self.dual_book.follow_count(),follow_order_cap=MAX_FOLLOW_ORDERS,
                     quote_history=self.market.quote_history.snapshot(symbol,
-                        since_ns=time.monotonic_ns()-self.market.quote_history.window_ns, limit=96),
+                        since_ns=time.monotonic_ns()-self.market.quote_history.window_ns, limit=96,
+                        latest_per_source=not full_history),
+                    quote_history_scope='full_window' if full_history else 'latest_per_source',
                     rotation=(dict(rotation) if reason == 'dual_admission_distance_rejected'
                               and rotation.get('challenger') == symbol else {}))
             evidence = self.session_entries.timings.skipped(symbol,candidate,
@@ -1211,7 +1214,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             # Presentation only: retain original diagnostics at the existing
             # three-second cadence, outside quote admission and request work.
             templates = payload.get('candidate_templates') or []
-            presentation_views = self.market.price_maps()
+            presentation = self.market.presentation_prices()
+            presentation_views = presentation.views
             template_symbols = {r['symbol'] for r in templates}
             template_prices = {s:p for s,p in presentation_views[2].items() if s in template_symbols}
             priced = sum(r['symbol'] in template_prices for r in templates)
@@ -1242,7 +1246,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                                                     for r in self.tracked.values()),
                 pending_cap_unit='symbol_entry_bar',total_entry_order_leg_count=len(self.tracked))
             self._maintenance_checkpoint('feedback_comparison')
-            ws = self.market.metrics(price_views=presentation_views)
+            ws = self.market.metrics(presentation=presentation)
             ws.update(runtime=self._runtime_source,entry_latency=self.session_entries.timings.summary(),
                 owner_work=self._owner_work.snapshot(),
                 dual_opportunity_bars=self._dual_opportunity_snapshot(now),
@@ -1309,8 +1313,12 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 external_flat_pending=dict(self.ledger.state['dual_external_flat_seen']),
                 ws_direct=ws,
                 network_io=self._network_io.health() if self._network_io else dict(enabled=False))
-            self._write_feedback_payload(feedback)
+            encoded = self._write_feedback_payload(feedback)
             self._maintenance_checkpoint('feedback_encode_submit')
-            self.view.render(force=self.once, **feedback)
+            if (self._background_terminal is not None and self.view is self._background_terminal
+                    and isinstance(encoded,str)):
+                self.view.render_encoded(encoded,force=self.once)
+            else:
+                self.view.render(force=self.once, **feedback)
             self._maintenance_checkpoint('feedback_diagnostics_publish')
             self._dual_last_feedback = now

@@ -186,7 +186,8 @@ class SessionEntryStats:
     def snapshot(self, *, max_rows: int = 12) -> dict[str, Any]:
         """Stable, cached display data; no clocks/ages that force periodic redraws."""
         limit = max(0, int(max_rows))
-        timing_revision = self.timings.revision
+        timing_revision = self.timings.diagnostic_revision(
+            self._cache['recent_unfilled_entries'] if self._cache is not None else ())
         if (self._cache is not None and self._cache_limit == limit
                 and self._cache_timing_revision == timing_revision):
             return self._cache
@@ -194,6 +195,10 @@ class SessionEntryStats:
         active = sum(bool(entry['signal_active']) for entry in missing)
         missing.sort(key=lambda row: (row['entry_available_ms'], row['symbol'], row['position_id']),
                      reverse=True)
+        details = missing[:limit]
+        # Workers can add timing stages while details are copied. Capture the
+        # version before that work so a concurrent update forces the next read.
+        timing_revision = self.timings.diagnostic_revision(details)
         self._cache = {
             'started_at_epoch': self.started_at,
             'scope': 'signal_entry_confirmation_after_trade_start; exact_owned_positive_fill',
@@ -202,7 +207,7 @@ class SessionEntryStats:
             'unfilled_entries': len(missing),
             'active_unfilled_entries': active,
             'ended_unfilled_entries': len(missing) - active,
-            'recent_unfilled_entries': [self._detail(entry) for entry in missing[:limit]],
+            'recent_unfilled_entries': [self._detail(entry) for entry in details],
             'recent_entry_errors': self.timings.recent_errors(),
             'details_truncated': len(missing) > limit,
         }

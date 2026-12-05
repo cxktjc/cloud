@@ -230,10 +230,10 @@ class TradeTerminalView:
     def render(self, *, now: float | None = None, force: bool = False,
                **fields: Any) -> bool:
         now = time.monotonic() if now is None else float(now)
+        if not force and now - self.last_render < self.min_refresh_seconds:
+            return False
         key = self._key(fields)
         if not (force or key != self.last_key):
-            return False
-        if not force and now - self.last_render < self.min_refresh_seconds:
             return False
         self.last_key, self.last_render = key, now
         try:

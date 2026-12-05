@@ -23,6 +23,13 @@ class BackgroundTerminal:
             return False
         # Immutable message; parsing/formatting stays on the display thread.
         snapshot = json.dumps(fields, ensure_ascii=False, separators=(',', ':'))
+        return self.render_encoded(snapshot, force=force)
+
+    def render_encoded(self, snapshot, *, force=False):
+        """Reuse the exact immutable feedback message; never share owner dictionaries."""
+        now = time.monotonic()
+        if not force and now < self._next_submit:
+            return False
         with self._condition:
             if self._closing:
                 return False

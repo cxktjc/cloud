@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from tests import test_dual_trade as fixtures
 from v9711_live import config as cfg
 from v9711_live.execution.terminal import TradeTerminalView
+from v9711_live.execution.ws_market import Tick
 
 
 class DualReservationEvidenceTests(unittest.TestCase):
@@ -129,3 +130,26 @@ class DualReservationEvidenceTests(unittest.TestCase):
         data['reservation_rejections'][0]['reason'] = 'corrupted consumer'
         self.assertEqual(len(self.attempts()['last_skip_detail']['slot_locks']),4)
         self.assertEqual(self.attempts()['reservation_rejections'][0]['reason'],'position_slots_full')
+
+    def test_non_order_admission_history_is_per_source_unless_debug_is_requested(self):
+        import time
+        self.trade._load_dual_signal(self.h.case.now)
+        history=self.trade.market.quote_history
+        history.set_limits({'N0USDT':dict(limit_price=1.)})
+        nano=time.monotonic_ns()
+        for i in range(120):
+            history.add(Tick('N0USDT','1.01',int(self.h.case.now*1000),nano+i,1,1,
+                source=('tick','bid0','bookTicker')[i%3],receive_seq=i))
+        with patch('v9711_live.execution.dual_trade.LOG.isEnabledFor',return_value=False):
+            self.trade._record_dual_admission_failure('N0USDT','test_compact')
+        detail=self.attempts()['last_skip_detail']
+        self.assertEqual(detail['quote_history_scope'],'latest_per_source')
+        self.assertEqual(len(detail['quote_history']),3)
+        self.assertEqual({row['source'] for row in detail['quote_history']},{'tick','bid0','bookTicker'})
+        with patch('v9711_live.execution.dual_trade.LOG.isEnabledFor',return_value=True), \
+             patch('v9711_live.execution.dual_trade.LOG.debug'):
+            self.trade._record_dual_admission_failure('N0USDT','test_debug')
+        detail=self.attempts()['last_skip_detail']
+        self.assertEqual(detail['quote_history_scope'],'full_window')
+        self.assertEqual(len(detail['quote_history']),96)
+        self.assertFalse(self.trade.tracked)
