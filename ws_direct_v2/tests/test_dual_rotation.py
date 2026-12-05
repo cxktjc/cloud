@@ -91,17 +91,18 @@ class DualRotationTests(unittest.TestCase):
             check_dual_gate(self.trade.client.entry_gate,'N0USDT',origin['victims'][0]['client_order_id'],
                 self.h.case.bar,now=self.h.case.now)
 
-    def test_one_group_keeps_incumbent_and_adds_qualified_pair_even_with_large_improvement(self):
+    def test_one_group_rotates_when_relative_improvement_qualifies(self):
         self.build(1)
         old = set(self.trade.tracked)
         self.h.event('N8USDT',price=1.015)
-        self.assertEqual(len(self.trade.dual_book.pending_groups()),2)
+        self.assertEqual(len(self.trade.dual_book.pending_groups()),1)
         self.assertEqual(len(self.trade.dual_book.physical_pending_groups()),2)
         self.assertTrue(old <= self.trade.tracked.keys())
-        self.assertTrue(all(not row.get('cancel_requested') and not row.get('rotation_origin')
-                            for row in self.trade.tracked.values()))
-        self.assertIsNone(self.pending())
-        self.trade.client.cancel.assert_not_called()
+        self.assertEqual(self.origin()['victim'],'N0USDT')
+        self.assertEqual(self.origin()['original_group_count'],1)
+        self.assertTrue(all(self.trade.tracked[v['client_order_id']]['cancel_requested']
+                            for v in self.origin()['victims']))
+        self.assertEqual(len(self.h.batches[-1]),2)
 
     def test_underfilled_insufficient_improvement_can_fill_an_independent_vacancy(self):
         self.build(1)
@@ -109,29 +110,30 @@ class DualRotationTests(unittest.TestCase):
         self.assertIsNone(self.pending())
         self.assertEqual(len(self.trade.dual_book.pending_groups()),2)
 
-    def test_five_groups_fill_vacancy_without_rotating(self):
+    def test_five_groups_rotate_at_existing_five_group_margin(self):
         self.build(5,similar=False)
         self.h.event('N8USDT',price=1.0158)
-        self.assertEqual(len(self.trade.dual_book.pending_groups()),6)
+        self.assertEqual(len(self.trade.dual_book.pending_groups()),5)
         self.assertEqual(len(self.trade.dual_book.physical_pending_groups()),6)
-        self.assertTrue(all(not row.get('cancel_requested') for row in self.trade.tracked.values()))
+        self.assertEqual(self.origin()['victim'],'N0USDT')
+        self.assertEqual(self.origin()['original_group_count'],5)
+        self.assertAlmostEqual(self.origin()['minimum_improvement'],.0022)
         self.assertIsNone(self.pending())
 
-    def test_eighth_group_fills_last_vacancy_and_only_ninth_candidate_can_rotate(self):
+    def test_seven_group_rotation_does_not_need_an_eighth_group_first(self):
         self.build(7)
         self.h.event('N8USDT',price=1.010)
-        self.assertEqual(len(self.trade.dual_book.pending_groups()),8)
+        self.assertEqual(len(self.trade.dual_book.pending_groups()),7)
         self.assertEqual(len(self.trade.dual_book.physical_pending_groups()),8)
-        self.assertTrue(all(not row.get('cancel_requested') for row in self.trade.tracked.values()))
+        self.assertEqual(self.origin()['original_group_count'],7)
+        self.assertTrue(all(self.trade.tracked[v['client_order_id']]['cancel_requested']
+                            for v in self.origin()['victims']))
         self.h.event('BUSDT',price=1.015)
-        self.assertEqual(len(self.h.batches),9)
         self.assertEqual(len(self.trade.dual_book.pending_groups()),8)
         self.assertEqual(len(self.trade.dual_book.physical_pending_groups()),9)
         self.assertEqual(len(self.h.batches[-1]),2)
-        origin = next(r['rotation_origin'] for r in self.trade.tracked.values() if r['symbol']=='BUSDT')
-        self.assertEqual(origin['original_group_count'],8)
 
-    def test_full_groups_without_similar_distances_use_inclusive_point_two_two_margin(self):
+    def test_full_group_rotation_without_similar_distances_uses_point_two_two_margin(self):
         self.build(similar=False)
         self.h.event('N8USDT',price=1.0158)
         self.assertAlmostEqual(self.origin()['minimum_improvement'],.0022)
@@ -139,15 +141,16 @@ class DualRotationTests(unittest.TestCase):
         self.assertEqual(len(self.trade.dual_book.pending_groups()),8)
         self.assertEqual(len(self.trade.dual_book.physical_pending_groups()),9)
 
-    def test_underfilled_candidate_above_initial_ceiling_cannot_borrow_rotation_admission(self):
+    def test_underfilled_candidate_above_initial_ceiling_can_rotate_with_required_improvement(self):
         self.build(1)
         old = set(self.trade.tracked)
         self.quote('N0USDT',1.022935)
         self.h.event('N8USDT',price=1.019584)
-        self.assertEqual(set(self.trade.tracked),old)
-        self.assertEqual(len(self.h.batches),1)
-        self.assertTrue(all(not row.get('cancel_requested') for row in self.trade.tracked.values()))
-        self.assertIsNone(self.pending())
+        self.assertTrue(old <= self.trade.tracked.keys())
+        self.assertEqual(len(self.h.batches),2)
+        self.assertEqual(len(self.trade.dual_book.pending_groups()),1)
+        self.assertEqual(self.origin()['victim'],'N0USDT')
+        self.assertAlmostEqual(self.origin()['minimum_improvement'],.003)
 
     def test_pair_sizing_checks_are_not_repeated_during_reservation(self):
         self.build(1)
@@ -168,13 +171,18 @@ class DualRotationTests(unittest.TestCase):
         self.assertEqual(len(self.h.batches),9)
         self.assertEqual(self.trade._dual_rotation_last['reason'],'retiring_backlog')
 
-    def test_vacancy_does_not_need_incumbent_quotes_to_add_at_initial_boundary(self):
+    def test_missing_incumbent_quote_falls_back_to_regular_vacancy_admission(self):
         self.build(1)
-        with patch.object(self.trade.market,'entry_prices',side_effect=AssertionError(
-                'vacancy admission must not read incumbent quotes')):
+        original = self.trade.market.entry_prices
+        def missing(symbols=None):
+            prices = original(symbols)
+            return {symbol:price for symbol,price in prices.items() if symbol!='N0USDT'}
+        with patch.object(self.trade.market,'entry_prices',side_effect=missing) as reads:
             self.h.event('N8USDT',price=1.0185)
+        self.assertEqual(reads.call_count,1)
         self.assertEqual(len(self.h.batches),2)
         self.assertEqual(len(self.trade.dual_book.pending_groups()),2)
+        self.assertIsNone(self.pending())
         self.assertTrue(all(not row.get('cancel_requested') for row in self.trade.tracked.values()))
 
     def test_similar_groups_use_inclusive_point_one_margin(self):
@@ -376,17 +384,22 @@ class DualRotationTests(unittest.TestCase):
         feedback = json.loads(cfg.EXECUTION_FEEDBACK_FILE.read_text(encoding='utf-8'))
         self.assertIsNone(feedback['dual_rotation']['pending'])
         self.assertFalse(feedback['dual_rotation']['cancel_terminal_before_slot_reuse'])
-        self.assertTrue(feedback['dual_rotation']['fill_vacancies_first'])
-        self.assertEqual(feedback['dual_rotation']['minimum_groups'],8)
+        self.assertFalse(feedback['dual_rotation']['fill_vacancies_first'])
+        self.assertTrue(feedback['dual_rotation']['rotation_before_vacancy_fill'])
+        self.assertEqual(feedback['dual_rotation']['minimum_groups'],1)
+        policy = self.trade._gap_policy.describe()
+        self.assertEqual(policy['minimum_groups_for_rotation'],1)
+        self.assertTrue(policy['underfilled_rotation_before_vacancy_fill'])
+        self.assertTrue(policy['rotation_before_vacancy_fill'])
         self.assertEqual(feedback['pending_group_count'],8)
         self.assertEqual(feedback['physical_pending_group_count'],9)
         self.assertEqual(feedback['rotation_retiring_group_count'],1)
         self.assertEqual(feedback['dual_rotation']['rotation_backlog_groups'],1)
         text = TradeTerminalView()._format(feedback)
-        self.assertIn('普通挂单距离换组: 已启用',text)
-        self.assertIn('先补满8组',text)
-        self.assertIn('上一旧组待撤积压清零前暂停下一轮满组换单',text)
-        self.assertIn('换单积压保护: 旧组待撤1组',text)
+        self.assertIn('普通挂单距离换组: 任意组数都比较',text)
+        self.assertIn('任意组数都比较',text)
+        self.assertIn('有旧换单积压时暂停再次换组',text)
+        self.assertIn('换单积压保护: 旧组待撤1组，暂停再次换组',text)
         self.assertIn('N0USDT → N8USDT',text)
 
     def test_local_pair_quote_rejection_restores_original_replacement_qualification(self):
@@ -505,25 +518,27 @@ class DualRotationTests(unittest.TestCase):
                 self.trade._continue_dual_rotation(self.h.case.now)
         self.trade.client.cancel.assert_not_called()
 
-    def test_underfilled_local_rejection_retries_as_new_entry_without_canceling_incumbent(self):
+    def test_underfilled_local_rejection_restores_the_exact_rotation_for_retry(self):
         self.build(1)
         old = set(self.trade.tracked)
         with patch.object(self.trade.client,'place_dual_limit_pair',side_effect=EntryQuoteUnavailable('rebound')):
             self.h.event('N8USDT',price=1.015)
         self.assertEqual(set(self.trade.tracked),old)
-        self.assertIsNone(self.pending())
+        self.assertEqual(self.pending()['victim'],'N0USDT')
+        self.assertTrue(all(self.trade.tracked[v['client_order_id']]['cancel_requested']
+                            for v in self.pending()['victims']))
+        self.assertEqual(len(self.h.batches),1)
         self.h.case.now += .25
         self.quote('N8USDT',1.015)
         self.h.event('N8USDT',price=1.015)
         self.assertIsNone(self.pending())
         self.assertTrue(old <= self.trade.tracked.keys())
         self.assertEqual(len(self.h.batches),2)
-        self.assertEqual(len(self.trade.dual_book.pending_groups()),2)
+        self.assertEqual(len(self.trade.dual_book.pending_groups()),1)
         self.assertEqual(len(self.trade.dual_book.physical_pending_groups()),2)
         self.trade.client.cancel.assert_not_called()
-        self.assertTrue(all(not row.get('cancel_requested') for row in self.trade.tracked.values()))
 
-    def test_restart_discards_legacy_underfilled_rotation_permission_but_keeps_exact_orders(self):
+    def test_restart_preserves_rotation_permission_and_exact_orders(self):
         pending = self.reserve()
         self.trade.ledger.state['dual_pending_rotation']['original_group_count'] = 1
         self.trade.ledger.save()
@@ -533,10 +548,12 @@ class DualRotationTests(unittest.TestCase):
         restored.market = self.trade.market
         restored._load_dual_signal(self.h.case.now)
         restored._continue_dual_rotation(self.h.case.now)
-        self.assertIsNone(restored.ledger.state['dual_pending_rotation'])
+        self.assertIsNotNone(restored.ledger.state['dual_pending_rotation'])
         self.assertEqual(set(restored.tracked),original)
         self.assertEqual(len(self.h.batches),8)
         self.assertTrue(all(v['client_order_id'] in restored.tracked for v in pending['victims']))
+        self.assertTrue(all(restored.tracked[v['client_order_id']]['cancel_requested']
+                            for v in pending['victims']))
 
     def test_retiring_unknown_orders_block_a_second_full_rotation(self):
         self.build()
@@ -603,6 +620,17 @@ class DualRotationTests(unittest.TestCase):
         self.assertEqual(len(self.h.batches),10)
         self.assertEqual(len(self.trade.dual_book.pending_groups()),8)
         self.assertEqual(len(self.trade.dual_book.rotation_backlog_groups()),1)
+
+    def test_underfilled_vacancy_fill_remains_available_during_rotation_backlog(self):
+        self.build(1)
+        self.h.event('N8USDT',price=1.015)
+        self.assertEqual(len(self.trade.dual_book.rotation_backlog_groups()),1)
+        self.assertEqual(len(self.trade.dual_book.pending_groups()),1)
+        self.h.event('BUSDT',price=1.0185)
+        self.assertEqual(len(self.h.batches),3)
+        self.assertEqual(len(self.trade.dual_book.pending_groups()),2)
+        self.assertEqual(len(self.trade.dual_book.rotation_backlog_groups()),1)
+        self.assertTrue(any(row['symbol']=='BUSDT' for row in self.trade.tracked.values()))
 
     def test_retiring_credit_cannot_admit_an_extra_unqualified_group(self):
         self.build()

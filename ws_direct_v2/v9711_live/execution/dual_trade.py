@@ -75,7 +75,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_capacity_available = 0
         self._dual_admission_blocked_this_turn = False
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261205-dual-rotation-backlog-v31'
+        self._runtime_source['build'] = '20261205-dual-rotation-any-capacity-v32'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -881,35 +881,30 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             past = self.ledger.state['dual_entry_outcomes'].get(anchor['plan_key'])
             if past and (not past.get('retry') or now < past.get('retry_after',0)):
                 return False
-        # With vacancies the decision is just the fixed 1.85% comparison.
-        # Do that before reading/valuing any incumbent. Full-capacity rotation
-        # retains the exact existing comparison and valuation path.
+        # Compare relative distance at every occupancy level. If no replacement
+        # qualifies, an available slot can still use the ordinary 1.85% gate.
         if self.ledger.state.get('dual_pending_rotation'):
             self._advance_dual_rotation(now)
         active_groups = (None if self.ledger.state.get('dual_pending_rotation') else self.dual_book.pending_groups())
         vacancy = active_groups is not None and len(active_groups) < MAX_PENDING_GROUPS
-        ceiling = self._dual_admission_ceiling(symbol,plans,quote,{},now,
-            active_groups=active_groups) if vacancy else None
-        if vacancy and ceiling is None:
-            self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
-            return False
+        rotation_backlog = bool(active_groups is not None
+                                and self.dual_book.rotation_backlog_groups())
         if (not vacancy and active_groups is not None
                 and not self.ledger.state.get('dual_pending_rotation')
-                and self.dual_book.rotation_backlog_groups()):
+                and rotation_backlog):
             self._dual_admission_ceiling(symbol,plans,quote,{},now,active_groups=active_groups)
             self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
             return False
         position_symbols = {row['symbol'] for row in self.positions.values()}
         prices = (self.market.risk_prices(position_symbols) if position_symbols else {})
-        if not vacancy and active_groups is not None:
+        if active_groups and not rotation_backlog:
             incumbent_symbols = {key[0] for key in active_groups}
             prices.update(self.market.entry_prices(incumbent_symbols))
         prices[symbol] = price
         if any(row['symbol'] not in prices for row in self.positions.values()):
             self._record_dual_admission_failure(symbol,'dual_position_valuation_unavailable',quote)
             return False  # No new risk while an existing leg cannot be valued.
-        if not vacancy:
-            ceiling = self._dual_admission_ceiling(symbol,plans,quote,prices,now,active_groups=active_groups)
+        ceiling = self._dual_admission_ceiling(symbol,plans,quote,prices,now,active_groups=active_groups)
         if ceiling is None:
             self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
             return False

@@ -188,12 +188,12 @@ def pair_lines(data):
 def rotation_lines(data):
     if not data:
         return []
-    lines = ['普通挂单距离换组: 已启用；先补满8组，未满按1.85%新增，不因比较撤旧；'
-             '满8组改善≥0.22个百分点，旧组距离相近时≥0.10个百分点；'
-             '新组直接batch，换单旧组单独待撤，不等撤单确认；上一旧组待撤积压清零前暂停下一轮满组换单。']
+    lines = ['普通挂单距离换组: 任意组数都比较；少于5组改善≥0.30个百分点，5组起≥0.22个百分点，'
+             '5组起且距离相近时≥0.10个百分点；相对距离上限2.1%；不满足换组时，有空位仍按1.85%新增。'
+             '新组直接batch，旧组单独待撤，不等撤单确认；有旧换单积压时暂停再次换组，有空位仍可新增。']
     backlog = int(data.get('rotation_backlog_groups') or 0)
     if backlog:
-        lines.append(f'  换单积压保护: 旧组待撤{backlog}组，暂停再次满组替换；普通空位仍按1.85%准入补位。')
+        lines.append(f'  换单积压保护: 旧组待撤{backlog}组，暂停再次换组；普通空位仍按1.85%准入补位。')
     pending = data.get('pending')
     if pending:
         lines.append(f'  换组进行中: {pending["victim"]} → {pending["challenger"]} '

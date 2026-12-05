@@ -41,12 +41,11 @@ class SymbolAdmissionTests(unittest.TestCase):
         self.trade = self.h.trade
         self.trade._load_dual_signal(self.h.case.now)
 
-    def test_vacancy_rejects_distance_before_valuation_then_admits_at_original_boundary(self):
+    def test_vacancy_rejects_above_initial_gate_without_incumbent_reads(self):
         quote = dict(selected=1.02,tick=1.02,bid0=None,timing={})
         with patch.object(self.trade.market,'admission_quote',return_value=quote), \
-             patch.object(self.trade,'_dual_prices',side_effect=AssertionError('distance already fails')):
+             patch.object(self.trade.market,'entry_prices',side_effect=AssertionError('empty book has no incumbents')):
             self.assertFalse(self.trade._admit_symbol('N0USDT',None,self.h.case.now))
-        self.assertEqual(self.trade._dual_rotation_last['reason'],'fill_vacancies_first')
         self.assertEqual(self.h.batches, [])
         self.h.event('N0USDT',1.0185)
         self.assertEqual(len(self.h.batches), 1)

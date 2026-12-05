@@ -31,9 +31,7 @@ class DualRotationMixin:
         payload,status = self._io_signal
         plans = self._rotation_plans(pending['challenger'],now)
         reason = None
-        if pending.get('original_group_count',0) < MAX_PENDING_GROUPS:
-            reason = 'rotation_requires_full_capacity'
-        elif now*1000 >= pending['expires_at_ms']:
+        if now*1000 >= pending['expires_at_ms']:
             reason = 'order_bar_expired'
         elif ((status != 'valid' and not self._dual_retention_only)
               or not payload.get('signal_ready')):
@@ -118,17 +116,13 @@ class DualRotationMixin:
             return ceiling
         if active_groups is None:
             active_groups = self.dual_book.pending_groups()
-        if len(active_groups) < MAX_PENDING_GROUPS:
-            # Vacancies use ordinary admission. Do not withdraw an incumbent
-            # or borrow the wider replacement ceiling before all eight fill.
-            self._rotation_note('fill_vacancies_first',challenger=symbol,
-                active_groups=len(active_groups),challenger_gap=gap)
-            return .0185 if at_most(gap,.0185) else None
         retiring = self.dual_book.rotation_backlog_groups()
         if retiring:
             self._rotation_note('retiring_backlog',challenger=symbol,
                 retiring_groups=len(retiring),challenger_gap=gap)
-            return None
+            # Keep ordinary first-entry admission available in a real vacancy,
+            # while preventing another victim group from joining the backlog.
+            return .0185 if len(active_groups) < MAX_PENDING_GROUPS and at_most(gap,.0185) else None
         policy = POLICY
         if not at_most(gap,policy.cancel_gap):
             return None
@@ -244,7 +238,7 @@ class DualRotationMixin:
         pending = self.ledger.state.get('dual_pending_rotation')
         backlog = self.dual_book.rotation_backlog_groups()
         return dict(enabled=True,comparison='signed_gap_to_NEW_anchor_or_BASE_only',
-            minimum_groups=MAX_PENDING_GROUPS,fill_vacancies_first=True,
+            minimum_groups=1,fill_vacancies_first=False,rotation_before_vacancy_fill=True,
             improvement=POLICY.improvement,crowded_improvement=POLICY.crowded_improvement,
             similar_improvement=POLICY.similar_order_improvement,
             pending=dict(pending) if pending else None,last=getattr(self,'_dual_rotation_last',{}),
@@ -256,8 +250,7 @@ class DualRotationMixin:
 
     def _restore_dual_rotation(self, rejected):
         origin = rejected.get('rotation_origin')
-        if (not origin or origin.get('original_group_count',0) < MAX_PENDING_GROUPS
-                or self.ledger.state.get('dual_pending_rotation')):
+        if (not origin or self.ledger.state.get('dual_pending_rotation')):
             return
         members = rejected.get('pair_members') or [rejected['client_order_id']]
         outcomes = {row['cid']:row for key in origin['challenger_plan_keys']
