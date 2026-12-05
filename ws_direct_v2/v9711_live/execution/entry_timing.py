@@ -143,6 +143,8 @@ class EntryTimings:
                  ('worker_to_durable', 'worker', 'durable'),
                  ('registered_to_persisted', 'registered', 'persisted'),
                  ('registered_to_write_started', 'registered', 'write_started'),
+                 ('registered_to_journal_submitted', 'registered', 'journal_submitted'),
+                 ('journal_submitted_to_write_started', 'journal_submitted', 'write_started'),
                  ('write_started_to_persisted', 'write_started', 'persisted'),
                  ('journal_prepare', 'write_started', 'prepared'),
                  ('journal_write', 'prepared', 'written'),
@@ -269,7 +271,7 @@ class EntryTimings:
 
     def summary(self):
         fields = ('received', 'event_received', 'dequeued', 'decision', 'registered', 'worker',
-                  'write_started', 'prepared', 'written', 'synced', 'persisted', 'durable',
+                  'journal_submitted', 'write_started', 'prepared', 'written', 'synced', 'persisted', 'durable',
                   'socket_entered', 'socket_ready', 'checked', 'encoded', 'send')
         keys = tuple('_'+name+'_ns' for name in fields)
         with self._lock:
@@ -314,6 +316,8 @@ class EntryTimings:
             ('worker_to_durable', 'worker', 'durable'),
             ('registered_to_persisted', 'registered', 'persisted'),
             ('registered_to_write_started', 'registered', 'write_started'),
+            ('registered_to_journal_submitted', 'registered', 'journal_submitted'),
+            ('journal_submitted_to_write_started', 'journal_submitted', 'write_started'),
             ('write_started_to_persisted', 'write_started', 'persisted'),
             ('journal_prepare', 'write_started', 'prepared'),
             ('journal_write', 'prepared', 'written'),

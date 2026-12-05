@@ -39,6 +39,10 @@ class Receipt:
     prepared_ns: int = 0
     written_ns: int = 0
     synced_ns: int = 0
+    # The journal accepted this transaction into its queue. This excludes
+    # owner-side reservation/gate work and delta capture before submit().
+    submitted_ns: int = 0
+    submitted_epoch_ms: float = 0.
 
 
 class DurableWriter:

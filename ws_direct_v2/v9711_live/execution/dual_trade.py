@@ -75,7 +75,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_capacity_available = 0
         self._dual_admission_blocked_this_turn = False
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261205-dual-symbol-path-v29'
+        self._runtime_source['build'] = '20261205-dual-quote-retry-dispatch-v30'
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
                 or not self.tracked and not self.positions):
@@ -461,8 +461,15 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         if not ambiguous:
             self.tracked.pop(cid)
             retry = isinstance(error, (EntryQuoteUnavailable, EntrySendGateRejection))
+            quote_retry = isinstance(error, EntryQuoteUnavailable) and error.retry_gate == 'quote'
+            if quote_retry:
+                # A confirmed unsent quote rejection invalidates only the
+                # observed ingress view. New evidence may retry immediately;
+                # elapsed wall time cannot re-authorize an old queued crossing.
+                self.market.reject_entry_quotes(row['symbol'], error.quote_watermarks)
             self.ledger.state['dual_entry_outcomes'][row['plan_key']] = dict(
-                cid=cid, status='REJECTED', retry=retry, retry_after=time.time()+.25,error=str(error),
+                cid=cid, status='REJECTED', retry=retry,
+                retry_after=0. if quote_retry else time.time()+.25, error=str(error),
                 signal_follow=bool(row.get('signal_follow')))
             self.ledger.forget(symbol=row['symbol'], client_order_id=cid, order_id=row.get('order_id'))
             self._restore_dual_rotation(row)
@@ -951,24 +958,27 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 # candidate. Keep it for slot-release retry and avoid adding
                 # the same waiter again on every subsequent quote.
                 self._dual_capacity_wait.pop(symbol, None)
-            fields = ('symbol', 'client_order_id', 'limit_price', 'notional', 'order_bar_open_ms')
-            if len(entries) == 2:
-                requests = [dict({k: r[k] for k in fields}, strategy_leg=r['strategy_leg']) for r in entries]
-                aliases = tuple(('entry', r['symbol'], r['client_order_id']) for r in entries)
-                def complete(values, error):
-                    for r in entries:
-                        cid = r['client_order_id']
-                        value, failure = ((None, error) if error else values.get(cid,
-                            (None, RuntimeError('dual batch member result missing; exact fate unknown'))))
-                        self._entry_complete(cid, value, failure)
-                self._run_network(('entry_batch', aliases),
-                    lambda: self.client.place_dual_limit_pair(requests), complete, priority=1, aliases=aliases)
-            elif entries:
-                row = entries[0]
-                cid = row['client_order_id']
-                request = {k: row[k] for k in fields}
-                self._run_network(('entry', symbol, cid), lambda: self.client.place_limit_for_bar(**request),
-                    lambda value, error: self._entry_complete(cid, value, error), priority=1)
+        # Submit the complete pair's immutable durability snapshot before
+        # publishing the send gate. Disk work can run during gate preparation;
+        # the network job still waits for a positive exact-CID receipt.
+        fields = ('symbol', 'client_order_id', 'limit_price', 'notional', 'order_bar_open_ms')
+        if len(entries) == 2:
+            requests = [dict({k: r[k] for k in fields}, strategy_leg=r['strategy_leg']) for r in entries]
+            aliases = tuple(('entry', r['symbol'], r['client_order_id']) for r in entries)
+            def complete(values, error):
+                for r in entries:
+                    cid = r['client_order_id']
+                    value, failure = ((None, error) if error else values.get(cid,
+                        (None, RuntimeError('dual batch member result missing; exact fate unknown'))))
+                    self._entry_complete(cid, value, failure)
+            self._run_network(('entry_batch', aliases),
+                lambda: self.client.place_dual_limit_pair(requests), complete, priority=1, aliases=aliases)
+        elif entries:
+            row = entries[0]
+            cid = row['client_order_id']
+            request = {k: row[k] for k in fields}
+            self._run_network(('entry', symbol, cid), lambda: self.client.place_limit_for_bar(**request),
+                lambda value, error: self._entry_complete(cid, value, error), priority=1)
         if entries and self._network_io is not None:
             time.sleep(0)
         return bool(entries)
@@ -1251,7 +1261,9 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             # three-second cadence, outside quote admission and request work.
             presentation = self.market.presentation_prices()
             presentation_views = presentation.views
+            self._maintenance_admission_turn()
             ws = self.market.metrics(presentation=presentation)
+            self._maintenance_admission_turn()
             ws.update(runtime=self._runtime_source,entry_latency=self.session_entries.timings.summary(),
                 owner_work=self._owner_work.snapshot(),
                 dual_opportunity_bars=self._dual_opportunity_snapshot(now),

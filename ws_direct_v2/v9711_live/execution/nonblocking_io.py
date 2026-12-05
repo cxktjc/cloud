@@ -573,6 +573,8 @@ class NetworkTradeMixin:
                             continue
                         if receipt.write_started_ns:
                             timings.mark_at(item[2], 'write_started', receipt.write_started_ns, receipt.write_started_epoch_ms)
+                        if receipt.submitted_ns:
+                            timings.mark_at(item[2], 'journal_submitted', receipt.submitted_ns, receipt.submitted_epoch_ms)
                         if receipt.completed_ns:
                             timings.mark_at(item[2], 'persisted', receipt.completed_ns, receipt.completed_epoch_ms)
                         for stage in ('prepared', 'written', 'synced'):

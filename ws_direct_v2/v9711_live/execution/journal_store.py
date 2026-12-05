@@ -327,7 +327,7 @@ class JournalWriter:
                 raise RuntimeError('journal writer queue full; no send')
             future = Future()
             self._submitted += 1
-            self._pending.append((delta, future))
+            self._pending.append((delta, future, time.monotonic_ns(), time.time()*1000))
             self._latest, self._latest_future = delta, future
             self._condition.notify()
             return future
@@ -345,7 +345,7 @@ class JournalWriter:
             started_ns, started_ms = time.monotonic_ns(), time.time()*1000
             try:
                 root, sequence, frames = self._root, self._sequence, []
-                for delta, _ in batch:
+                for delta, _, _, _ in batch:
                     body = delta.body.encode('utf-8')
                     if not 0 < len(body) <= _MAX_RECORD:
                         raise ValueError('journal delta exceeds limit')
@@ -367,17 +367,19 @@ class JournalWriter:
                 self._written += len(batch)
                 self._coalesced += len(batch) - 1
                 completed_ns, completed_ms = time.monotonic_ns(), time.time()*1000
-                receipt = Receipt(batch[-1][0].reservations, completed_ns, completed_ms,
-                    started_ns, started_ms, prepared_ns,
-                    committed.written_ns if committed else 0, committed.synced_ns if committed else 0)
                 self._prepare_ms = (prepared_ns-started_ns)/1e6
                 if committed:
                     self._write_ms = (committed.written_ns-prepared_ns)/1e6
                     self._sync_ms = (committed.synced_ns-committed.written_ns)/1e6
                     self._receipt_ms = (completed_ns-committed.synced_ns)/1e6
                     self._sync_method = committed.sync_method
-                for _, future in batch:
-                    future.set_result(receipt)
+                for _, future, submitted_ns, submitted_ms in batch:
+                    # Coalesced commits share durability, but each admission
+                    # retains its own actual enqueue boundary and queue wait.
+                    future.set_result(Receipt(batch[-1][0].reservations, completed_ns, completed_ms,
+                        started_ns, started_ms, prepared_ns,
+                        committed.written_ns if committed else 0, committed.synced_ns if committed else 0,
+                        submitted_ns, submitted_ms))
                 if sequence - self._checkpoint_sequence >= self._checkpoint_every:
                     with self._condition:
                         self._checkpoint_pending = sequence, root
@@ -396,7 +398,7 @@ class JournalWriter:
                     failed = tuple(self._pending)
                     self._pending.clear()
                 LOG.error('journal commit failed; writer stopped and dependent orders will NOT send: %s', self._error)
-                for _, future in (*batch, *failed):
+                for _, future, _, _ in (*batch, *failed):
                     if not future.done():
                         future.set_exception(exc)
                 return  # No appends after an uncertain or partial disk write.
@@ -404,7 +406,7 @@ class JournalWriter:
                 with self._condition:
                     self._writing = False
                     self._last_ms = (time.perf_counter()-started)*1000
-                    self._queue_wait_ms = (started_ns-batch[0][0].submitted_ns)/1e6
+                    self._queue_wait_ms = (started_ns-batch[0][2])/1e6
 
     def _checkpoint_loop(self):
         while True:

@@ -94,9 +94,12 @@ def entry_timing_lines(timing):
     delays = timing.get('latencies_ms') or {}
     if 'write_started_to_persisted' in delays:
         labels = (('quote_to_decision', '收行情→判断'), ('decision_to_registered', '判断→登记'),
-                  ('registered_to_write_started', '保存排队'), ('write_started_to_persisted', '保存'),
+                  ('registered_to_write_started', '登记→开始保存'), ('write_started_to_persisted', '保存'),
                   ('persisted_to_durable', '保存后→线程'), ('durable_to_send', '线程→发送'),
                   ('send_to_response', '发送→回包'), ('response_to_owner', '回包→主线程确认'))
+        if 'journal_submitted_to_write_started' in delays:
+            labels = (*labels[:2], ('registered_to_journal_submitted', '登记→提交保存'),
+                      ('journal_submitted_to_write_started', '保存队列等待'), *labels[3:])
     details = ' '.join(f'{label}={delays[key]:.3f}ms' for key, label in labels if key in delays
                       and (key != 'worker_to_send' or 'durable_to_send' not in delays))
     if cross_symbol:
@@ -417,7 +420,12 @@ class TradeTerminalView:
                         lines.insert(-1, '落盘等待细分P95(ms): 登记→保存回执就绪='
                                      f'{stages["registered_to_persisted"].get("p95_ms")} '
                                      f'回执就绪→worker续发={stages["persisted_to_durable"].get("p95_ms")}')
-                    if (stages.get('write_started_to_persisted') or {}).get('samples'):
+                    if (stages.get('journal_submitted_to_write_started') or {}).get('samples'):
+                        lines.insert(-1, '保存细分P95(ms): 登记→提交保存='
+                                     f'{(stages.get("registered_to_journal_submitted") or {}).get("p95_ms")} '
+                                     f'保存队列等待={stages["journal_submitted_to_write_started"].get("p95_ms")} '
+                                     f'开始保存→回执={(stages.get("write_started_to_persisted") or {}).get("p95_ms")}')
+                    elif (stages.get('write_started_to_persisted') or {}).get('samples'):
                         lines.insert(-1, '保存细分P95(ms): 登记→开始保存='
                                      f'{(stages.get("registered_to_write_started") or {}).get("p95_ms")} '
                                      f'开始保存→回执={stages["write_started_to_persisted"].get("p95_ms")}')

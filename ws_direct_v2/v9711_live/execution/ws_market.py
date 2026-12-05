@@ -310,13 +310,14 @@ class DirectMarket:
                 event_ms=event_time_ms, relay_timing=relay_timing)
             return False
         group = self.group_for[symbol]
-        book_feed = getattr(self, 'book', None)
-        retry_wake = (symbol in self._entry_recheck_symbols
-                      or book_feed is not None and symbol in book_feed._entry_recheck_symbols)
         lock_requested_ns = time.monotonic_ns()
         with self._lock:
             lock_acquired_ns = time.monotonic_ns()
             try:
+                # Rejection callbacks arm this flag under the same lock.
+                # A receiver waiting for the cache must observe that new wake
+                # before deciding whether its equal-price update can coalesce.
+                retry_wake = symbol in self._entry_recheck_symbols
                 generation = self.generation[group]
                 old = self.latest_ingress.get(symbol)
                 if old and stamp < old.exchange_ms:
@@ -388,8 +389,6 @@ class DirectMarket:
                             return True
                         self._last_tick_wake[symbol] = received_ns
                     self._entry_recheck_symbols.discard(symbol)
-                    if book_feed is not None:
-                        book_feed._entry_recheck_symbols.discard(symbol)
             finally:
                 cache_done_ns = time.monotonic_ns()
                 if cache_done_ns-received_ns >= 5_000_000:
@@ -842,7 +841,58 @@ class DualMarket(DirectMarket):
             source: max(previous.get(source, 0), int(watermarks.get(source) or 0))
             for source in (feed.source for feed in self.quote_feeds)}
         for feed in self.quote_feeds:
-            feed._entry_recheck_symbols.add(symbol)
+            with feed._lock:
+                feed._entry_recheck_symbols.add(symbol)
+        self._replay_newer_entry_quote(symbol)
+
+    def _replay_newer_entry_quote(self, symbol):
+        """Wake for an equal-price refresh coalesced before its reject callback.
+
+        Reuse the real ingress object and the queue's bounded deferred-replay
+        mechanism. No new receipt/time/sequence or owner price is published.
+        Queue then feed is the same lock order as ingress far completion.
+        """
+        events = self.events
+        with events.not_full:
+            clock, latest, selected_feed = self._quote_clock(), None, None
+            cutoffs = self._entry_reject_cutoffs[symbol]
+            for feed in self.quote_feeds:
+                with feed._lock:
+                    tick = feed.latest_ingress.get(symbol)
+                    if (tick is None or tick.receive_seq <= cutoffs.get(feed.source, 0)
+                            or (clock[2]-tick.received_ns)/1e9 > cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS
+                            or self._locked_quote_price(feed, tick, clock) is None):
+                        continue
+                    if latest is None or (tick.received_ns, -float(tick.price)) > (
+                            latest.received_ns, -float(latest.price)):
+                        latest, selected_feed = tick, feed
+            if latest is None:
+                return
+            bucket = events.queue.get(symbol)
+            if bucket is not None:
+                tail = bucket[0][-1][1]
+                with selected_feed._lock:
+                    if (tail.source == latest.source and
+                            (tail is latest or selected_feed.quote_tick(symbol, tail) is latest)):
+                        # A second paired rejection can re-arm this flag after
+                        # the first already queued its causal equal-price run.
+                        selected_feed._entry_recheck_symbols.discard(symbol)
+                return
+            # One pending re-evaluation suffices for all three same-symbol
+            # sources. Only deferred snapshots are replaced, never queued
+            # transitions or a remembered exact-bar touch.
+            for feed in self.quote_feeds:
+                events._rescreen.pop((symbol, feed.source), None)
+            if (symbol in events._inflight
+                    or events.maxsize > 0 and events._qsize() >= events.maxsize):
+                events._rescreen[symbol, latest.source] = latest
+                selected_feed._entry_recheck_symbols.discard(symbol)
+                return
+            events._put(latest)
+            events.unfinished_tasks += 1
+            events.replayed[latest.source] = events.replayed.get(latest.source, 0)+1
+            selected_feed._entry_recheck_symbols.discard(symbol)
+            events.not_empty.notify()
 
     def _post_rejection_price(self, feed, symbol, price, cutoff):
         if price is not None:

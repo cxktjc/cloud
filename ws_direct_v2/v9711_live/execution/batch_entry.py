@@ -184,7 +184,11 @@ class BatchEntryMixin:
                 current = list(sendable)
             else:
                 failure = next(iter(quote_failures.values()))
-                return {cid:(None,failure) for cid in ids}
+                # Keep each failed leg's own quote and distance envelope.
+                # The pair still sends neither when both fail, but copying
+                # NEW's exception onto BASE would falsely report NEW's 1.85%
+                # threshold/gaps as BASE's independently checked evidence.
+                return {cid:outcome.get(cid,(None,failure)) for cid in ids}
         if pair:
             try:
                 for row,wire in current:

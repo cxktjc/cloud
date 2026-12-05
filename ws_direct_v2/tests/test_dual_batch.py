@@ -122,3 +122,22 @@ class DualBatchTests(unittest.TestCase):
             self.assertTrue(all(error is not None for value,error in result.values()))
             self.client._post_batch_orders.assert_not_called()
             self.client.place_limit_for_bar.assert_not_called()
+
+    def test_both_quote_failures_keep_each_legs_own_gap_evidence(self):
+        failures = {
+            'test_NEW': EntryQuoteUnavailable('NEW tick=+2.3533% ceiling=+1.8500%',
+                quote_watermarks={'tick': 11, 'bid0': 21}),
+            'test_BASE': EntryQuoteUnavailable('BASE tick=+2.8809% ceiling=+2.3750%',
+                quote_watermarks={'tick': 12, 'bid0': 22}),
+        }
+        def check(row, *, check_quotes=True):
+            if check_quotes:
+                raise failures[row['client_order_id']]
+            return {}
+        self.client._entry_send_check.side_effect = check
+        self.client.place_limit_for_bar = Mock()
+        result = self.client.place_dual_limit_pair(self.rows)
+        self.client._post_batch_orders.assert_not_called()
+        self.client.place_limit_for_bar.assert_not_called()
+        for cid, failure in failures.items():
+            self.assertIs(result[cid][1], failure)
