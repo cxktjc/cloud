@@ -24,6 +24,9 @@ from . import binance_network
 
 ROOT = Path(os.environ.get("V9711_DEPLOY_ROOT", str(Path(__file__).resolve().parents[1]))).expanduser().resolve()
 LOG = logging.getLogger("binance.account_stream")
+# Keep in sync with v9711_live.config.ORDER_CLIENT_PREFIX. The account
+# collector is standalone and should not import the execution package.
+STRATEGY_ORDER_CLIENT_PREFIX = "v9712l_"
 WS_BASE = "wss://fstream.binance.com/private/ws"
 
 
@@ -156,13 +159,54 @@ class AccountStore:
             CREATE TABLE IF NOT EXISTS fills (
                 key TEXT PRIMARY KEY, transaction_ms INTEGER, payload TEXT NOT NULL);
         """)
+
         stored = self._meta("account_id")
         if stored and stored != account_id:
             self.db.close()
             raise ValueError("output directory belongs to another account-id")
+        self._backfill_lite_fills_once()
+        # Manual-flat checks query by symbol and time, independent of lifetime
+        # fills volume once this expression index exists.
+        self.db.execute("""CREATE INDEX IF NOT EXISTS fills_by_symbol_time_key
+            ON fills(upper(json_extract(payload,'$.symbol')), transaction_ms, key)""")
         self.status(account_id=account_id, mode=mode, connected=False, ready=False,
                     state="STARTING", started_at_ms=now_ms(), last_error=None,
                     needs_order_history_reconciliation=True)
+
+    def _backfill_lite_fills_once(self):
+        """Migrate old strategy TRADE_LITE events into canonical fill storage."""
+        if self._meta("lite_fills_backfill_complete", False):
+            return
+        prefix = STRATEGY_ORDER_CLIENT_PREFIX
+        with self.db:
+            self.db.execute("""
+                INSERT OR IGNORE INTO fills(key,transaction_ms,payload)
+                SELECT upper(json_extract(payload,'$.s')) || ':' ||
+                       CAST(json_extract(payload,'$.i') AS TEXT) || ':' ||
+                       CAST(json_extract(payload,'$.t') AS TEXT),
+                       transaction_ms,
+                       json_object(
+                           'symbol', upper(json_extract(payload,'$.s')),
+                           'order_id', json_extract(payload,'$.i'),
+                           'client_order_id', json_extract(payload,'$.c'),
+                           'order_side', upper(json_extract(payload,'$.S')),
+                           'position_side', coalesce(json_extract(payload,'$.ps'),'UNKNOWN'),
+                           'last_quantity', cast(json_extract(payload,'$.l') AS REAL),
+                           'last_price', cast(json_extract(payload,'$.L') AS REAL),
+                           'trade_id', json_extract(payload,'$.t'),
+                           'commission', NULL, 'commission_asset', NULL,
+                           'updated_at_ms', transaction_ms, 'source', 'TRADE_LITE')
+                FROM events
+                WHERE event_type='TRADE_LITE'
+                  AND coalesce(json_extract(payload,'$.s'),'') != ''
+                  AND coalesce(json_extract(payload,'$.i'),'') NOT IN ('','0')
+                  AND substr(json_extract(payload,'$.c'),1,?)=?
+                  AND cast(json_extract(payload,'$.t') AS INTEGER) > 0
+                  AND cast(json_extract(payload,'$.l') AS REAL) > 0
+                  AND cast(json_extract(payload,'$.L') AS REAL) > 0
+                  AND upper(json_extract(payload,'$.S')) IN ('BUY','SELL')
+            """, (len(prefix), prefix))
+            self._put_meta("lite_fills_backfill_complete", True)
 
     def _meta(self, key, default=None):
         row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
@@ -299,7 +343,34 @@ class AccountStore:
                         fill_key = f"{key}:{trade_id}"
                     else:
                         fill_key = f"{key}:{row.get('x')}:{row.get('z')}"
-                    self.db.execute("INSERT OR IGNORE INTO fills VALUES (?,?,?)", (fill_key, stamp, encoded(order)))
+                    self.db.execute("INSERT OR REPLACE INTO fills VALUES (?,?,?)", (fill_key, stamp, encoded(order)))
+            elif kind == "TRADE_LITE":
+                if not str(event.get("c") or "").startswith(STRATEGY_ORDER_CLIENT_PREFIX):
+                    return kind
+                symbol = str(event.get("s") or "").upper()
+                order_id = str(event.get("i") or "")
+                client_id = str(event.get("c") or "")
+                trade_id = event.get("t")
+                quantity = number(event.get("l"))
+                price = number(event.get("L"))
+                if (symbol and order_id not in ("", "0") and client_id
+                        and trade_id not in (None, "", "0", -1, "-1")
+                        and quantity > 0 and price > 0
+                        and str(event.get("S") or "").upper() in {"BUY", "SELL"}):
+                    lite_fill = {
+                        "symbol": symbol, "order_id": order_id,
+                        "client_order_id": client_id,
+                        "order_side": str(event.get("S") or "").upper(),
+                        # TRADE_LITE does not reliably identify hedge position side.
+                        "position_side": str(event.get("ps") or "UNKNOWN").upper(),
+                        "last_quantity": quantity, "last_price": price,
+                        "trade_id": trade_id, "commission": None,
+                        "commission_asset": None, "updated_at_ms": stamp,
+                        "source": "TRADE_LITE",
+                    }
+                    fill_key = f"{symbol}:{order_id}:{trade_id}"
+                    self.db.execute("INSERT OR IGNORE INTO fills VALUES (?,?,?)",
+                                    (fill_key, stamp, encoded(lite_fill)))
             elif kind == "listenKeyExpired":
                 self._put_meta("ready", False)
                 self._put_meta("state", "LISTEN_KEY_EXPIRED")

@@ -98,8 +98,12 @@ class BackgroundAccountView:
 
     def diagnostics(self):
         with self._condition:
-            return dict(reads=self._reads, failures=self._failures, requests=len(self._requests),
-                        last_read_ms=round(self._last_read_ms, 3), error=self._health_error)
+            result = dict(reads=self._reads, failures=self._failures, requests=len(self._requests),
+                          last_read_ms=round(self._last_read_ms, 3), error=self._health_error)
+        source_diagnostics = getattr(self.source, 'diagnostics', None)
+        if callable(source_diagnostics):
+            result.update(source_diagnostics())
+        return result
 
     def _loop(self):
         next_health = 0.

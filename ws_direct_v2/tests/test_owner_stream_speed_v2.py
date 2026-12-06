@@ -78,22 +78,75 @@ class IndexedAccountTests(unittest.TestCase):
         standard = next(f for f in result['_user_fills'] if str(f['tradeId']) == '1')
         self.assertEqual(standard['commission'], .01)
 
-    def test_exact_lite_lookup_does_not_scan_historical_cache_and_keeps_identity_checks(self):
-        self.fill()
+    def test_lite_fill_lookup_survives_view_restart_without_process_cache(self):
         self.store.apply(dict(e='TRADE_LITE', E=self.stamp, T=self.stamp,
             s='XUSDT', i=1, c=self.cid, S='BUY', L='2', l='1', t=1))
-        self.view.lookup_order(symbol='XUSDT',order_id=1,client_order_id=self.cid)
-        class IndexedOnly(dict):
-            def items(self):
-                raise AssertionError('exact identity must not scan historical LITE fills')
-        self.view._lite_fills=IndexedOnly(self.view._lite_fills)
-        for i in range(5000):
-            self.view._lite_fills[(f'OTHER{i}USDT',str(i+2),self.cid+str(i))]={}
-        result=self.view.lookup_order(symbol='XUSDT',order_id=1,client_order_id=self.cid)
-        self.assertEqual(result['executedQty'],1)
-        self.assertEqual(len(result['_user_fills']),1)
-        self.assertEqual(result['_user_fills'][0]['commission'],.01)
-        self.assertIsNone(self.view.lookup_order(symbol='XUSDT',order_id=1,client_order_id=self.cid+'_wrong'))
+        first = self.view.lookup_order(symbol='XUSDT', order_id=1, client_order_id=self.cid)
+        reopened = AccountStreamView(self.root)
+        second = reopened.lookup_order(symbol='XUSDT', order_id=1, client_order_id=self.cid)
+        self.assertEqual(first['executedQty'], 1)
+        self.assertEqual(second['executedQty'], 1)
+        self.assertEqual(reopened.diagnostics()['lite_fill_storage'], 'sqlite_indexed')
+
+    def test_lite_persistence_is_limited_to_this_strategy_client_prefix(self):
+        foreign = dict(e='TRADE_LITE', E=self.stamp, T=self.stamp,
+            s='XUSDT', i=8, c='manual_foreign', S='BUY', L='2', l='1', t=88)
+        own = dict(foreign, i=9, c=self.cid, t=99)
+        self.store.apply(foreign)
+        self.store.apply(own)
+        self.assertIsNone(self.view.lookup_order(symbol='XUSDT',order_id=8,client_order_id='manual_foreign'))
+        self.assertEqual(self.view.lookup_order(symbol='XUSDT',order_id=9,client_order_id=self.cid)['executedQty'],1)
+
+    def test_lite_persistence_is_limited_to_strategy_owned_orders(self):
+        foreign = dict(e='TRADE_LITE', E=self.stamp, T=self.stamp,
+            s='XUSDT', i=8, c='manual_foreign', S='BUY', L='2', l='1', t=88)
+        owned = dict(foreign, i=9, c=self.cid, t=99)
+        self.store.apply(foreign)
+        self.store.apply(owned)
+        self.assertIsNone(self.view.lookup_order(symbol='XUSDT', order_id=8,
+            client_order_id='manual_foreign'))
+        self.assertEqual(self.view.lookup_order(symbol='XUSDT', order_id=9,
+            client_order_id=self.cid)['executedQty'], 1)
+
+    def test_startup_backfills_lite_events_written_before_upgrade(self):
+        event = dict(e='TRADE_LITE', E=self.stamp, T=self.stamp,
+            s='XUSDT', i=7, c=self.cid, S='BUY', L='2.5', l='2', t=77)
+        payload = json.dumps(event, separators=(',', ':'))
+        import hashlib
+        fingerprint = hashlib.sha256(payload.encode()).hexdigest()
+        self.store.db.execute('DELETE FROM meta WHERE key=?', ('lite_fills_backfill_complete',))
+        self.store.db.execute('INSERT INTO events(fingerprint,received_ms,event_type,event_ms,transaction_ms,payload) '
+            'VALUES (?,?,?,?,?,?)', (fingerprint,self.stamp,'TRADE_LITE',self.stamp,self.stamp,payload))
+        self.store.db.commit()
+        migrated = AccountStore(self.root)
+        self.addCleanup(migrated.close)
+        result = AccountStreamView(self.root).lookup_order(symbol='XUSDT',order_id=7,client_order_id=self.cid)
+        self.assertEqual(result['executedQty'],2)
+        self.assertEqual(result['_user_fills'][0]['price'],2.5)
+
+    def test_manual_flat_index_and_symbol_window_avoid_unrelated_fill_decoding(self):
+        self.store.apply({'e':'ACCOUNT_UPDATE','E':self.stamp,'T':self.stamp,
+            'a':{'m':'ORDER','P':[{'s':'XUSDT','ps':'LONG','pa':'0','ep':'0'}]}})
+        self.store.export()
+        unrelated = json.dumps(dict(symbol='OTHERUSDT', foreign_marker=True,
+            client_order_id='manual', order_id='9', position_side='LONG',
+            order_side='SELL', last_quantity=1., last_price=2.))
+        self.store.db.executemany('INSERT INTO fills VALUES (?,?,?)',
+            [(f'OTHERUSDT:{i}:1', self.stamp, unrelated) for i in range(20000)])
+        self.store.db.commit()
+        plan = self.store.db.execute("EXPLAIN QUERY PLAN SELECT transaction_ms,payload FROM fills "
+            "WHERE upper(json_extract(payload,'$.symbol'))=? AND transaction_ms>=? "
+            "AND transaction_ms<=? ORDER BY transaction_ms ASC,key ASC",
+            ('XUSDT',self.stamp-1000,self.stamp)).fetchall()
+        self.assertTrue(any('fills_by_symbol_time_key' in str(row) for row in plan), plan)
+        loads = json.loads
+        def decode(raw, *args, **kwargs):
+            self.assertNotIn('foreign_marker', raw)
+            return loads(raw, *args, **kwargs)
+        with patch.object(stream_module.json, 'loads', side_effect=decode):
+            result = self.view.manual_flat_evidence(symbol='XUSDT',
+                since_ms=self.stamp-1000, owned_qty=1.)
+        self.assertIsNone(result)
 
     def test_worker_session_reuses_readonly_connection_and_ends_explicit_snapshots(self):
         self.fill()

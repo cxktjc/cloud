@@ -45,6 +45,8 @@ class Health:
 
 
 class AccountStreamView:
+    MAX_LITE_FILL_RECORDS = 16384
+
     def __init__(self, directory: Path = cfg.ACCOUNT_STREAM_DIR, *,
                  account_id: str = cfg.ACCOUNT_ID,
                  max_age_seconds: float = cfg.ACCOUNT_STREAM_MAX_AGE_SECONDS):
@@ -54,9 +56,8 @@ class AccountStreamView:
         self.snapshot_path = self.directory / 'account_snapshot.json'
         self._health_reader = CachedJsonFile(self.snapshot_path)
         self.database_path = self.directory / 'events.sqlite3'
-        self._lite_event_seq = 0
-        self._lite_fills: dict[tuple[str, str, str], dict[str, dict[str, Any]]] = {}
         self._connection_state = threading.local()
+
 
     @property
     def fresh(self) -> bool:
@@ -66,6 +67,10 @@ class AccountStreamView:
         except StreamUnavailable:
             return False
 
+    def diagnostics(self):
+        """LITE fills are stored only in the indexed SQLite fills table."""
+        return dict(lite_fill_cache_records=0, lite_fill_cache_limit=0,
+                    lite_fill_cache_orders=0, lite_fill_storage='sqlite_indexed')
     def health(self) -> Health:
         payload = self._health_reader.read()
         if not isinstance(payload, Mapping):
@@ -275,9 +280,15 @@ class AccountStreamView:
                 info['reason'] = 'flat_before_entry_lower_bound'
                 return None
             fills = []
+            # Read only this symbol/time window; the matching expression
+            # index avoids scanning and decoding unrelated account history.
             for transaction_ms, raw in db.execute(
-                    'SELECT transaction_ms,payload FROM fills WHERE transaction_ms>=? '
-                    'AND transaction_ms<=? ORDER BY transaction_ms ASC', (since_ms, flat_ms)):
+                    "SELECT transaction_ms,payload FROM fills "
+                    "WHERE upper(json_extract(payload,'$.symbol'))=? "
+                    "AND json_extract(payload,'$.source') IS NOT 'TRADE_LITE' "
+                    "AND transaction_ms>=? AND transaction_ms<=? "
+                    "ORDER BY transaction_ms ASC,key ASC",
+                    (symbol, since_ms, flat_ms)):
                 fill = json.loads(raw)
                 cid = _text(fill.get('client_order_id'))
                 quantity = _finite(fill.get('last_quantity'))
@@ -401,72 +412,13 @@ class AccountStreamView:
         finally:
             self._finish_connection(db)
 
-    def _refresh_lite_fills(self, db: sqlite3.Connection) -> None:
-        """Incrementally read raw local TRADE_LITE events; never rewrite collector DB."""
-        try:
-            latest_seq = int(db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0])
-            if latest_seq < self._lite_event_seq:
-                # Collector database rebuilt/truncated: don't reuse old rows.
-                self._lite_event_seq = 0
-                self._lite_fills.clear()
-            events = db.execute(
-                'SELECT seq,event_type,payload FROM events '
-                'WHERE seq>? AND seq<=? AND event_type=? ORDER BY seq ASC',
-                (self._lite_event_seq, latest_seq, 'TRADE_LITE')).fetchall()
-        except sqlite3.OperationalError as exc:
-            if 'no such table' in str(exc).lower():
-                return  # compatibility with old local stream fixture/database
-            raise StreamUnavailable(f'account stream events unavailable: {exc}') from exc
-        self._lite_event_seq = latest_seq
-        for seq, event_type, raw in events:
-            if event_type != 'TRADE_LITE':
-                continue
-            try:
-                row = json.loads(raw)
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(row, Mapping) or row.get('e') != 'TRADE_LITE':
-                continue
-            symbol, oid, cid = _text(row.get('s')).upper(), _text(row.get('i')), _text(row.get('c'))
-            price, qty = _finite(row.get('L')), _finite(row.get('l'))
-            trade_id = _text(row.get('t'))
-            side = _text(row.get('S')).upper()
-            # Prefix is only a cache filter; lookup still requires both exact
-            # symbol/order/client matches, and ExchangeClient checks ownership.
-            if (not symbol or oid in ('', '0') or not cid.startswith(cfg.ORDER_CLIENT_PREFIX + '_')
-                    or price <= 0 or qty <= 0 or _finite(trade_id) <= 0
-                    or side not in {'BUY', 'SELL'}):
-                continue
-            fills = self._lite_fills.setdefault((symbol, oid, cid), {})
-            fills[trade_id] = {
-                'symbol': symbol, 'orderId': row.get('i'), 'clientOrderId': cid,
-                'price': price, 'qty': qty, 'quoteQty': price * qty,
-                'commission': None, 'tradeId': row.get('t'), 'side': side,
-                'time': int(_finite(row.get('T'), _finite(row.get('E')))),
-                '_account_stream': True, '_trade_lite': True,
-            }
-
     def _fills(self, db: sqlite3.Connection, *, symbol: str,
                order_id: Any, client_order_id: str = '') -> list[dict[str, Any]]:
-        self._refresh_lite_fills(db)
         combined: dict[str, dict[str, Any]] = {}
         exact_order = order_id not in (None, '', 0, '0')
-        if exact_order and client_order_id:
-            # The common owned-order poll already has both exact identities.
-            # Do not scan every historical strategy fill on each account refresh.
-            identity = symbol.upper(), _text(order_id), client_order_id
-            cached = ((identity, self._lite_fills.get(identity, {})),)
-        else:
-            cached = self._lite_fills.items()
-        for (fill_symbol, fill_oid, cid), records in cached:
-            if (fill_symbol == symbol.upper()
-                    and (not exact_order or fill_oid == _text(order_id))
-                    and (not client_order_id or cid == client_order_id)):
-                for trade_id, row in records.items():
-                    combined[f'{fill_oid}:{trade_id}'] = dict(row)
-        prefix = symbol.upper()+':'+_text(order_id) if order_id not in (None, '', 0, '0') else symbol.upper()
-        # Fill keys are SYMBOL:orderId:tradeId (or the collector fallback
-        # suffix). ':'..';' bounds exclude similarly prefixed order IDs.
+        prefix = symbol.upper()+':'+_text(order_id) if exact_order else symbol.upper()
+        # Fill keys are SYMBOL:orderId:tradeId; ':'..';' bounds use the
+        # existing primary-key index and avoid unrelated account history.
         for transaction_ms, raw in db.execute(
                 'SELECT transaction_ms,payload FROM fills WHERE key>=? AND key<? ORDER BY transaction_ms ASC',
                 (prefix+':', prefix+';')):
@@ -483,22 +435,24 @@ class AccountStreamView:
                     or (order_id in (None, '', 0, '0')
                         and _text(row.get('client_order_id')) != client_order_id)):
                 continue
-            price, quantity = _finite(row.get('last_price')), _finite(row.get('last_quantity'))
+            price = _finite(row.get('last_price'))
+            quantity = _finite(row.get('last_quantity'))
+            lite = row.get('source') == 'TRADE_LITE'
             if price <= 0 or quantity <= 0:
                 continue
             oid, tid = _text(row.get('order_id')), _text(row.get('trade_id'))
             key = f'{oid}:{tid}' if tid not in ('', '0') else f'{oid}:{transaction_ms}:standard'
-            # Standard TRADE has commission/position-side; prefer it over LITE
-            # when both events refer to the exact same tradeId.
+            # Standard TRADE has fee data; prefer it when it matches a LITE ID.
             combined[key] = {
                 'symbol': symbol.upper(), 'orderId': row.get('order_id'),
                 'clientOrderId': row.get('client_order_id'), 'price': price,
                 'qty': quantity, 'quoteQty': price * quantity,
-                'commission': _finite(row.get('commission')), 'tradeId': row.get('trade_id'),
+                'commission': (None if lite else _finite(row.get('commission'))),
+                'tradeId': row.get('trade_id'),
                 'commissionAsset': _text(row.get('commission_asset')),
                 'side': _text(row.get('order_side')).upper(),
                 'time': int(_finite(transaction_ms, _finite(row.get('updated_at_ms')))),
-                '_account_stream': True,
+                '_account_stream': True, **({'_trade_lite': True} if lite else {}),
             }
         return sorted(combined.values(), key=lambda f: (f['time'], _text(f.get('tradeId'))))
 

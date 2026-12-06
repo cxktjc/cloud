@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
 
@@ -33,12 +34,25 @@ class SessionEntryStats:
     order bar matches the signal entry bar. Never match by symbol alone.
     """
 
+    MAX_RETAINED_ENTRIES = 8192
+    MAX_RETIRED_IDENTITIES = 8192
+    MAX_FILL_EVIDENCE = 16384
+    MAX_RECENT_UNFILLED_DETAILS = 8192
+
     def __init__(self, *, started_at: float | None = None):
         self.started_at = time.time() if started_at is None else float(started_at)
-        self._entries: dict[tuple[str, str], dict[str, Any]] = {}
+        self._entries: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._active_keys: set[tuple[str, str]] = set()
-        self._filled_ids: set[tuple[str, str]] = set()
-        self._filled_bars: set[tuple[str, int]] = set()
+        self._inactive_keys: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._retired: OrderedDict[tuple[str, str], dict[str, Any] | None] = OrderedDict()
+        self._entry_match_index: dict[tuple[Any, ...], set[tuple[str, str]]] = {}
+        self._retired_match_index: dict[tuple[Any, ...], set[tuple[str, str]]] = {}
+        self._filled_ids: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._filled_bars: OrderedDict[tuple[str, int], None] = OrderedDict()
+        self._unfilled_recent: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._signal_entries = 0
+        self._trade_filled_entries = 0
+        self._unfilled_entries = 0
         self._cache: dict[str, Any] | None = None
         self._cache_limit = -1
         self.timings = EntryTimings()
@@ -61,15 +75,21 @@ class SessionEntryStats:
         position_id = str(row.get('position_id') or '')
         bar = int(positive(row.get('order_bar_open_ms') or row.get('entry_bar_open_ms')))
         scope = self._scope(symbol, row)
-        if position_id:
-            key, evidence = (scope, position_id), self._filled_ids
-        elif bar:
-            key, evidence = (scope, bar), self._filled_bars
-        else:
+        if not position_id and not bar:
             return
-        if key not in evidence:
-            evidence.add(key)
-            self._cache = None
+        if position_id:
+            self._remember_fill(self._filled_ids, (scope, position_id))
+            key = ('id', scope, position_id)
+        else:
+            self._remember_fill(self._filled_bars, (scope, bar))
+            key = ('bar', scope, bar)
+        self._fill_index(key)
+
+    def _remember_fill(self, evidence, key):
+        evidence[key] = None
+        evidence.move_to_end(key)
+        while len(evidence) > self.MAX_FILL_EVIDENCE:
+            evidence.popitem(last=False)
 
     def observe_owned_state(self, positions: Mapping[str, Any],
                             tracked_orders: Mapping[str, Any]) -> None:
@@ -113,6 +133,103 @@ class SessionEntryStats:
                          exit_due_ms=int(positive(row.get('exit_due_ms'))),
                          exit_available_ms=int(positive(row.get('exit_available_ms'))))
 
+    def _match_keys(self, entry):
+        scope = self._scope(entry['symbol'], entry)
+        keys = []
+        if entry.get('position_id'):
+            keys.append(('id', scope, entry['position_id']))
+        if entry.get('entry_bar_open_ms'):
+            keys.append(('bar', scope, entry['entry_bar_open_ms']))
+        return keys
+
+    def _index_add(self, index, identity, entry):
+        for key in self._match_keys(entry):
+            index.setdefault(key, set()).add(identity)
+
+    @staticmethod
+    def _index_remove(index, identity, key):
+        identities = index.get(key)
+        if identities is not None:
+            identities.discard(identity)
+            if not identities:
+                index.pop(key, None)
+
+    def _unindex(self, index, identity, entry):
+        for key in self._match_keys(entry):
+            self._index_remove(index, identity, key)
+
+    def _has_fill(self, entry: Mapping[str, Any]) -> bool:
+        if entry.get('_trade_filled'):
+            return True
+        scope = self._scope(entry['symbol'], entry)
+        return ((bool(entry['position_id'])
+                 and (scope, entry['position_id']) in self._filled_ids)
+                or (scope, entry['entry_bar_open_ms']) in self._filled_bars)
+
+    def _fill_index(self, key):
+        changed = False
+        for identity in tuple(self._entry_match_index.get(key, ())):
+            entry = self._entries.get(identity)
+            if entry is not None and not entry.get('_trade_filled'):
+                entry['_trade_filled'] = True
+                self._trade_filled_entries += 1
+                self._unfilled_entries -= 1
+                changed = True
+            self._unfilled_recent.pop(identity, None)
+            if entry is not None:
+                self._unindex(self._entry_match_index, identity, entry)
+            else:
+                self._index_remove(self._entry_match_index, identity, key)
+        for identity in tuple(self._retired_match_index.get(key, ())):
+            entry = self._retired.get(identity)
+            if entry is not None:
+                self._trade_filled_entries += 1
+                self._unfilled_entries -= 1
+                self._retired[identity] = None
+                self._retired.move_to_end(identity)
+                self._unindex(self._retired_match_index, identity, entry)
+                changed = True
+        if changed:
+            self._cache = None
+
+    def _remember_retired(self, identity, entry):
+        retained = None
+        if not self._has_fill(entry):
+            retained = {key: entry[key] for key in (
+                'symbol', 'position_id', 'strategy_leg', 'entry_bar_open_ms') if key in entry}
+            self._index_add(self._retired_match_index, identity, retained)
+        self._retired[identity] = retained
+        self._retired.move_to_end(identity)
+        while len(self._retired) > self.MAX_RETIRED_IDENTITIES:
+            old_identity, old_entry = self._retired.popitem(last=False)
+            if old_entry is not None:
+                self._unindex(self._retired_match_index, old_identity, old_entry)
+
+    def _remember_unfilled(self, identity):
+        self._unfilled_recent[identity] = None
+        self._unfilled_recent.move_to_end(identity)
+        while len(self._unfilled_recent) > self.MAX_RECENT_UNFILLED_DETAILS:
+            self._unfilled_recent.popitem(last=False)
+
+    def _mark_inactive(self, identity):
+        self._inactive_keys[identity] = None
+        self._inactive_keys.move_to_end(identity)
+
+    def _prune_entries(self):
+        overflow = len(self._entries) - self.MAX_RETAINED_ENTRIES
+        if overflow <= 0:
+            return
+        while overflow > 0 and self._inactive_keys:
+            identity, _ = self._inactive_keys.popitem(last=False)
+            entry = self._entries.get(identity)
+            if entry is None or entry.get('signal_active') or identity in self._active_keys:
+                continue
+            self._entries.pop(identity, None)
+            self._unindex(self._entry_match_index, identity, entry)
+            self._unfilled_recent.pop(identity, None)
+            self._remember_retired(identity, entry)
+            overflow -= 1
+
     def observe_signal(self, snapshot: Mapping[str, Any], *, status: str, now: float) -> None:
         """Invalid/stale/unready input never creates entries or ends existing ones.
 
@@ -140,6 +257,9 @@ class SessionEntryStats:
                 if parsed is None:
                     continue
                 key, entry = parsed
+                if key in self._retired:
+                    self._retired.move_to_end(key)
+                    continue
                 if not self.started_at * 1000 < entry['entry_available_ms'] <= now * 1000:
                     continue
                 if not active and (not entry['exit_available_ms']
@@ -148,19 +268,55 @@ class SessionEntryStats:
                 entry['signal_active'] = active
                 observed[key] = entry
         for key, entry in observed.items():
-            if self._entries.get(key) != entry:
+            old = self._entries.get(key)
+            if old is None:
+                self._signal_entries += 1
+                if self._has_fill(entry):
+                    entry['_trade_filled'] = True
+                    self._trade_filled_entries += 1
+                else:
+                    self._unfilled_entries += 1
+                    self._remember_unfilled(key)
                 self._entries[key] = entry
+                if not entry['signal_active']:
+                    self._mark_inactive(key)
+                if not entry.get('_trade_filled'):
+                    self._index_add(self._entry_match_index, key, entry)
+                self._cache = None
+            elif {k: v for k, v in old.items() if not k.startswith('_')} != entry:
+                was_filled = self._has_fill(old)
+                is_filled = was_filled or self._has_fill(entry)
+                self._unindex(self._entry_match_index, key, old)
+                if is_filled:
+                    entry['_trade_filled'] = True
+                    if not was_filled:
+                        self._trade_filled_entries += 1
+                        self._unfilled_entries -= 1
+                    self._unfilled_recent.pop(key, None)
+                else:
+                    self._index_add(self._entry_match_index, key, entry)
+                    self._remember_unfilled(key)
+                self._entries[key] = entry
+                if entry['signal_active']:
+                    self._inactive_keys.pop(key, None)
+                else:
+                    self._mark_inactive(key)
                 self._cache = None
         # This is a complete valid target snapshot, not a quote or short read gap.
         # Absence can mean close OR a signal data correction; do not invent a fill.
-        active_keys = {key for key, entry in observed.items() if entry['signal_active']}
+        active_keys = {key for key, entry in observed.items()
+                       if entry['signal_active'] and key in self._entries}
         for key in self._active_keys - active_keys:
             if self._entries[key]['signal_active']:
                 self._entries[key]['signal_active'] = False
+                self._mark_inactive(key)
                 self._cache = None
         self._active_keys = active_keys
+        self._prune_entries()
 
     def _has_fill(self, entry: Mapping[str, Any]) -> bool:
+        if entry.get('_trade_filled'):
+            return True
         symbol = entry['symbol']
         scope = self._scope(symbol, entry)
         return ((bool(entry['position_id'])
@@ -168,7 +324,8 @@ class SessionEntryStats:
                 or (scope, entry['entry_bar_open_ms']) in self._filled_bars)
 
     def _detail(self, entry):
-        result = dict(entry, first_order_timing=self.timings.first_for(entry),
+        result = dict({key: value for key, value in entry.items() if not key.startswith('_')},
+                      first_order_timing=self.timings.first_for(entry),
                       order_attempts=self.timings.attempts_for(entry))
         result['unfilled_reason'] = unfilled_diagnosis(result['order_attempts'])
         current = self._current_trade_positions.get(self._scope(entry['symbol'], entry))
@@ -191,25 +348,31 @@ class SessionEntryStats:
         if (self._cache is not None and self._cache_limit == limit
                 and self._cache_timing_revision == timing_revision):
             return self._cache
-        missing = [entry for entry in self._entries.values() if not self._has_fill(entry)]
-        active = sum(bool(entry['signal_active']) for entry in missing)
-        missing.sort(key=lambda row: (row['entry_available_ms'], row['symbol'], row['position_id']),
-                     reverse=True)
-        details = missing[:limit]
+        active = sum(1 for key in self._active_keys
+                     if key in self._entries and not self._has_fill(self._entries[key]))
+        # Keep the historical newest-by-entry-time ordering even if a late
+        # recent_trades row arrives after a newer signal snapshot. The index is
+        # itself capped, so sorting it is bounded work.
+        candidates = [self._entries[key] for key in self._unfilled_recent if key in self._entries]
+        details = sorted(candidates,
+            key=lambda row: (row['entry_available_ms'], row['symbol'], row['position_id']), reverse=True)[:limit]
         # Workers can add timing stages while details are copied. Capture the
         # version before that work so a concurrent update forces the next read.
         timing_revision = self.timings.diagnostic_revision(details)
         self._cache = {
             'started_at_epoch': self.started_at,
             'scope': 'signal_entry_confirmation_after_trade_start; exact_owned_positive_fill',
-            'signal_entries': len(self._entries),
-            'trade_filled_entries': len(self._entries) - len(missing),
-            'unfilled_entries': len(missing),
+            'signal_entries': self._signal_entries,
+            'trade_filled_entries': self._trade_filled_entries,
+            'unfilled_entries': self._unfilled_entries,
             'active_unfilled_entries': active,
-            'ended_unfilled_entries': len(missing) - active,
+            'ended_unfilled_entries': self._unfilled_entries - active,
             'recent_unfilled_entries': [self._detail(entry) for entry in details],
             'recent_entry_errors': self.timings.recent_errors(),
-            'details_truncated': len(missing) > limit,
+            'details_truncated': self._unfilled_entries > len(details),
+            'retained_entry_details': len(self._entries),
+            'retired_entry_identities': len(self._retired),
+            'retained_fill_identities': len(self._filled_ids) + len(self._filled_bars),
         }
         self._cache_limit = limit
         self._cache_timing_revision = timing_revision

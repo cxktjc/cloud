@@ -1299,6 +1299,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 ws['durability_writer'] = self.ledger._background.health()
             if self._feedback_writer is not None:
                 ws['feedback_writer'] = self._feedback_writer.health()
+            if self._account_reader is not None:
+                ws['account_reader'] = self._account_reader.diagnostics()
             self._maintenance_checkpoint('feedback_market_metrics')
             # All full-pool display work above may be slow. Give queued
             # transitions a turn before capturing any order/position fields;

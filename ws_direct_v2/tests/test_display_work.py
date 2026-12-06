@@ -12,6 +12,7 @@ import unittest
 from v9711_live.execution.ws_market import DualMarket, QuoteHistory, Tick
 from v9711_live.execution.entry_timing import EntryTimings
 from v9711_live.execution.session_entries import SessionEntryStats
+from v9711_live import config as cfg
 from v9711_live.execution.feedback_writer import FeedbackWriter
 from v9711_live.execution.background_terminal import BackgroundTerminal
 from v9711_live.execution.terminal import TradeTerminalView
@@ -127,6 +128,39 @@ class DisplayTimingTests(unittest.TestCase):
         self.assertEqual(deepcopy(tick),tick)
         self.assertEqual(replace(tick,price='1.02').price,'1.02')
         self.assertFalse(hasattr(tick,'__dict__'))
+
+    def test_session_entry_retention_is_bounded_and_late_fill_updates_totals(self):
+        stats=SessionEntryStats(started_at=0.)
+        chosen=None
+        for i in range(17000):
+            bar=180000+i*cfg.BAR_MS
+            pid=f'position-{i}'
+            if i == 16000:
+                chosen=(bar,pid)
+            stats.observe_signal(dict(signal_ready=True,signal_session_id='session',portfolio={},
+                target_positions=[dict(symbol='XUSDT',position_id=pid,quantity=1.,
+                    entry_bar_open_ms=bar,entry_available_ms=bar+cfg.BAR_MS)]),
+                status='valid',now=(bar+cfg.BAR_MS+1)/1000)
+        self.assertEqual(stats.snapshot()['signal_entries'],17000)
+        self.assertEqual(stats.snapshot()['unfilled_entries'],17000)
+        self.assertEqual(len(stats._entries),stats.MAX_RETAINED_ENTRIES)
+        self.assertEqual(len(stats._retired),stats.MAX_RETIRED_IDENTITIES)
+        bar,pid=chosen
+        stats.observe_fill('XUSDT',dict(position_id=pid,entry_bar_open_ms=bar,
+            client_order_id='late-owned-fill'),quantity=1.)
+        snapshot=stats.snapshot()
+        self.assertEqual(snapshot['trade_filled_entries'],1)
+        self.assertEqual(snapshot['unfilled_entries'],16999)
+
+    def test_recent_unfilled_details_remain_ordered_by_entry_time(self):
+        stats=SessionEntryStats(started_at=0.)
+        for bar in (540000, 180000):
+            stats.observe_signal(dict(signal_ready=True,signal_session_id='session',portfolio={},
+                target_positions=[dict(symbol='XUSDT',position_id=str(bar),quantity=1.,
+                    entry_bar_open_ms=bar,entry_available_ms=bar+cfg.BAR_MS)]),
+                status='valid',now=(bar+cfg.BAR_MS+1)/1000)
+        rows=stats.snapshot(max_rows=1)['recent_unfilled_entries']
+        self.assertEqual(rows[0]['entry_bar_open_ms'],540000)
 
     def test_old_error_is_removed_when_its_order_row_is_evicted(self):
         timings=EntryTimings()

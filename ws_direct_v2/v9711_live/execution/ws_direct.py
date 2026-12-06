@@ -852,6 +852,8 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
         diagnostics['quote_routes'] = dict(self._quote_routes)
         diagnostics['runtime'] = self._runtime_source
         diagnostics['entry_latency'] = self.session_entries.timings.summary()
+        if self._account_reader is not None:
+            diagnostics['account_reader'] = self._account_reader.diagnostics()
         self._maintenance_checkpoint('feedback_timings')
         self._maintenance_admission_turn()
         diagnostics['request_activity'] = self.client.request_activity.snapshot(
