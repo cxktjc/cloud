@@ -221,7 +221,7 @@ async def consume_group(
     ping_timeout: float, read_timeout: float | None, reconnect_before: float | None,
     stop: asyncio.Event, group_index: int, stream_kind='aggTrade', subscribe=False,
     startup_done: asyncio.Event | None = None, diagnostic_observer=None,
-    connect_kwargs=None, connect_limiter=None, retry_jitter=.25,
+    connect_kwargs=None, connect_limiter=None, retry_jitter=.25, max_queue=4096,
 ) -> None:
     retry = 1.0
     endpoints = endpoint_candidates(base, stream_kind, subscribe=subscribe)
@@ -244,7 +244,7 @@ async def consume_group(
             options['proxy'] = None
             async with diagnosed_connection(websockets.connect,
                 url, diagnostic, connect_limiter, ping_interval=ping_interval, ping_timeout=ping_timeout,
-                open_timeout=15, close_timeout=3, max_queue=4096, compression=None,
+                open_timeout=15, close_timeout=3, max_queue=max_queue, compression=None,
                 **options,
             ) as socket:
                 LOG.info("market group=%s handshake complete; waiting for first valid %s endpoint=%s proxy=disabled/direct",

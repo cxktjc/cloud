@@ -74,6 +74,22 @@ class AdmissionFreshnessTests(unittest.TestCase):
         timing = self.trade.session_entries.timings.order(row['client_order_id'])
         self.assertEqual(timing['received_epoch_ms'], new_bid.received_epoch_ms)
 
+    def test_rejection_watermark_does_not_restore_a_source_expired_tick(self):
+        tick = self.tick_ingress(1.01)
+        self.drain_only()
+        self.market.reject_entry_quotes(self.symbol, {'tick': tick.receive_seq-1, 'bid0': 0})
+        self.drain_only()
+        for name in ('latest_ingress', 'processed'):
+            cache = getattr(self.market, name)
+            cache[self.symbol] = replace(cache[self.symbol],
+                received_ns=cache[self.symbol].received_ns-250_000_000)
+
+        quote = self.market.entry_quote(self.symbol)
+        self.assertIsNone(quote['tick'])
+        self.assertIsNone(quote['selected'])
+        _, _, entries = self.market.price_maps([self.symbol])
+        self.assertNotIn(self.symbol, entries)
+
     def test_rejected_unchanged_bid_gets_one_owner_wake_for_retry(self):
         self.tick_ingress(1.04)
         self.drain_only()

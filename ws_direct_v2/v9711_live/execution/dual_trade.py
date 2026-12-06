@@ -1271,7 +1271,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             self._publish_entry_gate()
             self._maintenance_checkpoint('entry_cancels_exits_gate')
         self._maintenance_checkpoint('durability_capture')
-        if now-self._dual_last_feedback >= 3 or self.once:
+        if now-self._dual_last_feedback >= 15 or self.once:
             self._dual_reservation_log.flush(now=now,
                 session=payload.get('signal_session_id', ''), bar_ms=payload.get('bar_open_ms', 0))
             # Terminal history is diagnostic; unresolved orders/retired closes
@@ -1282,8 +1282,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 for key in list(history)[:-keep]:
                     history.pop(key)
             self._maintenance_admission_turn()
-            # Presentation only: retain original diagnostics at the existing
-            # three-second cadence, outside quote admission and request work.
+            # Full-pool presentation diagnostics match the 15s trade display cadence.
+            # Order, risk, cancellation and quote maintenance above remain per-loop.
             presentation = self.market.presentation_prices()
             presentation_views = presentation.views
             self._maintenance_admission_turn()

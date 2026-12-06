@@ -1,6 +1,7 @@
 """Joint views preserve ordered valuation, live exits, time gates and exact ownership."""
 from pathlib import Path
 from copy import deepcopy
+from dataclasses import replace
 import tempfile
 import time
 from unittest.mock import patch, Mock
@@ -67,6 +68,21 @@ class JointPriceViewTests(unittest.TestCase):
         self.market.update_book('N0USDT','1.5','2',self.stamp+1,2,
                                 relay_timing=(self.stamp,)*3+(20000,))
         self.compare()
+
+    def test_entry_source_age_does_not_hide_a_recently_received_position_exit_price(self):
+        for feed in self.market.quote_feeds:
+            with feed._lock:
+                for cache in (feed.latest_ingress, feed.processed):
+                    tick = cache.get('N0USDT')
+                    if tick is not None:
+                        cache['N0USDT'] = replace(tick,
+                            relay_timing=(self.stamp/1000, self.stamp/1000, self.stamp/1000, 200000),
+                            source_age_ms=200.)
+
+        view = self.market.position_price_views(['N0USDT'])
+        self.assertEqual(view.live['N0USDT'], 2.)
+        quote = self.market.send_quote('N0USDT')
+        self.assertIsNone(quote['selected'])
 
     def test_one_lock_per_source_and_send_guard_independently_observes_a_later_disconnect(self):
         enters={feed.source:0 for feed in self.market.quote_feeds}

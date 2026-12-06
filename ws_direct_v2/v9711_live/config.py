@@ -216,3 +216,9 @@ WS_MAX_QUEUE_AGE_SECONDS = env_float("V9711_WS_MAX_QUEUE_AGE_SECONDS", 0.5)
 WS_ENTRY_QUOTE_MAX_AGE_SECONDS = min(WS_MAX_QUEUE_AGE_SECONDS, max(.01,
     env_float("V9711_WS_ENTRY_QUOTE_MAX_AGE_SECONDS", .150)))
 WS_QUEUE_SIZE = env_int("V9711_WS_QUEUE_SIZE", 8192)
+# Bound parsed-but-unconsumed Trade WS frames so a CPU pause cannot hide a
+# multi-second stale backlog in the websocket library. TCP backpressure keeps
+# frames ordered; the quote age guard still decides whether an event is usable.
+WS_RECEIVE_MAX_QUEUE = env_int("V9711_WS_RECEIVE_MAX_QUEUE", 128)
+if WS_RECEIVE_MAX_QUEUE < 16:
+    raise ValueError('V9711_WS_RECEIVE_MAX_QUEUE must be at least 16 frames')

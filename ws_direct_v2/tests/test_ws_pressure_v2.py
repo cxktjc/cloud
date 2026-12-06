@@ -72,6 +72,22 @@ class IngressPressureTests(unittest.TestCase):
             self.assertFalse(self.market.events.empty())
             self.assertFalse(self.market.order_allowed('XUSDT'))
 
+    def test_stale_equal_book_is_coalesced_and_freshness_recovery_wakes_owner(self):
+        stale_stamp = int((time.time()-.25)*1000)
+        self.assertTrue(self.bid(1.01, 1, stamp=stale_stamp))
+        self.drain()
+        self.assertFalse(self.market.order_allowed('XUSDT'))
+
+        self.assertTrue(self.bid(1.01, 2, quantity=3, stamp=stale_stamp))
+        self.assertTrue(self.market.events.empty())
+        self.assertEqual(self.market.book.latest_ingress['XUSDT'].receive_seq, 2)
+        self.assertEqual(self.market.book.counts['unchanged'], 1)
+        self.assertFalse(self.market.order_allowed('XUSDT'))
+
+        self.assertTrue(self.bid(1.01, 3, quantity=4, stamp=int(time.time()*1000)))
+        self.assertEqual(self.market.events.qsize(), 1)
+        self.assertTrue(self.market.order_allowed('XUSDT'))
+
     def test_overflow_revokes_old_events_until_fresh_owner_decision(self):
         self.bid(1.01, 1)
         self.drain()

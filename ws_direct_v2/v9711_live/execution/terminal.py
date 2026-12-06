@@ -79,6 +79,36 @@ def number(value, *, percent=False):
     return '未记录'
 
 
+def market_load_lines(ws):
+    """Show each source's rate and its sampling interval independently."""
+    sources = ws.get('market_load_sources') or {}
+    windows = [row.get('rate_window_seconds', 0.) for row in sources.values()
+               if isinstance(row.get('rate_window_seconds'), (int, float))
+               and row.get('rate_window_seconds', 0.) > 0]
+    if windows:
+        low, high = min(windows), max(windows)
+        interval = f'最近{low:.1f}秒' if high-low < .2 else f'最近{low:.1f}至{high:.1f}秒'
+    else:
+        interval = '采样窗口未就绪'
+    names = {'tick':'tick', 'depth5':'depth5', 'bookTicker':'bookTicker'}
+    flows = []
+    for source in ('tick', 'depth5', 'bookTicker'):
+        row = sources.get(source)
+        if row is None:
+            continue
+        flows.append(f'{names[source]} 进缓存={row.get("receive_per_second",0):.0f}/s '
+            f'入队={row.get("enqueue_per_second",0):.0f}/s '
+            f'评估={row.get("decide_per_second",0):.0f}/s '
+            f'同价跳过={row.get("unchanged_per_second",0):.0f}/s '
+            f'远价短路={row.get("screened_far_per_second",0):.0f}/s '
+            f'到达已超150ms={row.get("source_age_exceeded_per_second",0):.0f}/s')
+    return [
+        f'行情处理（{interval}）: '+'；'.join(flows),
+        f'行情队列: 当前={ws.get("queue", 0)} 峰值={ws.get("queue_peak", 0)} '
+        f'过载丢弃={ws.get("discarded_per_second", 0):.0f}/s '
+        f'WS每连接接收缓冲上限={ws.get("ws_receive_max_queue", "-")}帧；准入仍逐币按150ms复核。',
+    ]
+
 def entry_timing_lines(timing):
     timing = timing or {}
     cross_symbol = bool(timing.get('trigger_symbol') and timing['trigger_symbol'] != timing.get('symbol'))
@@ -363,14 +393,7 @@ class TradeTerminalView:
                          f'bid0可用={ws.get("bid0_symbols", 0)} 任一路可用={ws.get("entry_symbols", 0)}；'
                          f'这些计数不代表{cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000:g}ms准入通过，'
                          '准入按逐币复核；估值仍用tick。')
-            lines.insert(-1, f'行情负载: 接收={ws.get("receive_per_second", 0):.0f}/s '
-                         f'入队={ws.get("enqueue_per_second", 0):.0f}/s '
-                         f'决策={ws.get("decide_per_second", 0):.0f}/s 积压={ws.get("queue", 0)} '
-                         f'峰值={ws.get("queue_peak", 0)} 买一未变={ws.get("unchanged", 0)} '
-                         f'远价快速处理={ws.get("skipped_far_events", 0)} '
-                         f'接收侧远价完成={ws.get("screened_far", 0)} '
-                         f'过载丢弃={ws.get("overload_discarded", 0)} '
-                         f'当前丢弃={ws.get("discarded_per_second", 0):.0f}/s')
+            lines[-1:-1] = market_load_lines(ws)
             if dual and ws.get('dual_opportunity_bars'):
                 ordered = sorted(ws['dual_opportunity_bars'].items())[-2:]
                 for index, (bar_ms, row) in enumerate(ordered):
@@ -512,7 +535,7 @@ class TradeTerminalView:
                 lines.insert(-1, f'depth5转发: 监听={int(bool(relay.get("listening")))} '
                     f'分片={relay.get("active_shards", [])} '
                     f'接收线程={relay.get("receiver_thread", "-")} '
-                    f'接收/已处理={relay.get("book_received", 0)}/{relay.get("book_decided", 0)} '
+                    f'累计收报/完成评估={relay.get("book_received", 0)}/{relay.get("book_decided", 0)} '
                     f'最近有效接收距今={relay.get("last_accepted_age_ms", "-")}ms '
                     f'过期跳过={relay.get("stale_rejected", 0)}')
                 lines.insert(-1,
@@ -523,7 +546,7 @@ class TradeTerminalView:
                     f'跨机时钟={"有负延迟样本，需核对时钟" if relay.get("forward_clock_warning") else "未见负延迟样本"}')
             if ws.get('bookTicker') is not None:
                 book = ws['bookTicker']
-                lines.insert(-1, f'本机bookTicker独立订阅: 接收/已处理={book.get("received", 0)}/{book.get("decided", 0)} '
+                lines.insert(-1, f'本机bookTicker独立订阅: 累计收报/完成评估={book.get("received", 0)}/{book.get("decided", 0)} '
                     f'有效币对={book.get("fresh_symbols", 0)} endpoint={book.get("endpoint", "-")}；'
                     '盘口取有效来源中较新报价，relay断线不禁用本路或tick。')
             for source in ('tick', 'depth', 'bookTicker'):

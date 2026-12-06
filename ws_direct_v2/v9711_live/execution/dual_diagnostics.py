@@ -133,6 +133,59 @@ def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
                     str(payload.get('readiness_reason') or status))
 
 
+def quote_age_lines(rows):
+    """Keep last receipt, time already spent, and current authority distinct."""
+    names = dict(tick='成交tick', relay='depth5转发', bookTicker='bookTicker')
+    reasons = dict(no_quote='未收到', disconnected='连接已断', generation_revoked='旧连接',
+        no_live_quote='尚无有效缓存', invalid_book='无效盘口', available='有效',
+        unavailable='不可用', quote_age_exceeded='已过期')
+    outcomes = dict(source_age_exceeded='到达时已超过时限', late_touch='保留本bar触价',
+        duplicate_or_old_update='重复或旧更新ID', exchange_time_regressed='交易所时间倒序',
+        source_time_rejected='源时间不合格', invalid_book='无效盘口')
+    available = [names.get(source, source) for source, ages in rows.items()
+                 if ages.get('reason') == 'available']
+    usable = [(ages['effective_age_ms'], source, ages) for source, ages in rows.items()
+              if ages.get('effective_age_ms') is not None]
+    if available:
+        status = '可用来源 '+ '、'.join(available)
+    else:
+        status = '当前三路均不可用' if len(rows) == 3 else '当前无可用报价'
+    if usable:
+        age, source, ages = min(usable, key=lambda item: item[0])
+        status += (f'；最新缓存 {names.get(source,source)} {age:.1f}ms'
+                   f'（{reasons.get(ages.get("reason"),ages.get("reason"))}，'
+                   f'上限{ages.get("limit_ms",150):g}ms）')
+    lines = ['    入场报价：'+status]
+    receipt, delays, rejected = [], [], []
+    for source, ages in rows.items():
+        name = names.get(source, source)
+        received = ages.get('last_message_age_ms')
+        if received is None:
+            receipt.append(name+' 未收到')
+            continue
+        receipt.append(f'{name} {received:.1f}ms')
+        delay = ages.get('last_message_source_age_ms')
+        if delay is not None:
+            delays.append(f'{name} {delay:.1f}ms')
+        outcome = ages.get('last_message_outcome')
+        if outcome and outcome != 'cache_updated':
+            rejected.append(name+' '+outcomes.get(outcome,outcome))
+    lines.append('    距上次收报：'+'｜'.join(receipt))
+    if delays:
+        lines.append('    上次到达时已晚：'+'｜'.join(delays))
+    if rejected:
+        lines.append('    最近收报处理：'+'；'.join(rejected))
+    relay = rows.get('relay') or {}
+    # Normal one-digit forwarding times do not need another line per symbol.
+    # Keep the split when a late message actually needs attribution.
+    if (relay.get('sender_to_receiver_ms') is not None
+            and relay.get('last_message_source_age_ms',0) > relay.get('limit_ms',150)):
+        lines.append(f'    转发迟到分段：交易所→行情机={relay["exchange_to_sender_ms"]:.1f}ms '
+            f'行情机排队={relay["sender_queue_ms"]:.1f}ms 发送→交易机={relay["sender_to_receiver_ms"]:.1f}ms'
+            '（含跨机时钟差）')
+    return lines
+
+
 def pair_lines(data):
     lines = ['双挂单逐腿判断（优先展示当前挂单/持仓，再按报价距离；不是成交承诺）:']
     if data.get('global_reason'):
@@ -147,32 +200,7 @@ def pair_lines(data):
     for row in data.get('rows',[]):
         lines.append('  '+row['symbol'])
         if row.get('quote_ages'):
-            labels = dict(no_quote='未收到',disconnected='断线',generation_revoked='旧连接代次',
-                no_live_quote='有收报但未形成当前快照',invalid_book='无效盘口',
-                available='有效',unavailable='不可用')
-            outcomes = dict(cache_updated='已更新缓存',source_age_exceeded='到达时已超时',
-                late_touch='已保留本bar触价',duplicate_or_old_update='重复或旧更新ID',
-                exchange_time_regressed='交易所时间倒序',source_time_rejected='源时间不合格',invalid_book='无效盘口')
-            parts, receipts = [], []
-            for source, ages in row['quote_ages'].items():
-                age = ages.get('effective_age_ms')
-                reason = (f'超过{ages.get("limit_ms",150):g}ms' if ages['reason']=='quote_age_exceeded'
-                          else labels.get(ages['reason'],ages['reason']))
-                parts.append(source+'='+('无数据' if age is None else f'{age:.1f}ms')+
-                             '/'+reason)
-                received = ages.get('last_message_age_ms')
-                if received is not None:
-                    outcome = ages['last_message_outcome']
-                    receipts.append(f'{source}={received:.1f}ms前/到达时源龄={ages["last_message_source_age_ms"]:.1f}ms/'+
-                                    outcomes.get(outcome,outcome))
-            lines.append('    当前缓存报价年龄: '+' '.join(parts)+'（缓存年龄不等于收报间隔或网络延迟）')
-            if receipts:
-                lines.append('    最近本币收报: '+' '.join(receipts))
-            relay = row['quote_ages'].get('relay') or {}
-            if relay.get('sender_to_receiver_ms') is not None:
-                lines.append(f'    relay最近收报分段: 交易所→行情机={relay["exchange_to_sender_ms"]:.1f}ms '
-                    f'行情机排队={relay["sender_queue_ms"]:.1f}ms 发送→交易机={relay["sender_to_receiver_ms"]:.1f}ms'
-                    '（跨机器时间差含时钟偏差）')
+            lines.extend(quote_age_lines(row['quote_ages']))
         for leg,offset in (('NEW',2.5),('BASE',3)):
             item = row['legs'][leg]
             price = item['limit_price']
@@ -208,9 +236,7 @@ def rotation_lines(data):
         victim_filled='旧组成交，取消换组预留',challenger_plan_changed='新候选计划已变化',
         signal_unavailable='Signal不可用',order_bar_expired='原入场bar到期',
         reserved='换组预留已登记',replacement_registered='新组已登记发送',
-        retiring_backlog='旧换单组仍待撤，暂停第二轮满组替换',
-        fill_vacancies_first='未满8组，优先新增，不比较撤旧',
-        rotation_requires_full_capacity='旧版未满8组换单许可已失效，原委托继续精确核对')
+        retiring_backlog='旧换单组仍待撤，暂停再次换组')
     if last:
         line = f'  最近比较: {last.get("victim", "-")} → {last.get("challenger", "-")}：'+labels.get(last['reason'],last['reason'])
         for key,label in (('victim_gap','旧组'),('challenger_gap','新组'),('minimum_improvement','所需改善')):
