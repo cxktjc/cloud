@@ -10,6 +10,8 @@ import json
 import math
 import os
 import sqlite3
+import stat
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,6 +56,7 @@ class AccountStreamView:
         self.database_path = self.directory / 'events.sqlite3'
         self._lite_event_seq = 0
         self._lite_fills: dict[tuple[str, str, str], dict[str, dict[str, Any]]] = {}
+        self._connection_state = threading.local()
 
     @property
     def fresh(self) -> bool:
@@ -82,13 +85,72 @@ class AccountStreamView:
                       int(_finite(payload.get('last_event_seq'))))
 
     def _connect(self) -> sqlite3.Connection:
-        if not self.database_path.is_file():
-            raise StreamUnavailable('account stream database missing')
         try:
-            return sqlite3.connect(self.database_path.as_uri() + '?mode=ro',
-                                   uri=True, timeout=2.0)
+            file_stat = self.database_path.stat()
+        except OSError as exc:
+            raise StreamUnavailable('account stream database missing') from exc
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise StreamUnavailable('account stream database missing')
+        identity = (file_stat.st_dev, file_stat.st_ino)
+        state = self._connection_state
+        if getattr(state, 'reuse', False):
+            current = getattr(state, 'connection', None)
+            if current is not None and getattr(state, 'database_identity', None) == identity:
+                return current
+            if current is not None:
+                try:
+                    if current.in_transaction:
+                        current.rollback()
+                finally:
+                    current.close()
+                    state.connection = None
+                    state.database_identity = None
+        try:
+            db = sqlite3.connect(self.database_path.as_uri() + '?mode=ro',
+                                 uri=True, timeout=2.0, isolation_level=None)
+            if getattr(state, 'reuse', False):
+                state.connection = db
+                state.database_identity = identity
+            return db
         except sqlite3.Error as exc:
             raise StreamUnavailable(f'account stream database unavailable: {exc}') from exc
+
+    def _begin_worker_session(self) -> None:
+        """Enable a read-only connection owned by the account worker thread."""
+        self._connection_state.reuse = True
+
+    def _end_worker_session(self) -> None:
+        """Close the worker connection after all explicit read snapshots end."""
+        db = getattr(self._connection_state, 'connection', None)
+        if db is not None:
+            try:
+                if db.in_transaction:
+                    db.rollback()
+            finally:
+                db.close()
+                self._connection_state.connection = None
+                self._connection_state.database_identity = None
+        self._connection_state.reuse = False
+
+    def _finish_connection(self, db: sqlite3.Connection) -> None:
+        """End this read snapshot; retain only the worker-owned handle."""
+        state = self._connection_state
+        cached = getattr(state, 'connection', None) is db
+        try:
+            if db.in_transaction:
+                db.rollback()
+        except sqlite3.Error:
+            if cached:
+                try:
+                    db.close()
+                finally:
+                    state.connection = None
+                    state.database_identity = None
+            else:
+                db.close()
+            raise
+        if not cached:
+            db.close()
 
     def forced_flat_evidence(self, *, symbol: str, since_ms: int,
                              owned_qty: float) -> dict[str, Any] | None:
@@ -161,7 +223,7 @@ class AccountStreamView:
         except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
             raise StreamUnavailable(f'forced-close evidence unavailable: {exc}') from exc
         finally:
-            db.close()
+            self._finish_connection(db)
 
     def manual_flat_evidence(self, *, symbol: str, since_ms: int,
                              owned_qty: float, excluded_client_ids=(), diagnostics=None) -> dict[str, Any] | None:
@@ -258,7 +320,7 @@ class AccountStreamView:
         except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
             raise StreamUnavailable(f'manual-flat evidence unavailable: {exc}') from exc
         finally:
-            db.close()
+            self._finish_connection(db)
 
     def lookup_order(self, *, symbol: str, order_id: Any = None,
                      client_order_id: str = '') -> dict[str, Any] | None:
@@ -337,7 +399,7 @@ class AccountStreamView:
                 'updateTime': updated, '_user_fills': fills, '_account_stream': True,
             }
         finally:
-            db.close()
+            self._finish_connection(db)
 
     def _refresh_lite_fills(self, db: sqlite3.Connection) -> None:
         """Incrementally read raw local TRADE_LITE events; never rewrite collector DB."""
@@ -391,7 +453,7 @@ class AccountStreamView:
         exact_order = order_id not in (None, '', 0, '0')
         if exact_order and client_order_id:
             # The common owned-order poll already has both exact identities.
-            # Do not scan every historical strategy fill on each 25ms read.
+            # Do not scan every historical strategy fill on each account refresh.
             identity = symbol.upper(), _text(order_id), client_order_id
             cached = ((identity, self._lite_fills.get(identity, {})),)
         else:
@@ -463,4 +525,4 @@ class AccountStreamView:
                     out[key] = dict(row)
             return out
         finally:
-            db.close()
+            self._finish_connection(db)

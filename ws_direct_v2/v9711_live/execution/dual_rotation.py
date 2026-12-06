@@ -7,7 +7,8 @@ from .dual_book import pending_group_key, MAX_PENDING_GROUPS
 
 LOG = logging.getLogger('v9711.dual.trade')
 TERMINAL = {'FILLED','CANCELED','CANCELLED','EXPIRED','EXPIRED_IN_MATCH','REJECTED'}
-POLICY = GapPolicy()
+MIN_ROTATION_GROUPS = 4
+POLICY = GapPolicy(minimum_groups_for_rotation=MIN_ROTATION_GROUPS)
 
 
 class DualRotationMixin:
@@ -27,6 +28,26 @@ class DualRotationMixin:
     def _advance_dual_rotation(self, now):
         pending = self.ledger.state.get('dual_pending_rotation')
         if not pending:
+            return None
+        if int(pending.get('original_group_count') or 0) < MIN_ROTATION_GROUPS:
+            # Old any-capacity reservations cannot authorize a replacement
+            # below the four-group floor. Exact cancels already issued remain
+            # owned and reconciled by CID.
+            victim_cids = {victim.get('client_order_id') for victim in pending.get('victims', [])}
+            for cid in victim_cids:
+                row = self.tracked.get(cid)
+                if row is not None and row.get('rotation_retiring') and not row.get('cancel_requested'):
+                    row.pop('rotation_retiring', None)
+            victim = pending.get('victim') or '-'
+            challenger = pending.get('challenger') or '-'
+            self._rotation_note('below_minimum_groups', victim=victim, challenger=challenger,
+                original_group_count=int(pending.get('original_group_count') or 0),
+                minimum_groups=MIN_ROTATION_GROUPS)
+            self.ledger.state['dual_pending_rotation'] = None
+            self.ledger.save()
+            LOG.info('dual rotation cleared victim=%s challenger=%s reason=below_minimum_groups '
+                     'original_groups=%s minimum_groups=%s', victim, challenger,
+                     pending.get('original_group_count'), MIN_ROTATION_GROUPS)
             return None
         payload,status = self._io_signal
         plans = self._rotation_plans(pending['challenger'],now)
@@ -126,6 +147,10 @@ class DualRotationMixin:
         policy = POLICY
         if not at_most(gap,policy.cancel_gap):
             return None
+        if len(active_groups) < MIN_ROTATION_GROUPS:
+            self._rotation_note('below_minimum_groups', challenger=symbol, challenger_gap=gap,
+                original_group_count=len(active_groups), minimum_groups=MIN_ROTATION_GROUPS)
+            return .0185 if at_most(gap,.0185) else None
         grouped = {}
         for row in self.tracked.values():
             if not row.get('signal_follow') and pending_group_key(row) in active_groups:
@@ -238,7 +263,7 @@ class DualRotationMixin:
         pending = self.ledger.state.get('dual_pending_rotation')
         backlog = self.dual_book.rotation_backlog_groups()
         return dict(enabled=True,comparison='signed_gap_to_NEW_anchor_or_BASE_only',
-            minimum_groups=1,fill_vacancies_first=False,rotation_before_vacancy_fill=True,
+            minimum_groups=MIN_ROTATION_GROUPS,fill_vacancies_first=True,rotation_before_vacancy_fill=False,
             improvement=POLICY.improvement,crowded_improvement=POLICY.crowded_improvement,
             similar_improvement=POLICY.similar_order_improvement,
             pending=dict(pending) if pending else None,last=getattr(self,'_dual_rotation_last',{}),
@@ -251,6 +276,11 @@ class DualRotationMixin:
     def _restore_dual_rotation(self, rejected):
         origin = rejected.get('rotation_origin')
         if (not origin or self.ledger.state.get('dual_pending_rotation')):
+            return
+        if int(origin.get('original_group_count') or 0) < MIN_ROTATION_GROUPS:
+            LOG.info('dual rotation retry skipped challenger=%s reason=below_minimum_groups '
+                     'original_groups=%s minimum_groups=%s', origin.get('challenger'),
+                     origin.get('original_group_count'), MIN_ROTATION_GROUPS)
             return
         members = rejected.get('pair_members') or [rejected['client_order_id']]
         outcomes = {row['cid']:row for key in origin['challenger_plan_keys']

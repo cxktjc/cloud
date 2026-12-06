@@ -968,11 +968,16 @@ class DualMarket(DirectMarket):
 
     def _update_book(self, feed, ids, symbol, bid, quantity, stamp, update_id, *, event_time_ms=None,
                      ask=None, ask_quantity=None, relay_timing=None, observation_only=False):
+        # Keep exchange decimal text in the cache; float conversion is only
+        # for finite/positive validation and must not rewrite the source price.
+        bid_text = bid if isinstance(bid, str) else str(bid)
+        quantity_text = quantity if isinstance(quantity, str) else str(quantity)
         try:
-            bid, quantity, update_id = float(bid), float(quantity), int(update_id)
+            bid_value, quantity_value, update_id = float(bid_text), float(quantity_text), int(update_id)
         except (ValueError, TypeError, OverflowError):
             return False
-        if symbol not in feed.group_for or update_id <= 0 or not all(math.isfinite(v) for v in (bid, quantity)):
+        if (symbol not in feed.group_for or update_id <= 0
+                or not math.isfinite(bid_value) or not math.isfinite(quantity_value)):
             return False
         group = feed.group_for[symbol]
         key = (feed.generation[group], update_id)
@@ -981,9 +986,9 @@ class DualMarket(DirectMarket):
             feed.record_quote_rejection(symbol, stamp, feed._last_wire_ns or time.monotonic_ns(),
                 'duplicate_or_old_update', event_ms=event_time_ms, relay_timing=relay_timing)
             return False
-        valid = bid > 0 and quantity > 0
-        accepted = feed.update(symbol, str(bid), stamp, valid=valid,
-                                    quantity=str(quantity), event_time_ms=event_time_ms or stamp,
+        valid = bid_value > 0 and quantity_value > 0
+        accepted = feed.update(symbol, bid_text, stamp, valid=valid,
+                                    quantity=quantity_text, event_time_ms=event_time_ms or stamp,
                                     ask=ask, ask_quantity=ask_quantity, relay_timing=relay_timing,
                                     observation_only=observation_only)
         if accepted:

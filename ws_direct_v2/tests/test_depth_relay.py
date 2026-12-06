@@ -138,7 +138,7 @@ class ReceiverTests(unittest.TestCase):
         for i,bid in enumerate(('1.02','1.00','1.02'),1):
             self.apply(quote(bid=bid,u=i))
         rows=[row for row in self.drain() if row.source=='bid0']
-        self.assertEqual([row.price for row in rows],['1.02','1.0','1.02'])
+        self.assertEqual([row.price for row in rows],['1.02','1.00','1.02'])
         self.apply(dict(quote(u=4),B='0'))
         self.drain()
         self.assertIsNone(self.market.send_quote('XUSDT')['bid0'])
@@ -576,7 +576,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
             rows=[]
             while not self.market.events.empty():
                 self.market.decide(self.market.events.get_nowait(),lambda row:rows.append(row))
-            self.assertEqual([row.price for row in rows if row.source=='bid0'],['1.02','1.0','1.02'])
+            self.assertEqual([row.price for row in rows if row.source=='bid0'],['1.02','1.00','1.02'])
             self.assertEqual(requests[0]['params'],['xusdt@depth5@100ms'])
             self.assertEqual(self.market.send_quote('XUSDT')['bid0'],1.02)
             collector.cancel()
@@ -614,7 +614,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         rows=[]
         while not self.market.events.empty():
             self.market.decide(self.market.events.get_nowait(),lambda row:rows.append(row.price))
-        self.assertEqual(rows,['1.02','1.0'])
+        self.assertEqual(rows,['1.02','1.00'])
         self.assertEqual(self.market.send_quote('XUSDT')['bid0'],1.)
         writer.close()
         await writer.wait_closed()

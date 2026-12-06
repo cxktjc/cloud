@@ -79,7 +79,7 @@ class MirrorLockTests(unittest.TestCase):
         second = feed.latest_ingress['XUSDT']
         self.assertGreater(second.receive_seq, first.receive_seq)
         self.assertGreater(second.received_ns, first.received_ns)
-        self.assertEqual(second.quantity, '3.0')
+        self.assertEqual(second.quantity, '3')
         self.assertEqual(feed.counts['unchanged'], 1)
 
 

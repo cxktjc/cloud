@@ -13,7 +13,7 @@ from .stream import Health, StreamUnavailable
 
 
 class BackgroundAccountView:
-    def __init__(self, source, *, refresh_seconds=.025, max_age_seconds=.25, max_keys=128, owner_wake=None):
+    def __init__(self, source, *, refresh_seconds=.1, max_age_seconds=.25, max_keys=128, owner_wake=None):
         self.source = source
         self.refresh_seconds = refresh_seconds
         self.result_max_age = max_age_seconds
@@ -27,8 +27,21 @@ class BackgroundAccountView:
         self._health_mono = 0.
         self._reads = self._failures = 0
         self._last_read_ms = 0.
-        self._thread = threading.Thread(target=self._loop, name='v9711-account-reader', daemon=True)
+        self._thread = threading.Thread(target=self._thread_main, name='v9711-account-reader', daemon=True)
         self._thread.start()
+
+    def _thread_main(self):
+        begin = getattr(self.source, '_begin_worker_session', None)
+        end = getattr(self.source, '_end_worker_session', None)
+        started = False
+        try:
+            if begin is not None:
+                begin()
+                started = True
+            self._loop()
+        finally:
+            if started and end is not None:
+                end()
 
     def health(self):
         with self._condition:

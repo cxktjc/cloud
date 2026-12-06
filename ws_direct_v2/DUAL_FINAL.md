@@ -1,7 +1,8 @@
 # dual_final 迁移说明
 
-当前执行规则（dual v32，`20261205-dual-rotation-any-capacity-v32`）：任意普通组数下都按相对距离改善条件比较可替换旧组。达到改善门槛和既有准入/风控条件时，持久化换组并立即发送新组，再将旧组放入独立撤单队列，不等撤单确认；未满足换组条件时，有空位仍可按1.85%首次准入新增。上一轮换组旧单仍待撤时不再启动第二轮替换，避免物理挂单无限累积；普通空位仍可新增。每张旧单原有15秒最短保留及逐张1.5秒撤单节奏继续执行，bar到期与持仓/敞口风控撤单按原立即通道处理。
+Current execution rule (dual v34, `20261206-dual-rotation-min-four-groups-similar-margin-002-v34`): below four effective ordinary groups, preserve existing orders and admit vacancies only under the regular 1.85% rule. At four groups or more, distance rotation keeps the 0.30 percentage point minimum below five groups and 0.22 percentage point minimum from five groups; when the farthest incumbent is similarly priced to another group, require at least 0.20 percentage points of improvement. The relative-distance ceiling remains 2.1%. Batch-send the new pair without waiting for cancel acknowledgement, while retaining old CIDs for cancellation/fill reconciliation. The existing cancel backlog still blocks another rotation. A legacy v32 permission created below four groups cannot authorize a new replacement; exact cancels already requested remain tracked.
 
+Historical dual v32 allowed rotation at any ordinary group count; dual v33 introduced the four-group floor. The current dual v34 rule above also raises the similar-price minimum improvement from 0.10 to 0.20 percentage points.
 来源：`deliverables/v20106_independent_long_short_20261028/e802_config_c_mysql_20261112/dual_final_code_only_20261130`。
 退出和资金以 `lib/config_c_exit_dual_final.py` 的实际函数为准；该文件部分旧注释仍写三仓，实际 `dual_empty` 分支为四腿。
 源码摘要保存在 `config/dual_source.json`。这是指定策略的工程迁移，没有重新优化参数。
@@ -41,7 +42,7 @@ batch不是原子成交：每一档独立处理接受、拒绝、部分成交和
 NEW的准入距离仍为1.85%，同批BASE使用相同NEW基准的选单范围并检查自己的固定限价；只有BASE时按BASE自己的1.85%准入。
 2026-12-02至2026-12-05之前的v15历史规则：先补满8组再比较换组，未满组只按1.85%新增。该限制已由2026-12-05用户最新指令撤销；历史验证记录保留，但不代表当前行为。
 
-普通挂单只在原入场bar准入。v13/v14历史实现的距离比较规则：同币同bar的NEW+BASE作为一组，以NEW信号限价为锚点；BASE单挂以BASE限价为锚点。新候选与距离最远的可替换旧组比较，任意组数要求改善至少0.30个百分点，至少5组时为0.22个百分点；至少5组且最远组与另一组的距离差不超过0.22个百分点时，放宽为0.10个百分点，边界均包含。复用`GapPolicy`，空位存在时也优先判断相对换组。普通首次准入仍为1.85%；相对换组沿用旧版不超过2.1%且满足原改善幅度的上限，发送前双腿共用报价复核。2026-12-02用户进一步要求v14满8组换单也直接发送：原组所有在途腿持久化标记`rotation_retiring`并请求整组撤单后，原组转入独立换单待撤，不占普通8组准入名额，新组立即batch，不等待原组实际发送撤单或收到终态。原组CID、数量、价格及15秒保留继续有效，1.5秒撤单节奏不阻塞新组。未完成整组标记不释放整组名额，其他原因的待撤/未知仍占原名额；补挂仍独立3张。面板分别展示普通名额、换单待撤组及包含全部待撤的实际物理委托。发送新组后即使旧组撤单失败/未知，原身份也不删除，迟到成交逐腿记账并按4仓/3倍实际持仓风控处理；不以清理旧单或强平来伪装限额。新组结果未知不重构batch，整组明确本地拒绝可按原换单依据重试。预留等待期间旧组成交则取消未完成的新组预留，不自动平掉该成交；已部分成交、结果未知及补挂组不作为新的换组牺牲对象。旧组使用原有健康有效tick/bid0估价，新候选仍遵守150ms报价预算；不扩大行情订阅、REST轮询或warmup需求。
+Historical v13/v14 rotation details: similar-price replacement formerly allowed a 0.10 percentage point improvement; the current dual v34 rule requires 0.20 percentage points. The 0.30/0.22 percentage point general margins and 2.1% relative-distance ceiling remain as stated in the current rule above.
 
 2026-12-01恢复普通单/补挂自本机首次确认交易所接单起15秒最短保留；计划撤回、Signal无效/未就绪等普通撤单先撤回新发送许可，待满15秒再实际发送撤单。用户明确选择原bar到期、腿退出到期及仓位/敞口风控立即撤，平仓或外部平仓核对前撤掉未成交余量也不等待，15秒不延长原bar/腿期限。owner计时，不sleep或占用网络worker；确认时间与待撤期限持久化，重启不重新计满15秒，旧单缺确认时间则从首次确认或安排撤单起保守计时。补挂跟随Signal仍持有的原入场腿：按币、NEW/BASE、入场bar和position_id匹配，沿用原入场限价，到原退出时刻立即撤单，Signal撤回按上述15秒规则处理。匹配的未成交普通单可直接转为补挂，保留CID、价格和数量；缺失委托可在独立3张名额、4仓和3倍敞口允许时登记新CID。数量只在登记时确定，挂出后不随仓数变化撤改；已实际成交或已实际平仓的同一笔不再补挂。BASE确认时通常已经到下一根open的退出时间，不补挂已经到期的BASE。普通首次准入1.85%规则保持；补挂按原有规则要求有效报价，不套普通准入距离门槛。
 2026-12-01普通撤单独立队列历史规则：普通撤单按价差排序逐张发送，返回后间隔1.5秒；一般撤单遵守首次接单后15秒最短保留。bar到期及风控撤单走原立即通道。当前距离换组亦复用该撤单队列。

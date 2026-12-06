@@ -1,8 +1,10 @@
 # v9711 WS-DIRECT v2：dual_final 双挂单
 
-2026-12-05按用户最新指令取消“先补满8组才换组”限制（dual v32，运行标识`20261205-dual-rotation-any-capacity-v32`）：任意普通组数下都比较候选与可替换旧组的相对距离；达到原有改善门槛时持久化换组并立即发送新双腿，老组进入单独撤单队列，不等撤单回执。未达换组条件时，有空位仍按`1.85%`首次准入新增。换单旧组仍有撤单积压时暂停下一轮替换，但不影响空位新增；15秒最短保留、逐张1.5秒撤单间隔和到期/风控立即撤单规则保持。详见[任意组数换组验证](VALIDATION_DUAL_ROTATION_ANY_CAPACITY_20261205.md)。
+2026-12-06 rotation rule: require at least four effective ordinary groups before distance replacement. Below four, fill vacancies only under the 1.85% rule. At four groups require 0.30 percentage points; from five groups require 0.22 points, except similarly priced groups still require at least 0.20 points. The relative replacement ceiling remains 2.1%; paired registration, exact CIDs, 15-second retention, 1.5-second cancel pacing, and the existing backlog guard remain active. This does not authorize deployment.
 
-2026-12-05 dual v31积压保护（由dual v32扩展至任意组数）：上一轮换组旧组未撤清时暂停再次换组，有空位仍按1.85%准入新增。历史验证见[积压保护记录](VALIDATION_ROTATION_BACKLOG_20261205.md)。
+[Historical dual v32; superseded by the four-group dual v33 rule above] 2026-12-05按用户最新指令取消“先补满8组才换组”限制（dual v32，运行标识`20261205-dual-rotation-any-capacity-v32`）：任意普通组数下都比较候选与可替换旧组的相对距离；达到原有改善门槛时持久化换组并立即发送新双腿，老组进入单独撤单队列，不等撤单回执。未达换组条件时，有空位仍按`1.85%`首次准入新增。换单旧组仍有撤单积压时暂停下一轮替换，但不影响空位新增；15秒最短保留、逐张1.5秒撤单间隔和到期/风控立即撤单规则保持。详见[任意组数换组验证](VALIDATION_DUAL_ROTATION_ANY_CAPACITY_20261205.md)。
+
+[Historical dual v31 backlog protection; current threshold is four groups] 2026-12-05 dual v31积压保护（由dual v32扩展至任意组数）：上一轮换组旧组未撤清时暂停再次换组，有空位仍按1.85%准入新增。历史验证见[积压保护记录](VALIDATION_ROTATION_BACKLOG_20261205.md)。
 
 2026-12-05修复报价拒绝后的重试与登记发送等待（dual v30，运行标识`20261205-dual-quote-retry-dispatch-v30`）：
 确认未发单的报价拒绝不再固定冷却250ms，以失败报价接收序号隔离旧证据，新有效行情立即重新判断；
@@ -10,7 +12,7 @@
 发单仍等待精确CID的落盘成功回执。展示扫描阶段之间优先处理行情，BASE保留自己的拒绝证据。
 保存耗时分开显示提交前准备和写盘队列等待。复现、回归及更新方法见[重试与发送链路验证](VALIDATION_QUOTE_RETRY_DISPATCH_20261205.md)。
 
-2026-12-05按本币比较复查三路链路（dual v29）：同一Signal/补挂发布及未变化委托集合复用策略键和watch集合；当时的未满组1.85%先行分支已由dual v32更新为任意组数均比较相对距离。按币唤醒、查询集合复用保持。逐段验证见[本币行情链路验证](VALIDATION_SYMBOL_PATH_20261205.md)。
+[Historical dual v29 market path notes; current rotation threshold is four groups.]
 
 2026-12-05修复镜像持行情锁及dual反馈期间的行情等待（dual v28，运行标识`20261205-dual-ingress-locks-v28`）：
 价格镜像只在短锁内复制已完成决策的报价引用，锁外过滤并一次构造价格表，避免重复计算及跨源健康锁。
@@ -128,7 +130,7 @@ relay延迟分位数包含因超时未采纳的合法报价，避免只统计快
 
 2026-12-02修正（v12）：撤单等回包出现正成交量但缺少均价时，保留精确CID进入`FILL_PRICE_PENDING`，不再让该回调反复抛异常卡住Trade。优先消费账户流完整成交，必要时按现有2秒快速查询参数核对原单；只允许用精确累计成交金额或同数量已记账成本补齐均价，不用限价/现价估计。待补齐期间暂停新入场，已有持仓退出和其他回调继续处理；重启延续待核对身份，新增面板提示。15秒最短保留和1.5秒撤单间隔继续生效。构建`20261202-dual-fill-evidence-v12`，记录见[缺均价回包修复](VALIDATION_DUAL_FILL_EVIDENCE_20261202.md)。
 
-2026-12-02修正（v13）：接回双腿迁移时遗漏的普通挂单距离比较。新候选按NEW锚点（BASE单挂用BASE）比较最远旧组，沿用旧版0.30/0.22/0.10个百分点改善门槛，满8组也能发起整组撤换。普通首次准入仍1.85%；相对换组沿用旧版2.1%及改善幅度上限。待撤仍计8组，满8组须等旧组全部精确零成交终态后才batch挂新组；有独立空位时可先用空位batch发送。15秒保留、1.5秒撤单间隔及独立3张补挂保持；重启、报价反弹、成交竞态与本地发送拒绝均保留精确身份及换组依据，面板显示比较和等待原因。构建`20261202-dual-distance-rotation-v13`，见[距离换组验证](VALIDATION_DUAL_ROTATION_20261202.md)。
+Historical v13 distance rotation text follows; its 0.10 percentage point similar-price minimum was superseded on 2026-12-06 by the current 0.20 percentage point requirement. 2026-12-02修正（v13）：接回双腿迁移时遗漏的普通挂单距离比较。新候选按NEW锚点（BASE单挂用BASE）比较最远旧组，沿用旧版0.30/0.22/0.10个百分点改善门槛，满8组也能发起整组撤换。普通首次准入仍1.85%；相对换组沿用旧版2.1%及改善幅度上限。待撤仍计8组，满8组须等旧组全部精确零成交终态后才batch挂新组；有独立空位时可先用空位batch发送。15秒保留、1.5秒撤单间隔及独立3张补挂保持；重启、报价反弹、成交竞态与本地发送拒绝均保留精确身份及换组依据，面板显示比较和等待原因。构建`20261202-dual-distance-rotation-v13`，见[距离换组验证](VALIDATION_DUAL_ROTATION_20261202.md)。
 
 2026-12-02进一步修正（v14）：按用户明确要求，满8组距离换单也直接batch发送新组。被替换旧组整组转入独立换单待撤，不占8组准入名额，全部物理CID仍留账继续按15秒保留和1.5秒节奏撤单、查询、成交核对；其他原因待撤的计数口径不变。面板分别显示普通名额、实际物理组数及换单待撤组数，迟到成交继续逐腿记账和风控。构建`20261202-dual-rotation-direct-v14`，见[满组直接换单验证](VALIDATION_DUAL_ROTATION_DIRECT_20261202.md)。此条覆盖v13等待满组撤单确认的行为。
 

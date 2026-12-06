@@ -452,8 +452,8 @@ class FlashOwnerTests(unittest.TestCase):
         market = self.trade.market
         self.event('N0USDT', .99)
         clock = market._quote_clock()
+        self.assertEqual(market.entry_quote('N0USDT')['selected'], .99)
         with patch.object(market, '_quote_clock', return_value=(clock[0], clock[1], clock[2]+1_000_000_000)):
-            self.assertEqual(market.entry_quote('N0USDT')['selected'], .99)
             self.assertIsNone(market.send_quote('N0USDT')['selected'])
 
     def check_cancel_independence(self, *, cooling):

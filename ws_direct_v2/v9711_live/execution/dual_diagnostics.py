@@ -216,9 +216,11 @@ def pair_lines(data):
 def rotation_lines(data):
     if not data:
         return []
-    lines = ['普通挂单距离换组: 任意组数都比较；少于5组改善≥0.30个百分点，5组起≥0.22个百分点，'
-             '5组起且距离相近时≥0.10个百分点；相对距离上限2.1%；不满足换组时，有空位仍按1.85%新增。'
-             '新组直接batch，旧组单独待撤，不等撤单确认；有旧换单积压时暂停再次换组，有空位仍可新增。']
+    minimum_groups = int(data.get('minimum_groups') or 4)
+    lines = [f'普通挂单距离换组: 至少{minimum_groups}组才比较；少于{minimum_groups}组只按1.85%准入补空位，'
+             '达到门槛后少于5组改善≥0.30个百分点，5组起≥0.22个百分点，'
+             '5组起且距离相近时≥0.20个百分点；相对距离上限2.1%。'
+             '换组新组直接batch，旧组单独待撤，不等撤单确认；有旧换单积压时暂停再次换组。']
     backlog = int(data.get('rotation_backlog_groups') or 0)
     if backlog:
         lines.append(f'  换单积压保护: 旧组待撤{backlog}组，暂停再次换组；普通空位仍按1.85%准入补位。')
@@ -236,7 +238,8 @@ def rotation_lines(data):
         victim_filled='旧组成交，取消换组预留',challenger_plan_changed='新候选计划已变化',
         signal_unavailable='Signal不可用',order_bar_expired='原入场bar到期',
         reserved='换组预留已登记',replacement_registered='新组已登记发送',
-        retiring_backlog='旧换单组仍待撤，暂停再次换组')
+        retiring_backlog='旧换单组仍待撤，暂停再次换组',
+        below_minimum_groups='普通组数未到换组门槛，只按首次准入补空位')
     if last:
         line = f'  最近比较: {last.get("victim", "-")} → {last.get("challenger", "-")}：'+labels.get(last['reason'],last['reason'])
         for key,label in (('victim_gap','旧组'),('challenger_gap','新组'),('minimum_improvement','所需改善')):

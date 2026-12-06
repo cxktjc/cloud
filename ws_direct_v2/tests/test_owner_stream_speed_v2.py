@@ -95,6 +95,46 @@ class IndexedAccountTests(unittest.TestCase):
         self.assertEqual(result['_user_fills'][0]['commission'],.01)
         self.assertIsNone(self.view.lookup_order(symbol='XUSDT',order_id=1,client_order_id=self.cid+'_wrong'))
 
+    def test_worker_session_reuses_readonly_connection_and_ends_explicit_snapshots(self):
+        self.fill()
+        self.view._begin_worker_session()
+        try:
+            first = self.view.lookup_order(symbol='XUSDT', order_id=1, client_order_id=self.cid)
+            db = self.view._connection_state.connection
+            self.assertFalse(db.in_transaction)
+            self.assertEqual(first['executedQty'], 1)
+            self.view._connection_state.database_identity = (-1, -1)
+            reopened = self.view._connect()
+            self.assertIsNot(reopened, db)
+            db = reopened
+            self.fill(qty='2', trade_id=2)
+            second = self.view.lookup_order(symbol='XUSDT', order_id=1, client_order_id=self.cid)
+            self.assertIs(self.view._connection_state.connection, db)
+            self.assertFalse(db.in_transaction)
+            self.assertEqual(second['executedQty'], 3)
+        finally:
+            self.view._end_worker_session()
+        self.assertIsNone(self.view._connection_state.connection)
+
+    def test_worker_evidence_queries_release_explicit_wal_snapshots(self):
+        self.view._begin_worker_session()
+        transactions = []
+        finish = self.view._finish_connection
+        self.view._finish_connection = lambda db: (transactions.append(db.in_transaction), finish(db))
+        try:
+            db = self.view._connect()
+            self.assertIsNone(self.view.forced_flat_evidence(
+                symbol='XUSDT', since_ms=self.stamp, owned_qty=1))
+            self.assertFalse(db.in_transaction)
+            details = {}
+            self.assertIsNone(self.view.manual_flat_evidence(
+                symbol='XUSDT', since_ms=self.stamp, owned_qty=1, diagnostics=details))
+            self.assertFalse(db.in_transaction)
+            self.assertEqual(transactions, [True, True])
+        finally:
+            self.view._finish_connection = finish
+            self.view._end_worker_session()
+
     def test_cached_health_still_expires_and_invalid_replacement_revokes_it(self):
         self.view.health()
         revision = self.view._health_reader.revision

@@ -29,8 +29,9 @@ class GapPolicy:
     improvement: float = cfg.SWITCH_TOLERANCE
     crowded_improvement: float = cfg.CROWDED_SWITCH_TOLERANCE
     similar_order_band: float = cfg.CROWDED_SWITCH_TOLERANCE
-    similar_order_improvement: float = 0.001
+    similar_order_improvement: float = 0.002
     cancel_gap: float = cfg.CANCEL_GAP
+    minimum_groups_for_rotation: int = 1
 
     def __post_init__(self):
         if not (all(math.isfinite(v) for v in (self.bootstrap_gap, self.fill_gap,
@@ -39,7 +40,8 @@ class GapPolicy:
                 and 0 <= self.strict_gap <= self.fill_gap <= self.bootstrap_gap < 1
                 and 0 <= self.similar_order_improvement <= self.crowded_improvement <= self.improvement < 1
                 and 0 <= self.similar_order_band < 1
-                and self.bootstrap_gap <= self.cancel_gap < 1 and self.bootstrap_orders >= 1):
+                and self.bootstrap_gap <= self.cancel_gap < 1 and self.bootstrap_orders >= 1
+                and self.minimum_groups_for_rotation >= 1):
             raise ValueError('Invalid tiered pending-order policy')
 
     def admission_gap(self, count: int) -> float:
@@ -81,9 +83,10 @@ class GapPolicy:
                     similar_order_improvement_at_least=self.similar_order_improvement,
                     cancel_gap=self.cancel_gap, cancel_gap_strict=True,
                     rotation_ignores_admission_tiers=True,
-                    underfilled_rotation_before_vacancy_fill=True,
-                    minimum_groups_for_rotation=1,fill_vacancies_first=False,
-                    rotation_before_vacancy_fill=True,
+                    underfilled_rotation_before_vacancy_fill=self.minimum_groups_for_rotation == 1,
+                    minimum_groups_for_rotation=self.minimum_groups_for_rotation,
+                    fill_vacancies_first=self.minimum_groups_for_rotation > 1,
+                    rotation_before_vacancy_fill=self.minimum_groups_for_rotation == 1,
                     rotation_independent_of_group_capacity=True,
                     cancel_terminal_before_replacement=False,
                     cancel_terminal_before_slot_reuse=False,

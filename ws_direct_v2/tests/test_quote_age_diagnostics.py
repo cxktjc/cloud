@@ -60,9 +60,9 @@ class QuoteAgeTests(unittest.TestCase):
         self.assertIsNone(self.market.send_quote('XUSDT')['bid0'])
         panel='\n'.join(pair_lines(dict(rows=[dict(symbol='XUSDT',quote_ages=dict(relay=row),
             legs={leg:dict(limit_price=1.,reason='admission_quote_expired') for leg in ('NEW','BASE')})])))
-        self.assertIn('relay=8005.0ms',panel)
-        self.assertIn('relay=5.0ms前',panel)
-        self.assertIn('到达时已超时',panel)
+        self.assertIn('depth5转发 8005.0ms（已过期',panel)
+        self.assertIn('距上次收报：depth5转发 5.0ms',panel)
+        self.assertIn('到达时已超过时限',panel)
         self.assertIn('发送→交易机=1.0ms',panel)
 
     def test_initial_stale_receipt_is_not_reported_as_never_received_or_as_live(self):

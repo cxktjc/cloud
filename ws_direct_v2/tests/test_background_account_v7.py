@@ -67,6 +67,19 @@ class BackgroundAccountTests(unittest.TestCase):
         self.assertEqual(result['status'], 'FILLED')
         self.assertGreaterEqual(len(self.calls), 2)
 
+    def test_source_worker_session_is_opened_and_closed_on_reader_thread(self):
+        lifecycle = []
+        self.source._begin_worker_session = lambda: lifecycle.append(('begin', threading.get_ident()))
+        self.source._end_worker_session = lambda: lifecycle.append(('end', threading.get_ident()))
+        self.worker.close()
+        self.worker = BackgroundAccountView(self.source, refresh_seconds=.002)
+        self.addCleanup(self.worker.close)
+        self.until(self.worker.health)
+        self.worker.close()
+        self.assertEqual([label for label, _ in lifecycle], ['begin', 'end'])
+        self.assertEqual(lifecycle[0][1], lifecycle[1][1])
+        self.assertNotEqual(lifecycle[0][1], threading.get_ident())
+
     def test_health_expires_while_reader_is_blocked(self):
         self.worker.result_max_age = .01
         with self.assertRaises(StreamUnavailable):

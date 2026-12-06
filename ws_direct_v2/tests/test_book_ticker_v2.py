@@ -1,4 +1,4 @@
-"""Offline tick/bid0 OR admission, independent feed health and exact sends."""
+﻿"""Offline tick/bid0 OR admission, independent feed health and exact sends."""
 import asyncio
 import json
 import os
@@ -64,7 +64,7 @@ class DualMarketTests(unittest.TestCase):
         self.assertEqual(rows[0]['trade_qty'], '12')
         self.assertEqual(rows[0]['event_time_ms'], stamp-3)
         self.assertEqual((rows[1]['bid'],rows[1]['ask'],rows[1]['bid_quantity'],rows[1]['ask_quantity']),
-                         ('1.01','1.03','4.0','5'))
+                         ('1.01','1.03','4','5'))
         for index in range(2,5):
             self.market.update('XUSDT', str(1+index/1000), stamp+index,
                                event_time_ms=stamp+index-1, trade_qty=str(index))
@@ -115,6 +115,12 @@ class DualMarketTests(unittest.TestCase):
         self.assertTrue(self.market.healthy())
         self.assertEqual(self.market.entry_quote('XUSDT')['source'], 'bid0')
 
+    def test_book_quote_preserves_exchange_decimal_text(self):
+        stamp = int(time.time()*1000)
+        self.assertTrue(self.market.update_book('XUSDT', '0.006600000000000001', '2.5000000000000001', stamp, 1))
+        self.assertEqual(self.market.book.latest_ingress['XUSDT'].price, '0.006600000000000001')
+        self.assertEqual(self.market.book.latest_ingress['XUSDT'].quantity, '2.5000000000000001')
+
     def test_zero_quantity_invalidates_bid_and_duplicate_update_is_rejected(self):
         self.quote()
         self.assertFalse(self.market.update_book('XUSDT', '0.5', '2', int(time.time()*1000), 1))
@@ -126,7 +132,7 @@ class DualMarketTests(unittest.TestCase):
         self.market.update_book('XUSDT', '1.02', '0', int(time.time()*1000), 3)
         rows = history.snapshot('XUSDT')
         self.assertEqual(rows[-1]['bid'], '1.02')
-        self.assertEqual(rows[-1]['bid_quantity'], '0.0')
+        self.assertEqual(rows[-1]['bid_quantity'], '0')
 
     def test_book_reconnect_rejects_queued_old_generation(self):
         self.quote()
