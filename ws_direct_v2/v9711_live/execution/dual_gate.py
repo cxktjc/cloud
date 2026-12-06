@@ -19,7 +19,6 @@ def check_dual_gate(gate, symbol, cid, bar_ms, *, now):
             or cid not in gate.get('allowed', ())
             or not active
             or now > gate.get('expires', 0)
-            or now > gate.get('account_deadline', 0)
             or gate.get('reserved_legs', MAX_LEGS) >= MAX_LEGS
             or gate.get('pending_group_count', MAX_PENDING_GROUPS+1) > MAX_PENDING_GROUPS
             or gate.get('follow_order_count', MAX_FOLLOW_ORDERS+1) > MAX_FOLLOW_ORDERS

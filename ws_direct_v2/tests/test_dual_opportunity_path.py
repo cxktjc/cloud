@@ -96,15 +96,16 @@ class DualOpportunityPathTests(unittest.TestCase):
         self.assertIn('owner事件=1',text)
         self.assertIn('dual_admission_distance_rejected=2',text)
 
-    def test_account_unavailable_before_registration_is_recorded_without_financial_snapshot(self):
-        with patch.object(self.trade,'_account_send_allowed',return_value=False):
-            self.h.event(price=1.017)
+    def test_expired_account_stream_does_not_block_entry_registration_or_send(self):
+        self.trade._stream_health.return_value=dict(fresh=False,reason='account stream expired')
+        self.trade._precision_ready = True
+
+        self.h.event(price=1.017)
+        self.assertEqual(len(self.h.batches),1)
+        self.assertEqual(len(self.trade.tracked),2)
         for leg in ('NEW','BASE'):
-            attempt = self.attempts(leg)
-            self.assertEqual(attempt['last_skip'],'account_not_ready_before_registration')
-            self.assertNotIn('equity',attempt['last_skip_detail'])
-        self.assertFalse(self.trade.tracked)
-        self.assertFalse(self.trade.ledger.intents)
+            attempt=self.attempts(leg)
+            self.assertEqual((attempt['registered'],attempt['sent']),(1,1))
 
     def test_missing_metadata_and_unavailable_quotes_have_distinct_pre_id_evidence(self):
         self.trade._precision_ready = False

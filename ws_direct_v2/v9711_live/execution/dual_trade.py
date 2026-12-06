@@ -270,7 +270,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         gate = dict(dual_contract=True, ready=status == 'valid' and bool(payload.get('signal_ready'))
                     and self._dual_fill_price_ready,
             signal_status=status, expires=float(payload.get('expires_at_epoch') or 0),
-            account_deadline=self._account_deadline, capacity_ok=capacity_ok,
+            capacity_ok=capacity_ok,
             reserved_legs=self.dual_book.reserved_slots(), allowed=allowed,
             pending_group_count=len(self.dual_book.pending_groups()),
             follow_order_count=self.dual_book.follow_count(),
@@ -831,15 +831,15 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 tick = remembered
             else:
                 touches.pop(symbol,None)
-        if not self._account_send_allowed():
-            self._record_dual_admission_failure(symbol,'account_not_ready_before_registration')
+        if not self._new_entry_risk_ready():
+            self._record_dual_admission_failure(symbol,'entry_fill_price_pending_before_registration')
             return False
         if not self._precision_ready:
             self._record_dual_admission_failure(symbol,'dual_metadata_not_ready')
             return False
         # The three feeds can revisit the same incumbent hundreds of times.
         # Reuse only its exact identity; a removed/replaced row immediately
-        # falls through. Price, account and expiry decisions are not cached.
+        # falls through. Price and expiry decisions are not cached.
         owned = self._dual_owned_admission.get(symbol)
         if owned is not None and owned[0] is self._dual_templates.get(symbol):
             row = owned[1]
@@ -1236,8 +1236,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         with self.ledger.batch_saves():
             self._drain_network()
             health = self._stream_health()
-            self._account_deadline = (now+cfg.ACCOUNT_STREAM_MAX_AGE_SECONDS-float(health.get('age_seconds', 0))
-                                      if health.get('fresh') else 0.)
+            self._account_health_snapshot = health
             self._refresh_precision_readiness()
             self._maintenance_checkpoint('callbacks_account_metadata')
             payload, status = self._load_dual_signal(now)
@@ -1374,7 +1373,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 manual_close_history=self.ledger.state.get('manual_close_history') or {},
                 forced_close_cleanup=self.ledger.state.get('forced_close_cleanup') or {},
                 retired_manual_records=self.ledger.state.get('dual_retired_closes') or {},
-                entry_diagnostics=diagnostics,stream_health=health,close_orders=closes,
+                entry_diagnostics=diagnostics,stream_health=self._account_health_snapshot,close_orders=closes,
                 dual_pair_diagnostics=pairs,
                 warmup_file=payload.get('warmup_file'),warmup_error=payload.get('warmup_error'),
                 price_reference=payload.get('price_reference'),

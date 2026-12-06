@@ -254,8 +254,7 @@ class NetworkIO(EntryCancelPacing):
         if self._closed:
             raise EntrySendGateRejection('entry_worker_closed')
         if not gate.get('ready'):
-            raise EntrySendGateRejection('account_gate' if gate.get('signal_status') == 'account_not_ready'
-                                         else 'entry_signal_not_ready', gate.get('signal_status', ''))
+            raise EntrySendGateRejection('entry_signal_not_ready', gate.get('signal_status', ''))
         if not bar_ms <= now_ms < close_ms:
             if gate.get('admitted_entry_quotes', {}).get(cid, {}).get('signal_follow'):
                 raise EntrySendGateRejection('entry_follow_not_allowed_at_send')

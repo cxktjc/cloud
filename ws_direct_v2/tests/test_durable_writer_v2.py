@@ -558,7 +558,7 @@ class OwnerDurabilityTests(unittest.TestCase):
         self.wait_done()
         self.assertFalse(self.sent)
 
-    def test_expired_quote_after_admission_does_not_cancel_send_but_account_gate_still_runs(self):
+    def test_expired_quote_after_admission_does_not_cancel_send_or_require_secondary_ws_read(self):
         self.case.templates = self.case.templates[:1]
         self.case.publish()
         started = self.block_disk()
@@ -571,16 +571,17 @@ class OwnerDurabilityTests(unittest.TestCase):
             self.wait_done()
         self.assertEqual(len(self.sent), 1)
 
-    def test_account_expiry_still_blocks_an_admitted_entry_after_disk_wait(self):
+    def test_account_stream_expiry_does_not_block_admitted_entry_after_disk_wait(self):
         self.case.templates = self.case.templates[:1]
         self.case.publish()
         started = self.block_disk()
         self.case.event('N0USDT')
         self.assertTrue(started.wait(1))
-        self.trade._account_deadline = self.case.now-1
+        self.trade._stream_health = lambda: dict(fresh=False,reason='account stream expired')
+        self.trade._publish_entry_gate()
         self.release.set()
         self.wait_done()
-        self.assertFalse(self.sent)
+        self.assertEqual(len(self.sent),1)
 
     def test_owner_can_observe_stalled_precision_reader_without_waiting_for_disk(self):
         self.trade.enable_signal_reader()

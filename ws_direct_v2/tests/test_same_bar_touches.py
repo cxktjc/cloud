@@ -96,13 +96,10 @@ class TouchOrderTests(unittest.TestCase):
         self.drain()
         self.assertFalse(self.h.batches)
 
-    def test_account_gate_recovery_retries_touch_without_another_quote_and_never_duplicates(self):
-        self.trade._account_deadline=self.h.case.now-1
-        self.late()
-        self.drain()
-        self.assertFalse(self.h.batches)
-        self.assertIn('N0USDT',self.trade._dual_touch_events)
-        self.trade.step(now=self.h.case.now)
+    def test_expired_account_stream_does_not_block_same_bar_touch_or_duplicate(self):
+        with patch.object(self.trade,'_stream_health',return_value=dict(fresh=False,reason='expired')):
+            self.late()
+            self.drain()
         self.assertEqual(len(self.h.batches),1)
         self.trade.step(now=self.h.case.now)
         self.trade.step(now=self.h.case.now)

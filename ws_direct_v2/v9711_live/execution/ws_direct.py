@@ -56,7 +56,8 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
     def __init__(self, **kwargs):
         self.market = DualMarket(load_symbols(cfg.SYMBOLS_FILE), cfg.PRICE_FILE)
         self._fast_tick = False
-        self._account_deadline = 0.0
+        self._account_health_snapshot = {'fresh': False, 'reason': 'not sampled'}
+
         self._template_revision = -1
         self._template_file_revision = -1
         self._templates = {}
@@ -90,16 +91,16 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
         self._deferred_presentations = 0
         self._previous_switch_interval = None
         self._live_switch_interval = None
-        self._runtime_source = dict(build='20261130-cleanup-query-lifecycle-v7', source=str(Path(__file__).resolve()),
+        self._runtime_source = dict(build='20261206-account-health-observation-only-v1', source=str(Path(__file__).resolve()),
                                     source_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12])
         super().__init__(**kwargs)
         self.market.request_activity = self.market.book.request_activity = self.client.request_activity
         if self.market.direct_book is not None:
             self.market.direct_book.request_activity = self.client.request_activity
         self._desired_path_display = str(cfg.DESIRED_FILE.resolve())
-        self.client.entry_account_guard = self._account_send_allowed
         self.client.entry_quote_guard = self._entry_quote_send_allowed
         self.client.entry_quote_snapshot = self._entry_quote_send_snapshot
+        self.client.entry_signal_guard = self._signal_send_allowed
         self._refresh_precision_readiness()
 
     def enable_nonblocking_io(self):
@@ -166,6 +167,14 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
             return super()._write_feedback_payload(payload)
         return self._feedback_writer.submit(payload)
 
+    def _stream_health(self):
+        health = super()._stream_health()
+        self._account_health_snapshot = health
+        return health
+
+    def _signal_send_allowed(self):
+        return self._signal_reader is None or self._signal_reader.healthy()
+
     def _refresh_precision_readiness(self):
         # Only startup/maintenance reads the cache; no extra file read per tick.
         if self._precision_reader is None:
@@ -175,10 +184,6 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
                                                               self._precision_reader.revision)
         self._precision_ready = isinstance(metadata, dict) and bool(metadata.get('symbols'))
 
-    def _account_send_allowed(self):
-        return (not self.client.enabled or self.client.dry_run
-                or (time.time() <= self._account_deadline
-                    and (self._signal_reader is None or self._signal_reader.healthy())))
 
     def _entry_quote_send_allowed(self, symbol, cid, limit):
         return self._entry_quote_send_snapshot(symbol, cid, limit)['entry_qualified_by'] != 'none'
@@ -259,12 +264,7 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
         self._maintenance_segments = {}
         self._shortlist_maintenance = False
         try:
-            stamp = time.time() if now is None else now
-            health = self._stream_health()
-            if health.get('fresh'):
-                self._account_deadline = stamp + cfg.ACCOUNT_STREAM_MAX_AGE_SECONDS - float(health.get('age_seconds', 0))
-            else:
-                self._account_deadline = 0
+            self._stream_health()
             self._maintenance_checkpoint('account_health')
             self._refresh_precision_readiness()
             self._maintenance_checkpoint('metadata')
@@ -392,8 +392,6 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
             # on each actionable event in the single state-owner thread.
             if not self._fast_tick and not self.market.healthy():
                 status = 'ws_not_ready'
-            elif not self._account_send_allowed():
-                status = 'account_not_ready'
         if status == 'valid' and not self._precision_ready:
             status = 'precision_cache_not_ready'
         snapshot = dict(snapshot)
@@ -427,9 +425,6 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
 
     def _place_order(self, row):
         symbol = str(row.get('symbol') or '').upper()
-        if not self._account_send_allowed():
-            self._record_entry_skip(symbol, row, 'account_not_ready_before_registration')
-            return
         ceiling = row.get('entry_gap_ceiling', GapPolicy().admission_gap(self._ordinary_pending_count()))
         context = dict(decision_epoch_ms=time.time()*1000, _decision_ns=time.monotonic_ns())
         following = bool(row.get('signal_follow'))
@@ -495,15 +490,10 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
     def _publish_entry_gate(self):
         self.market.events.set_policy(self._templates,
             set(self._eligible) | set(self.tracked) | set(self.positions) | self._queue_targets)
-        snapshot, status = self._io_signal
-        # Market readiness is checked at admission. A global readiness gate
-        # would incorrectly reinstate a WS recheck for already-admitted near entries.
-        if self.client.enabled and not self.client.dry_run and time.time() > self._account_deadline:
-            self._io_signal = (snapshot, 'account_not_ready')
-        try:
-            super()._publish_entry_gate()
-        finally:
-            self._io_signal = snapshot, status
+        # Account stream freshness is monitored, but never blocks a new order.
+        # Signal validity, bar expiry, capacity, identity and quote gates remain
+        # part of the immutable send snapshot.
+        super()._publish_entry_gate()
 
     def _update_rank(self, symbol, price, *, publish_watch=True):
         row = self._templates.get(symbol)
@@ -947,7 +937,6 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
                         self.step()
                         last_full_maintenance = time.monotonic()
                     except Exception:
-                        self._account_deadline = 0
                         self._publish_entry_gate()
                         LOG.exception('maintenance failed; new entries suspended until recovery')
                     next_maintenance = time.monotonic()+min(.25, cfg.TRADE_MAINTENANCE_SECONDS)
@@ -965,7 +954,6 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
                         if self.market.events.qsize():
                             self._service_pending_quotes(limit=24, budget_seconds=.0015)
                 except Exception:
-                    self._account_deadline = 0
                     self._publish_entry_gate()
                     LOG.exception('WS decision failed; tick not committed to price mirror')
                     next_maintenance = 0

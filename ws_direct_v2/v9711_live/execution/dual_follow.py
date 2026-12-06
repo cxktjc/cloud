@@ -86,7 +86,7 @@ class DualFollowMixin:
             if reason:
                 self._cancel_entry(cid, reason)
         if (status != 'valid' or not payload.get('signal_ready')
-                or not self._account_send_allowed() or not self._precision_ready):
+                or not self._new_entry_risk_ready() or not self._precision_ready):
             return
         for target in sorted(self._dual_follow_targets.values(),
                              key=lambda r: (r['order_bar_open_ms'], r['symbol'], r['strategy_leg'])):

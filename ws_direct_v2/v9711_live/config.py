@@ -151,8 +151,8 @@ TRADE_POLL_SECONDS = env_float('V9711_LIVE_TRADE_POLL_SECONDS', 0.02)
 TRADE_MAINTENANCE_SECONDS = env_float('V9711_LIVE_TRADE_MAINTENANCE_SECONDS', 0.5)
 ORDER_RECONCILE_SECONDS = env_float('V9711_LIVE_ORDER_RECONCILE_SECONDS', 2.0)
 ACCOUNT_STREAM_DIR = SHARED_VAR_DIR / 'binance_account_stream'
-ACCOUNT_STREAM_MAX_AGE_SECONDS = env_float('V9711_LIVE_ACCOUNT_STREAM_MAX_AGE_SECONDS', 15.0)
 ACCOUNT_ID = os.environ.get('V9711_LIVE_ACCOUNT_ID', 'default') or 'default'
+ACCOUNT_STREAM_MAX_AGE_SECONDS = env_float('V9711_LIVE_ACCOUNT_STREAM_MAX_AGE_SECONDS', 15.0)  # diagnostics/reconciliation only; never gates entry sends
 EXCHANGE_INFO_CACHE_FILE = VAR_DIR / 'exchange_info_cache.json'
 ORDER_REST_FALLBACK_SECONDS = env_float('V9711_LIVE_ORDER_REST_FALLBACK_SECONDS', 300.0)
 # Fast lane is only for an unacknowledged submission still actionable now.

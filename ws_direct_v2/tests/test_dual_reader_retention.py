@@ -34,11 +34,10 @@ class DualReaderRetentionTests(unittest.TestCase):
         self.trade._desired_reader=self.trade._signal_reader=reader
         return reader
 
-    def test_stale_reader_retains_exact_order_and_blocks_worker_send(self):
+    def test_stale_reader_retains_exact_order_and_blocks_queued_send(self):
         self.stale()
         self.h.feedback()
         self.assertTrue(self.trade._dual_retention_only)
-        self.assertFalse(self.trade._account_send_allowed())
         self.assertEqual(self.trade._io_signal[1],'signal_reader_stale')
         self.assertIn(self.cid,self.trade.tracked)
         self.assertEqual(self.trade.tracked[self.cid]['qty'],self.original['qty'])
@@ -71,7 +70,6 @@ class DualReaderRetentionTests(unittest.TestCase):
     def test_ordinary_bar_expiry_still_cancels_retained_pair(self):
         self.h.h.case.now=self.h.h.case.bar/1000+179.5
         self.h.publish([self.target],('N1USDT',))
-        self.trade._account_deadline=self.h.h.case.now+15
         self.h.h.event('N1USDT')
         pair=[cid for cid,row in self.trade.tracked.items() if row['symbol']=='N1USDT']
         self.assertEqual(len(pair),2)

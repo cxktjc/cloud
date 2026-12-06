@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import test_dual_trade as fixtures
-from v9711_live.execution.submit_errors import EntryQuoteUnavailable
+
 
 
 class DualQuoteRetryTests(unittest.TestCase):
@@ -59,22 +59,7 @@ class DualQuoteRetryTests(unittest.TestCase):
         self.assertEqual(self.trade.ledger.state['entry_submission_sequence'], submissions)
         self.assertFalse(self.h.batches)
 
-    def test_account_gate_rejection_keeps_backoff_without_discarding_quotes(self):
-        error = EntryQuoteUnavailable('account stream unavailable before send', retry_gate='account')
-        with patch.object(self.trade.client, '_check_entry_market', side_effect=error):
-            self.h.event(price=1.014)
-        self.assertFalse(self.h.batches)
-        self.assertFalse(self.trade.tracked)
-        self.assertFalse(self.market._entry_reject_cutoffs)
-        self.assertTrue(all(r['retry_after'] == self.h.case.now+.25
-            for r in self.trade.ledger.state['dual_entry_outcomes'].values()))
-        submissions = self.trade.ledger.state['entry_submission_sequence']
-        self.h.event(price=1.013)
-        self.assertEqual(self.trade.ledger.state['entry_submission_sequence'], submissions)
-        self.h.case.now += .3
-        self.h.event(price=1.012)
-        self.assertEqual(len(self.h.batches), 1)
-        self.assertEqual(len(self.h.batches[0]), 2)
+
 
     def test_new_same_price_tick_refresh_recovers_quote_rejection(self):
         def unavailable(symbol):

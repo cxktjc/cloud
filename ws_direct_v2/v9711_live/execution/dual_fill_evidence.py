@@ -30,9 +30,11 @@ class DualFillEvidenceMixin:
                             else row['close_client_order_id'], **evidence))
         return pending
 
-    def _account_send_allowed(self):
-        return (super()._account_send_allowed()
-                and (not self._dual_active or self._dual_fill_price_ready))
+
+    def _new_entry_risk_ready(self):
+        # A confirmed quantity without a verified price cannot be valued safely.
+        # This exact-fill quarantine is independent of account stream freshness.
+        return not self._dual_active or self._dual_fill_price_ready
 
     def _priced_fill_result(self, row, result, *, phase):
         """Caller validates exact identity and quantity bounds before this step."""

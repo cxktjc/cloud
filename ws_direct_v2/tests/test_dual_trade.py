@@ -25,7 +25,6 @@ class DualTradeTests(unittest.TestCase):
         self.trade.market = self.case.trade.market
         self.trade.ledger.state['realized_balance'] = 100.
         self.trade.client.enabled, self.trade.client.dry_run = True, False
-        self.trade._account_deadline = self.case.now+1000
         self.trade._stream_health = Mock(return_value=dict(fresh=True, age_seconds=0))
         self.trade.client.warm_worker_transport = lambda: None
         self.trade.client.stream = Mock()

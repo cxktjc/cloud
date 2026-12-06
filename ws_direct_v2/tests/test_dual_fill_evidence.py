@@ -36,7 +36,7 @@ class DualFillEvidenceTests(unittest.TestCase):
         self.assertNotIn(self.cid,self.trade.positions)
         self.assertEqual(self.trade.tracked[self.cid]['entry_fill_pending']['quantity'],10.)
         self.assertEqual(self.trade.tracked[self.cid]['accounted_entry_qty'],0.)
-        self.assertFalse(self.trade._account_send_allowed())
+        self.assertFalse(self.trade._new_entry_risk_ready())
         self.assertFalse(self.trade.client.entry_gate['ready'])
         self.h.publish(symbols=('N0USDT','N1USDT'))
         self.h.event('N1USDT')
@@ -52,7 +52,7 @@ class DualFillEvidenceTests(unittest.TestCase):
         self.assertEqual(self.trade.positions[self.cid]['quantity'],10.)
         self.assertAlmostEqual(self.trade.positions[self.cid]['entry_price'],.99)
         self.assertFalse(self.trade._pending_fill_prices())
-        self.assertTrue(self.trade._account_send_allowed())
+        self.assertTrue(self.trade._new_entry_risk_ready())
         balance=self.trade.ledger.state['realized_balance']
         self.trade._entry_result(self.cid,self.result(price=.99))
         self.assertEqual(self.trade.positions[self.cid]['quantity'],10.)
@@ -118,7 +118,7 @@ class DualFillEvidenceTests(unittest.TestCase):
         self.assertEqual(pos['quantity'], requested)
         self.assertEqual(self.trade.ledger.state['realized_balance'], balance)
         self.assertIn('c:'+close_id, self.trade.ledger.intents)
-        self.assertFalse(self.trade._account_send_allowed())
+        self.assertFalse(self.trade._new_entry_risk_ready())
 
         self.trade._close_result(self.cid, dict(symbol='N0USDT', clientOrderId=close_id,
             orderId='close123', status='FILLED', executedQty=str(requested), avgPrice='1.01'))
@@ -298,15 +298,10 @@ class DualFillEvidenceTests(unittest.TestCase):
         self.assertIn('fill_price_pending',feedback['entry_diagnostics']['blockers'])
         self.assertIn('成交均价待核对',TradeTerminalView()._format(feedback))
 
-    def test_worker_guard_uses_published_flag_without_reading_owner_ledger(self):
+    def test_unpriced_fill_publishes_gate_that_blocks_new_entry(self):
         self.trade._entry_result(self.cid,self.result())
-        observed=[]
-        with patch.object(self.trade,'_pending_fill_prices',side_effect=AssertionError('worker read ledger')):
-            worker=threading.Thread(target=lambda:observed.append(self.trade.client.entry_account_guard()))
-            worker.start()
-            worker.join(1)
-        self.assertFalse(worker.is_alive())
-        self.assertEqual(observed,[False])
+        self.assertFalse(self.trade._new_entry_risk_ready())
+        self.assertFalse(self.trade.client.entry_gate['ready'])
 
 
 if __name__=='__main__':unittest.main()

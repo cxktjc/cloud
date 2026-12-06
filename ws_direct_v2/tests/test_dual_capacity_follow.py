@@ -165,13 +165,14 @@ class DualCapacityFollowTests(unittest.TestCase):
         self.assertIn(cid,restored.client.entry_gate['allowed'])
         self.assertEqual(restored.client.entry_gate['reserved_legs'],0)
 
-    def test_follow_send_permission_expires_at_original_due_time(self):
+    def test_account_stream_deadline_does_not_gate_but_follow_still_expires_at_due(self):
         target = self.target()
         self.publish([target])
         self.feedback()
         cid,row = next(iter(self.trade.tracked.items()))
-        gate = dict(self.trade.client.entry_gate,expires=target['exit_due_epoch']+10,
-                    account_deadline=target['exit_due_epoch']+10)
+        gate = dict(self.trade.client.entry_gate,expires=target['exit_due_epoch']+10)
+        self.assertTrue(check_dual_gate(gate,row['symbol'],cid,row['order_bar_open_ms'],
+                                        now=row['order_bar_open_ms']/1000+180.1))
         with self.assertRaises(EntrySendGateRejection):
             check_dual_gate(gate,row['symbol'],cid,row['order_bar_open_ms'],now=target['exit_due_epoch'])
 
@@ -230,7 +231,6 @@ class DualCapacityFollowTests(unittest.TestCase):
         self.assertEqual(restored.dual_book.follow_count(),1)
         self.assertEqual(len(restored.dual_book.pending_groups()),0)
         restored.market = self.trade.market
-        restored._account_deadline = self.h.case.now+30
         restored._load_dual_signal(self.h.case.now)
         restored._publish_entry_gate()
         self.assertTrue(check_dual_gate(restored.client.entry_gate,row['symbol'],cid,

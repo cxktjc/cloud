@@ -31,12 +31,9 @@ class BatchEntryMixin:
             raise EntrySendGateRejection('dual_quantity_or_precision_changed')
 
     def _check_entry_market(self, symbol):
-        # Account readiness is independent of v2's distance-tiered WS recheck.
-        account = getattr(self, 'entry_account_guard', None)
-        if callable(account):
-            if not account():
-                raise EntryQuoteUnavailable('account stream unavailable before send', retry_gate='account')
-            return
+        signal = getattr(self, 'entry_signal_guard', None)
+        if callable(signal) and not signal():
+            raise EntrySendGateRejection('entry_signal_not_ready', 'signal reader publication is stale')
         market = getattr(self, 'market_guard', None)
         if callable(market) and not market(symbol):
             raise EntryQuoteUnavailable('internal WS quotes unavailable before send')
