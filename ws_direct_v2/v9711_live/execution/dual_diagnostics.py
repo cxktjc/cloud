@@ -136,11 +136,11 @@ def quote_age_lines(rows):
     """Keep last receipt, time already spent, and current authority distinct."""
     names = dict(tick='成交tick', relay='depth5转发', bookTicker='bookTicker')
     reasons = dict(no_quote='未收到', disconnected='连接已断', generation_revoked='旧连接',
-        no_live_quote='尚无有效缓存', invalid_book='无效盘口', available='有效',
-        unavailable='不可用', quote_age_exceeded='已过期')
-    outcomes = dict(source_age_exceeded='到达时已超过时限', late_touch='保留本bar触价',
-        duplicate_or_old_update='重复或旧更新ID', exchange_time_regressed='交易所时间倒序',
-        source_time_rejected='源时间不合格', invalid_book='无效盘口')
+        no_live_quote='尚无有效缓存', invalid_book='无效盘口', available='有效报价',
+        unavailable='不可用')
+    outcomes = dict(source_age_observed='源龄偏大，报价仍已缓存', future_timestamp='未来时间不合格',
+        late_touch='保留本bar触价', duplicate_or_old_update='重复或旧更新ID',
+        exchange_time_regressed='交易所时间倒序', source_time_rejected='源时间不合格', invalid_book='无效盘口')
     available = [names.get(source, source) for source, ages in rows.items()
                  if ages.get('reason') == 'available']
     usable = [(ages['effective_age_ms'], source, ages) for source, ages in rows.items()
@@ -152,8 +152,7 @@ def quote_age_lines(rows):
     if usable:
         age, source, ages = min(usable, key=lambda item: item[0])
         status += (f'；最新缓存 {names.get(source,source)} {age:.1f}ms'
-                   f'（{reasons.get(ages.get("reason"),ages.get("reason"))}，'
-                   f'上限{ages.get("limit_ms",150):g}ms）')
+                   f'（{reasons.get(ages.get("reason"),ages.get("reason"))}，时龄仅诊断）')
     lines = ['    入场报价：'+status]
     receipt, delays, rejected = [], [], []
     for source, ages in rows.items():
@@ -178,7 +177,7 @@ def quote_age_lines(rows):
     # Normal one-digit forwarding times do not need another line per symbol.
     # Keep the split when a late message actually needs attribution.
     if (relay.get('sender_to_receiver_ms') is not None
-            and relay.get('last_message_source_age_ms',0) > relay.get('limit_ms',150)):
+            and relay.get('last_message_source_age_ms',0) > relay.get('diagnostic_reference_ms',150)):
         lines.append(f'    转发迟到分段：交易所→行情机={relay["exchange_to_sender_ms"]:.1f}ms '
             f'行情机排队={relay["sender_queue_ms"]:.1f}ms 发送→交易机={relay["sender_to_receiver_ms"]:.1f}ms'
             '（含跨机时钟差）')

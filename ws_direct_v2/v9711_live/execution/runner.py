@@ -179,7 +179,8 @@ class LiveTrade(ManualCloseMixin, ForcedCloseMixin, PendingRotationMixin, CloseL
         if snapshot is None:
             return {}
         return {symbol: q.price for symbol, q in snapshot.prices.items()
-                if -5 <= now - q.exchange_time_ms / 1000 <= cfg.PRICE_EXCHANGE_MAX_AGE_SECONDS}
+                if math.isfinite(q.price) and q.price > 0
+                and now - q.exchange_time_ms / 1000 >= -5}
 
     def refresh_entry_prices(self, *, now=None):
         return self.refresh_prices(now=now)

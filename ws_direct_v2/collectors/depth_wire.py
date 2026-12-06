@@ -138,7 +138,7 @@ def top(levels, *, bid):
         value, quantity = number(level[0]), number(level[1])
         if value <= 0:
             raise ValueError('nonpositive depth5 price')
-        if quantity > 0 and (best is None or (value > best if bid else value < best)):
+        if best is None or (value > best if bid else value < best):
             best, price, qty = value, level[0], level[1]
     return price, qty
 
@@ -157,9 +157,6 @@ def depth5_quote(message, allowed, group, generation, received_us):
     ask, aqty = top(data.get('a'), bid=False)
     if float(bid) > 0 and float(ask) > 0 and float(bid) >= float(ask):
         raise ValueError('crossed depth5 book')
-    # An empty side is an invalidation event, never permission to retain old bid0.
-    if float(ask) <= 0:
-        bqty = '0'
     return dict(t='q', g=group, epoch=generation, s=symbol,
         u=integer(data.get('u'), 'u'), E=integer(data.get('E'), 'E'),
         T=integer(data.get('T'), 'T'), b=bid, B=bqty, a=ask, A=aqty, r=received_us)

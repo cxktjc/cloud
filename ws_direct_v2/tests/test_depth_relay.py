@@ -68,6 +68,12 @@ class ProtocolTests(unittest.TestCase):
         row = wire.depth5_quote(data,{'XUSDT'},1,1,time.time_ns()//1000)
         self.assertEqual((row['b'],row['B'],row['a'],row['A']),('1.010000','7','1.030000','8'))
 
+    def test_depth5_price_selection_does_not_gate_on_display_quantity(self):
+        data = event()
+        data['b'] = [['1.02','0']]
+        row = wire.depth5_quote(data, {'XUSDT'}, 1, 1, time.time_ns()//1000)
+        self.assertEqual((row['b'], row['B']), ('1.02', '0'))
+
     def test_wrong_stream_type_or_um_universe_cannot_become_bid0(self):
         self.assertIsNone(wire.depth5_quote(dict(event(),st=2),{'XUSDT'},1,1,1))
         with self.assertRaisesRegex(ValueError,'subscription'):
@@ -121,7 +127,7 @@ class ReceiverTests(unittest.TestCase):
         self.assertEqual(self.market.prices(),{'XUSDT':1.04})
         self.assertEqual(self.market.send_quote('XUSDT')['selected'],1.01)
 
-    def test_source_age_is_not_reset_on_receive_or_send_and_local_latency_is_honest(self):
+    def test_source_age_is_diagnostic_and_local_latency_is_honest(self):
         before=time.monotonic_ns()
         self.apply(quote(age_ms=110))
         self.drain()
@@ -131,8 +137,8 @@ class ReceiverTests(unittest.TestCase):
         clock=self.market._quote_clock()
         later=(clock[0]+.06,clock[1]+.06,clock[2]+60_000_000)
         with patch.object(self.market,'_quote_clock',return_value=later):
-            self.assertIsNone(self.market.send_quote('XUSDT')['bid0'])
-            self.assertIsNone(self.market.admission_quote('XUSDT')['selected'])
+            self.assertEqual(self.market.send_quote('XUSDT')['bid0'],1.01)
+            self.assertEqual(self.market.admission_quote('XUSDT')['selected'],1.01)
 
     def test_crossings_and_invalidation_are_ordered_without_latest_only_collapse(self):
         for i,bid in enumerate(('1.02','1.00','1.02'),1):
@@ -164,31 +170,33 @@ class ReceiverTests(unittest.TestCase):
                 self.apply(row)
         self.assertNotIn('XUSDT',self.market.book.latest_ingress)
 
-    def test_expired_snapshot_cannot_refresh_authority_or_force_a_group_disconnect(self):
+    def test_late_ordered_snapshot_updates_price_without_age_rejection(self):
         self.apply(quote(age_ms=110))
         self.drain()
         original=self.market.book.latest_ingress['XUSDT']
         generations=dict(self.market.book.generation)
-        self.apply(quote(age_ms=250,u=2))
-        self.assertIs(self.market.book.latest_ingress['XUSDT'],original)
+        self.apply(quote(bid='1.00',age_ms=250,u=2))
+        self.assertIsNot(self.market.book.latest_ingress['XUSDT'],original)
         self.assertEqual(self.market.book.generation,generations)
-        self.assertEqual(self.receiver.counts['stale_rejected'],1)
+        self.assertEqual(self.receiver.counts['stale_received'],1)
         self.assertEqual(self.receiver.last_stale_quote['symbol'],'XUSDT')
         self.assertEqual(self.last_u['XUSDT'],(1,2))
-        self.assertTrue(self.market.events.empty())
-        self.apply(quote(u=2))  # Replaying the expired update id must not renew it.
-        self.assertIs(self.market.book.latest_ingress['XUSDT'],original)
+        self.assertEqual(self.market.send_quote('XUSDT')['bid0'],1.00)
+        self.assertEqual(self.market.admission_quote('XUSDT')['selected'],1.00)
+        before=self.market.book.latest_ingress['XUSDT']
+        self.apply(quote(bid='0.99',u=2))  # Replaying an update ID cannot rewrite price.
+        self.assertIs(self.market.book.latest_ingress['XUSDT'],before)
         clock=self.market._quote_clock()
         later=(clock[0]+.06,clock[1]+.06,clock[2]+60_000_000)
         with patch.object(self.market,'_quote_clock',return_value=later):
-            self.assertIsNone(self.market.send_quote('XUSDT')['bid0'])
-            self.assertIsNone(self.market.admission_quote('XUSDT')['selected'])
+            self.assertEqual(self.market.send_quote('XUSDT')['bid0'],1.00)
+            self.assertEqual(self.market.admission_quote('XUSDT')['selected'],1.00)
         self.apply(quote(u=3))
         self.drain()
-        self.assertEqual(self.market.send_quote('XUSDT')['bid0'],1.01)
-        self.assertEqual(self.receiver.counts['quotes'],2)
+        self.assertEqual(self.market.send_quote('XUSDT')['bid0'],0.98)
+        self.assertEqual(self.receiver.counts['quotes'],3)
 
-    def test_expired_symbol_does_not_revoke_other_symbols_on_the_same_shard(self):
+    def test_old_quote_is_cached_without_revoking_other_symbols_on_the_same_shard(self):
         market=DualMarket(['XUSDT','YUSDT'],Path(self.temp.name)/'other.json')
         receiver=DepthRelayServer(market,host='127.0.0.1',secret=SECRET,shards=1)
         states,last_u={},{}
@@ -202,10 +210,11 @@ class ReceiverTests(unittest.TestCase):
         while not market.events.empty():
             market.decide(market.events.get_nowait(),lambda row:None)
         self.assertEqual(market.book.generation,before)
-        self.assertNotIn('XUSDT',market.book.latest_ingress)
+        self.assertIn('XUSDT',market.book.latest_ingress)
+        self.assertEqual(market.send_quote('XUSDT')['bid0'], 1.01)
         self.assertEqual(market.admission_quote('YUSDT')['selected'],1.02)
-        self.assertEqual(receiver.counts['stale_rejected'],1)
-        self.assertEqual(receiver.counts['quotes'],2)
+        self.assertEqual(receiver.counts['stale_received'],1)
+        self.assertEqual(receiver.counts['quotes'],3)
 
     def test_negative_forward_estimate_is_exposed_as_a_clock_warning_without_clamping(self):
         now=time.time_ns()//1000
@@ -398,7 +407,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         for row in (dict(t='state',g=1,epoch=1,up=True,seq=1),dict(quote(bid='1.00'),seq=2)):
             latest.write(wire.frame(row,new_key))
         await latest.drain()
-        await until(lambda:self.server.counts['quotes']==2)
+        await until(lambda:self.server.counts['quotes']==3)
         self.assertEqual(self.market.send_quote('XUSDT')['bid0'],1.)
         self.assertEqual(self.server.counts['reconnect_handoffs'],1)
         self.assertEqual(self.server.counts['handshake_rejected'],0)
@@ -593,7 +602,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.market.book.generation,original)
         self.assertFalse(self.server.active)
 
-    async def test_expired_frame_keeps_authenticated_socket_open_and_next_fresh_quote_reaches_owner(self):
+    async def test_late_frame_keeps_authenticated_socket_open_and_reaches_owner(self):
         reader,writer,key=await self.connect()
         self.assertTrue((await wire.read_control(reader))['ok'])
         for row in (dict(t='state',g=1,epoch=1,up=True,seq=1),dict(quote(bid='1.02'),seq=2)):
@@ -609,12 +618,12 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metrics['active_shards'],[0])
         self.assertTrue(metrics['listening'])
         self.assertEqual(metrics.get('disconnects',0),0)
-        self.assertEqual(metrics['stale_rejected'],1)
+        self.assertEqual(metrics['stale_received'],1)
         self.assertEqual(self.market.book.generation,generations)
         rows=[]
         while not self.market.events.empty():
             self.market.decide(self.market.events.get_nowait(),lambda row:rows.append(row.price))
-        self.assertEqual(rows,['1.02','1.00'])
+        self.assertEqual(rows,['1.02','0.5','1.00'])
         self.assertEqual(self.market.send_quote('XUSDT')['bid0'],1.)
         writer.close()
         await writer.wait_closed()

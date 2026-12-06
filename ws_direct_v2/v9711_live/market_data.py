@@ -118,9 +118,9 @@ class PriceReader:
     The collector may advance its sequence or refresh JSON metadata while all
     symbol prices remain identical.  Those writes are healthy but are not new
     market input, so ``read(only_new=True)`` returns ``None`` until at least one
-    symbol's price or exchange timestamp changes.  ``last_read_healthy`` and
-    ``last_success_epoch`` remain available to the control loop for fail-closed
-    freshness checks and display.
+    symbol's price or exchange timestamp changes. ``last_read_healthy`` reports
+    that a positive price snapshot was parsed; its status and age remain
+    diagnostic metadata and do not expire individual prices.
     """
 
     def __init__(self, path: Path = cfg.PRICE_FILE,
@@ -156,15 +156,17 @@ class PriceReader:
         if snapshot is None:
             self.last_read_error = self._parse_error or 'invalid price snapshot'
             return None
-        # Time-based safety must be checked even for identical cached bytes.
+        # File age/status diagnose the mirror transport, not per-symbol price
+        # validity. Keep them visible, but leave an available positive price
+        # available to the caller.
         age = time.time() - snapshot.last_success_epoch
-        healthy = snapshot.status == 'ok'
-        limit = self.max_age_seconds if healthy else min(self.max_age_seconds, self.error_grace_seconds)
-        if (not math.isfinite(snapshot.last_success_epoch) or age < -5.0 or age > limit):
-            self.last_read_error = f'stale/invalid snapshot age={age:.3f}s status={snapshot.status}'
-            return None
         self.last_read_healthy = True
-        self.last_read_error = ''
+        if snapshot.status != 'ok' or not math.isfinite(age) or age < -5.0 or age > self.max_age_seconds:
+            age_text = f'{age:.3f}s' if math.isfinite(age) else 'unknown'
+            self.last_read_error = (f'diagnostic only: snapshot age={age_text} '
+                                    f'status={snapshot.status or "unknown"}')
+        else:
+            self.last_read_error = ''
         changed = self._parsed_signature != self.last_content_signature
         self.last_snapshot = snapshot
         self.last_sequence = snapshot.sequence

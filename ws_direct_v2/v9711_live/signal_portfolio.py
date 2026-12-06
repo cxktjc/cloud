@@ -370,7 +370,7 @@ class SignalPortfolio:
             price = finite(getattr(quote, 'price', None), -1)
             stamp = finite(getattr(quote, 'exchange_time_ms', None), 0)
             age = now - stamp / 1000
-            if quote is None or price <= 0 or not -5 <= age <= cfg.PRICE_EXCHANGE_MAX_AGE_SECONDS:
+            if quote is None or not math.isfinite(price) or price <= 0 or age < -5:
                 price = float(pos['last_close'])
                 pos['mark_source'] = 'latest_completed_close'
                 stale_marks.append(symbol)

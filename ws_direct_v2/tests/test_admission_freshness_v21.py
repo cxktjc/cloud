@@ -1,4 +1,4 @@
-"""Ordinary entries use fresh ingress even when woken by a different symbol."""
+"""Ordinary entries use valid prices regardless of quote age."""
 from dataclasses import replace
 import time
 import unittest
@@ -46,35 +46,34 @@ class AdmissionFreshnessTests(unittest.TestCase):
         self.trade._io_signal = snapshot, status
         self.trade._execute_entries(snapshot, status, now=now, targets={}, final_exit_bar=False)
 
-    def test_old_low_quote_does_not_admit_and_valuation_stays_available(self):
+    def test_old_low_quote_still_admits_and_valuation_stays_available(self):
         self.tick_ingress(1.009)
         self.drain_only()
         self.age_ingress(self.market)
-        self.bid_ingress(1.03)  # Fresh but outside the admission band.
+        self.bid_ingress(1.03)  # Newer but outside the admission band.
         self.turn()
-        self.assertNotIn(self.symbol, self.trade.tracked)
+        self.assertIn(self.symbol, self.trade.tracked)
         self.assertEqual(self.market.prices()[self.symbol], 1.009)
-        self.assertEqual(self.market.admission_quote(self.symbol)['selected'], 1.03)
+        self.assertEqual(self.market.admission_quote(self.symbol)['selected'], 1.009)
 
-    def test_both_old_wait_for_new_same_symbol_evidence(self):
+    def test_both_old_positive_prices_remain_eligible(self):
         self.tick_ingress(1.009)
         self.bid_ingress(1.009)
         self.drain_only()
         self.age_ingress(self.market)
         self.age_ingress(self.market.book)
         self.turn()
-        self.assertEqual(self.trade._entry_diagnostics['filtered'][self.symbol], 'admission_quote_expired')
-        self.assertNotIn(self.symbol, self.trade.tracked)
+        self.assertIn(self.symbol, self.trade.tracked)
+        row = self.trade.tracked[self.symbol]
+        self.assertEqual(row['entry_qualified_by'], 'all')
         new_bid = self.bid_ingress(1.009, 2)
         self.assertEqual(self.market.events.qsize(), 1)  # unchanged price regained eligibility
         self.market.decide(self.market.events.get_nowait(), self.trade.on_tick)
         self.market.events.task_done()
-        row = self.trade.tracked[self.symbol]
-        self.assertEqual(row['entry_qualified_by'], 'depth')
-        timing = self.trade.session_entries.timings.order(row['client_order_id'])
-        self.assertEqual(timing['received_epoch_ms'], new_bid.received_epoch_ms)
+        self.assertNotEqual(self.trade.tracked[self.symbol]['client_order_id'], row['client_order_id'])
+        self.assertGreater(new_bid.receive_seq, 0)
 
-    def test_rejection_watermark_does_not_restore_a_source_expired_tick(self):
+    def test_rejection_watermark_not_age_controls_quote_eligibility(self):
         tick = self.tick_ingress(1.01)
         self.drain_only()
         self.market.reject_entry_quotes(self.symbol, {'tick': tick.receive_seq-1, 'bid0': 0})
@@ -85,10 +84,10 @@ class AdmissionFreshnessTests(unittest.TestCase):
                 received_ns=cache[self.symbol].received_ns-250_000_000)
 
         quote = self.market.entry_quote(self.symbol)
-        self.assertIsNone(quote['tick'])
-        self.assertIsNone(quote['selected'])
+        self.assertEqual(quote['tick'], 1.01)
+        self.assertEqual(quote['selected'], 1.01)
         _, _, entries = self.market.price_maps([self.symbol])
-        self.assertNotIn(self.symbol, entries)
+        self.assertEqual(entries[self.symbol], 1.01)
 
     def test_rejected_unchanged_bid_gets_one_owner_wake_for_retry(self):
         self.tick_ingress(1.04)

@@ -5,6 +5,7 @@ from collections import Counter, deque
 import contextlib
 import hmac
 import logging
+import math
 import os
 import sys
 import threading
@@ -32,8 +33,9 @@ class DepthRelayServer:
             raise ValueError('depth relay secret must contain at least 32 bytes')
         self.shards = shards
         self.max_age_ms = cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000 if max_age_ms is None else max_age_ms
-        if not 0 < self.max_age_ms <= cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000:
-            raise ValueError('relay age limit cannot exceed the existing entry quote budget')
+        if (not isinstance(self.max_age_ms, (int, float))
+                or not math.isfinite(self.max_age_ms) or self.max_age_ms <= 0):
+            raise ValueError('relay age diagnostic threshold must be positive')
         self.heartbeat_timeout = heartbeat_timeout
         self.group_hash = wire.fingerprint(market.book.groups)
         self.session, self.active, self.clients = None, {}, set()
@@ -170,42 +172,27 @@ class DepthRelayServer:
         age_us = max(0, received_us-min(event*1000, transaction*1000, origin))
         stale = age_us > self.max_age_ms*1000
         if stale:
+            # Count delayed delivery, but don't discard a valid ordered price.
             self.counts['stale_received'] += 1
             self.last_stale_quote = dict(symbol=symbol, age_ms=round(age_us/1000,3),
                                          received_epoch_ms=received_us/1000)
-            touch = (quantity > 0 and aqty > 0 and ask > 0 and
-                self.market.events.touch_plan(symbol,bid,transaction,received_us/1000))
-            self.market.book.record_quote_rejection(symbol, transaction, received_ns,
-                'late_touch' if touch else 'source_age_exceeded', event_ms=event,
-                relay_timing=(origin/1000,sent/1000,received_us/1000,age_us))
-            if not touch:
-                self.counts['stale_rejected'] += 1
-                last_u[symbol] = epoch, update_id
-                # Slow frames must remain in latency statistics, even when
-                # they cannot supply a current entry quote.
-                if received_us < sent:
-                    self.counts['negative_forward_delay'] += 1
-                self.timings.append((age_us/1000,(received_us-sent)/1000,
-                                     (time.monotonic_ns()-received_ns)/1000))
-                return
-            self.counts['late_touches'] += 1
         if ask <= 0 or aqty <= 0:
             quantity = 0.
         # Keep the real B receive clock for honest queue/processing measurements.
-        # Source age is carried separately and charged again by live quote guards.
+        # Source age is diagnostic; valid ordered prices remain usable regardless of age.
         self.market.book._last_wire_ns = received_ns
         try:
             accepted = self.market.update_book(symbol, row['b'], str(quantity), transaction, update_id,
                 event_time_ms=event, ask=row['a'], ask_quantity=row['A'],
                 relay_timing=(origin/1000, sent/1000, received_us/1000, age_us),
-                observation_only=stale)
+                observation_only=False)
         except BufferError:
             self.counts['owner_overflow'] += 1
             accepted = False  # Existing owner overflow revokes quotes; keep draining TCP.
         last_u[symbol] = epoch, update_id
         self.counts['quotes'] += 1
         self.counts['accepted'] += int(accepted)
-        if accepted and not stale:
+        if accepted:
             self._last_accepted_ns = received_ns
         if received_us < sent:
             self.counts['negative_forward_delay'] += 1
@@ -326,7 +313,7 @@ class DepthRelayServer:
         self.server = await asyncio.start_server(self.handle,self.host,self.port,limit=wire.LIMIT,backlog=16)
         self.port = self.server.sockets[0].getsockname()[1]
         self.ready.set()
-        LOG.info('depth relay listening tcp://%s:%s shards=%s age_limit_ms=%.1f allowed_peers=%s',
+        LOG.info('depth relay listening tcp://%s:%s shards=%s age_diagnostic_ms=%.1f allowed_peers=%s',
                  self.host,self.port,self.shards,self.max_age_ms,
                  sorted(self.allowed_peers) if self.allowed_peers else 'private-only')
         stopping = asyncio.create_task(stop.wait())

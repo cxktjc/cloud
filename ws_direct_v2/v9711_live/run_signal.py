@@ -316,7 +316,8 @@ class LiveSignal:
         prices = {}
         for candidate in self.candidates:
             quote = snapshot.prices.get(candidate.symbol)
-            if quote is not None and -5 <= now - quote.exchange_time_ms / 1000 <= cfg.PRICE_EXCHANGE_MAX_AGE_SECONDS:
+            if (quote is not None and math.isfinite(quote.price) and quote.price > 0
+                    and now - quote.exchange_time_ms / 1000 >= -5):
                 prices[candidate.symbol] = SignalInput(
                     quote.price, quote.exchange_time_ms, long_gap(candidate.limit_price, quote.price))
         self.stats.stale_price_symbols = sum(c.symbol not in prices for c in self.candidates)
@@ -343,8 +344,8 @@ class LiveSignal:
             return ()
         relevant = {c.symbol for c in self.candidates} | set(self.portfolio.positions)
         return tuple(sorted(s for s in relevant if s in snapshot.prices
-                            and -5 <= now - snapshot.prices[s].exchange_time_ms / 1000
-                            <= cfg.PRICE_EXCHANGE_MAX_AGE_SECONDS))
+                            and math.isfinite(snapshot.prices[s].price) and snapshot.prices[s].price > 0
+                            and now - snapshot.prices[s].exchange_time_ms / 1000 >= -5))
 
     def _status_line(self) -> str:
         if self.current_status is None:

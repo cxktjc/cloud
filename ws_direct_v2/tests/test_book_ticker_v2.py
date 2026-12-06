@@ -121,12 +121,12 @@ class DualMarketTests(unittest.TestCase):
         self.assertEqual(self.market.book.latest_ingress['XUSDT'].price, '0.006600000000000001')
         self.assertEqual(self.market.book.latest_ingress['XUSDT'].quantity, '2.5000000000000001')
 
-    def test_zero_quantity_invalidates_bid_and_duplicate_update_is_rejected(self):
+    def test_zero_quantity_keeps_positive_bid_and_duplicate_update_is_rejected(self):
         self.quote()
         self.assertFalse(self.market.update_book('XUSDT', '0.5', '2', int(time.time()*1000), 1))
         self.quote(tick=None, bid=1, quantity=0, update_id=2)
-        self.assertEqual(self.market.entry_quote('XUSDT')['source'], 'tick')
-        self.assertIsNone(self.market.entry_quote('XUSDT')['bid0'])
+        self.assertEqual(self.market.entry_quote('XUSDT')['source'], 'bid0')
+        self.assertEqual(self.market.entry_quote('XUSDT')['bid0'], 1.)
         history = self.market.quote_history
         history.set_limits({'XUSDT': {'limit_price': 1.}})
         self.market.update_book('XUSDT', '1.02', '0', int(time.time()*1000), 3)
@@ -164,11 +164,11 @@ class DualMarketTests(unittest.TestCase):
         market.group_connected(1)  # aggTrade reconnect cannot reset book deduplication.
         self.assertFalse(market.update_book('CUSDT', '1.03', '2', stamp+2, 7))
 
-    def test_per_symbol_staleness_falls_back_then_expires_both(self):
+    def test_per_symbol_exchange_age_does_not_expire_positive_quotes(self):
         self.quote()
         with patch('time.time', return_value=time.time()+cfg.PRICE_EXCHANGE_MAX_AGE_SECONDS+6):
-            self.assertFalse(self.market.order_allowed('XUSDT'))
-            self.assertEqual(self.market.entry_prices(), {})
+            self.assertTrue(self.market.order_allowed('XUSDT'))
+            self.assertEqual(self.market.entry_prices(), {'XUSDT': 1.})
 
     def test_book_mirror_stays_tick_only_during_decision(self):
         self.quote(tick=1.03, bid=None)
@@ -889,7 +889,7 @@ class BookReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.update_book.call_args.kwargs['ask'], '1.02')
         self.assertEqual(state.update_book.call_args.kwargs['ask_quantity'], '5')
 
-    async def test_timeout_reports_stream_endpoint_direct_mode_and_rejected_timestamps(self):
+    async def test_timeout_reports_stream_endpoint_and_accepts_old_positive_price(self):
         stop, state = asyncio.Event(), Mock()
         class Socket:
             async def recv(self):
@@ -912,6 +912,6 @@ class BookReceiverTests(unittest.IsolatedAsyncioTestCase):
         text = '\n'.join(logs.output)
         self.assertIn('stream=bookTicker', text)
         self.assertIn('proxy=disabled/direct', text)
-        self.assertIn("'stale_or_future_timestamp': 1", text)
+        self.assertIn("'rejected': {}", text)
         self.assertIn('/public/stream', text)
-        state.update_book.assert_not_called()
+        state.update_book.assert_called_once()

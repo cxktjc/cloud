@@ -101,12 +101,12 @@ def market_load_lines(ws):
             f'评估={row.get("decide_per_second",0):.0f}/s '
             f'同价跳过={row.get("unchanged_per_second",0):.0f}/s '
             f'远价短路={row.get("screened_far_per_second",0):.0f}/s '
-            f'到达已超150ms={row.get("source_age_exceeded_per_second",0):.0f}/s')
+            f'源龄仅诊断>150ms={row.get("source_age_observed_per_second",0):.0f}/s')
     return [
         f'行情处理（{interval}）: '+'；'.join(flows),
         f'行情队列: 当前={ws.get("queue", 0)} 峰值={ws.get("queue_peak", 0)} '
         f'过载丢弃={ws.get("discarded_per_second", 0):.0f}/s '
-        f'WS每连接接收缓冲上限={ws.get("ws_receive_max_queue", "-")}帧；准入仍逐币按150ms复核。',
+        f'WS每连接接收缓冲上限={ws.get("ws_receive_max_queue", "-")}帧；价格时龄仅诊断，不作准入门槛。',
     ]
 
 def entry_timing_lines(timing):
@@ -389,10 +389,9 @@ class TradeTerminalView:
                          f'overflow={ws.get("overflow")} p95_us={ws.get("receive_to_decision_us_p95")} '
                          '(decision/dispatch, not exchange ACK; mirror runs after decision) '
                          f'build={(ws.get("runtime") or {}).get("build", "-")}')
-            lines.insert(-1, f'报价缓存: tick可用={ws.get("fresh_symbols", 0)} '
-                         f'bid0可用={ws.get("bid0_symbols", 0)} 任一路可用={ws.get("entry_symbols", 0)}；'
-                         f'这些计数不代表{cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000:g}ms准入通过，'
-                         '准入按逐币复核；估值仍用tick。')
+            lines.insert(-1, f'报价缓存: tick有价={ws.get("fresh_symbols", 0)} '
+                         f'bid0有价={ws.get("bid0_symbols", 0)} 任一路有价={ws.get("entry_symbols", 0)}；'
+                         '合法报价不因时龄拒绝；估值仍用tick。')
             lines[-1:-1] = market_load_lines(ws)
             if dual and ws.get('dual_opportunity_bars'):
                 ordered = sorted(ws['dual_opportunity_bars'].items())[-2:]
@@ -497,7 +496,7 @@ class TradeTerminalView:
                 lines.insert(-1, f'处理耗时P95/最大(ms): 行情={quote.get("p95_ms", 0):.3f}/{quote.get("max_ms", 0):.3f} '
                              f'维护={maintenance.get("p95_ms", 0):.3f}/{maintenance.get("max_ms", 0):.3f} '
                              f'未变买一={ws.get("unchanged_per_second", 0):.0f}/s '
-                             f'过期拒绝={ws.get("expired_per_second", 0):.0f}/s')
+                             f'队列等待>预算样本={ws.get("expired_per_second", 0):.0f}/s')
                 slow = (work.get('recent_slow') or [])[-1:]
                 for item in slow:
                     lines.insert(-1, f'最近慢处理: {iso_ms(item.get("epoch", 0)*1000)} '
@@ -537,9 +536,9 @@ class TradeTerminalView:
                     f'接收线程={relay.get("receiver_thread", "-")} '
                     f'累计收报/完成评估={relay.get("book_received", 0)}/{relay.get("book_decided", 0)} '
                     f'最近有效接收距今={relay.get("last_accepted_age_ms", "-")}ms '
-                    f'过期跳过={relay.get("stale_rejected", 0)}')
+                    f'迟到帧={relay.get("stale_received", 0)}（已缓存并参与比价）')
                 lines.insert(-1,
-                    f'有效入场报价年龄上限={relay.get("max_age_ms", "-")}ms '
+                    f'源龄诊断参考={relay.get("max_age_ms", "-")}ms（不拦截有价报价） '
                     f'转发P99={relay.get("forward_ms_p99", "-")}ms '
                     f'转发接收循环延迟最大={relay.get("receiver_loop_lag_max_ms", "-")}ms '
                     f'接收处理P99={relay.get("receiver_processing_us_p99", "-")}us '
@@ -599,13 +598,13 @@ class TradeTerminalView:
                          + ' selected=' + ','.join(diagnostics.get('selected_to_place') or ['none']))
             filtered = diagnostics.get('filtered') or {}
             quiet_reasons = {'quote_waiting_first_tick', 'quote_waiting_reconnect_tick',
-                             'quote_stream_not_ready', 'quote_stale',
+                             'quote_stream_not_ready', 'quote_unavailable_both_sources',
                              'missing_or_stale_price_or_invalid_limit'}
             waiting = sum(reason in {'quote_waiting_first_tick', 'quote_waiting_reconnect_tick'}
                           for reason in filtered.values())
-            stale = sum(reason == 'quote_stale' for reason in filtered.values())
-            if waiting or stale:
-                lines.insert(-1, f'  quotes: waiting first/reconnect tick={waiting} stale={stale}')
+            unavailable = sum(reason == 'quote_unavailable_both_sources' for reason in filtered.values())
+            if waiting or unavailable:
+                lines.insert(-1, f'  quotes: waiting first/reconnect tick={waiting} no usable price={unavailable}')
             actionable = [(symbol, reason) for symbol, reason in filtered.items()
                           if reason not in quiet_reasons]
             for symbol, reason in actionable[:3]:

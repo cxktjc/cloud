@@ -9,7 +9,7 @@ def fresh_prices(snapshot, *, now):
         return {}
     return {s: q for s, q in snapshot.prices.items()
             if math.isfinite(q.price) and q.price > 0
-            and -5 <= now-q.exchange_time_ms/1000 <= cfg.PRICE_EXCHANGE_MAX_AGE_SECONDS}
+            and now-q.exchange_time_ms/1000 >= -5}
 
 
 def select_dual_orders(templates, quotes, *, now, incumbents=(), held_positions=()):

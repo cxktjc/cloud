@@ -342,8 +342,8 @@ async def consume_group(
                         continue
                     if diagnostic.ingress_clocks:
                         diagnostic.quote_clock(symbol,event_stamp,stamp,wire_ns)
-                    if not -5 <= time.time() - stamp / 1000 <= live_cfg.PRICE_EXCHANGE_MAX_AGE_SECONDS:
-                        reject('stale_or_future_timestamp')
+                    if time.time() - stamp / 1000 < -5:
+                        reject('future_timestamp')
                         continue
                     if hasattr(state, '_last_wire_ns'):
                         state._last_wire_ns = wire_ns

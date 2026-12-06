@@ -1,4 +1,5 @@
-"""Distance-tiered send checks, exact retry and no near-entry WS reread."""
+﻿"""Distance-tiered send checks, exact retry and no near-entry WS reread."""
+from dataclasses import replace
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -247,16 +248,20 @@ class DurableTieredTests(unittest.TestCase):
         self.assertEqual(stages, ['socket_ready', 'quote_check'])
         self.assertEqual(len(self.sent), 1)
 
-    def test_actual_stale_ingress_blocks_far_entries(self):
+    def test_old_positive_ingress_still_passes_far_send_recheck(self):
         started = self.block_disk()
         old = self.first_far_entry()
         self.assertTrue(started.wait(1))
-        future_ns = time.monotonic_ns()+600_000_000
-        with patch('time.monotonic_ns', return_value=future_ns):
-            self.release.set()
-            self.wait_done()
-        self.assertFalse(self.sent)
-        self.assertEqual(self.trade.session_entries.timings.order(old['client_order_id'])['entry_send_check'], 'far_rejected')
+        feed = self.trade.market
+        with feed._lock:
+            latest = feed.latest_ingress['N0USDT']
+            feed.latest_ingress['N0USDT'] = replace(
+                latest, received_ns=latest.received_ns-60_000_000_000,
+                received_epoch_ms=latest.received_epoch_ms-60_000)
+        self.release.set()
+        self.wait_done()
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.trade.session_entries.timings.order(old['client_order_id'])['entry_send_check'], 'far_passed')
 
     def assert_booked_fill_is_not_missing(self, price):
         self.first_far_entry(price)

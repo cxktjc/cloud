@@ -219,8 +219,8 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
         elif following or gap is not None and at_most(gap, SEND_RECHECK_GAP):
             evidence = detail.get('entry_relay_evidence')
             if evidence and not self.market.relay_evidence_valid(evidence):
-                # The old relay evidence cannot authorize a send. A separate
-                # fresh live source may still qualify under the same ceiling.
+                # Elapsed age does not revoke relay evidence. A generation or
+                # connection failure does; only a live source can replace it.
                 live_quote = self.market.send_quote(symbol)
                 result = qualify_quote(live_quote, limit,
                     gate.get('entry_gap_limits', {}).get(cid, detail.get('entry_gap_ceiling')),
@@ -229,7 +229,7 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
                     entry_send_check='source_failover_passed' if result['entry_qualified_by'] != 'none' else 'relay_evidence_expired')
                 if result['entry_qualified_by'] == 'none':
                     self.session_entries.timings.quote_check(cid, result)
-                    raise EntryQuoteUnavailable('relay admission expired and no fresh source qualifies before send',
+                    raise EntryQuoteUnavailable('relay source unavailable and no live price qualifies before send',
                         quote_watermarks=live_quote.get('observed_watermarks'))
             else:
                 result = {key: detail[key] for key in QUOTE_FIELDS if key in detail}

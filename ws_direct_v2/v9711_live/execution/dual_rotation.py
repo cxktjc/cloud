@@ -163,8 +163,8 @@ class DualRotationMixin:
         ranked = []
         for key,rows in grouped.items():
             old_anchor = next((r for r in rows if r['strategy_leg']=='NEW'),rows[0])
-            # Match legacy _rank_price: resting orders use valid local OR
-            # prices; only the NEW send quote uses the stricter 150ms budget.
+            # Match legacy _rank_price: resting orders use available local OR
+            # prices; source age never changes price eligibility.
             old_price = prices.get(key[0])
             if old_price is None:
                 self._rotation_note('incumbent_quote_unavailable',victim=key[0],challenger=symbol)
