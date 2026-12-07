@@ -32,7 +32,7 @@ class DepthRelayServer:
         if not isinstance(self.secret, bytes) or len(self.secret) < 32:
             raise ValueError('depth relay secret must contain at least 32 bytes')
         self.shards = shards
-        self.max_age_ms = cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000 if max_age_ms is None else max_age_ms
+        self.max_age_ms = cfg.WS_SOURCE_AGE_DIAGNOSTIC_SECONDS*1000 if max_age_ms is None else max_age_ms
         if (not isinstance(self.max_age_ms, (int, float))
                 or not math.isfinite(self.max_age_ms) or self.max_age_ms <= 0):
             raise ValueError('relay age diagnostic threshold must be positive')
@@ -313,7 +313,7 @@ class DepthRelayServer:
         self.server = await asyncio.start_server(self.handle,self.host,self.port,limit=wire.LIMIT,backlog=16)
         self.port = self.server.sockets[0].getsockname()[1]
         self.ready.set()
-        LOG.info('depth relay listening tcp://%s:%s shards=%s age_diagnostic_ms=%.1f allowed_peers=%s',
+        LOG.info('depth relay listening tcp://%s:%s shards=%s source_age_diagnostic_ms=%.1f allowed_peers=%s',
                  self.host,self.port,self.shards,self.max_age_ms,
                  sorted(self.allowed_peers) if self.allowed_peers else 'private-only')
         stopping = asyncio.create_task(stop.wait())
