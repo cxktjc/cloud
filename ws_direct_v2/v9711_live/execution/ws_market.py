@@ -1009,8 +1009,16 @@ class DualMarket(DirectMarket):
             return self._locked_quote_price(feed, tick, clock)
 
     def _entry_quote_fresh(self, feed, tick, clock):
-        # Source age is diagnostic, not price validity.
-        return tick is not None
+        # Cached prices remain available to valuation, but stale source data
+        # cannot independently authorize a new order.
+        if tick is None:
+            return False
+        local_age = clock[2]-tick.received_ns
+        if not 0 <= local_age <= cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1e9:
+            return False
+        source_age = (tick.relay_timing[3]/1000 if tick.relay_timing is not None
+                      else tick.source_age_ms)
+        return source_age is None or 0 <= source_age <= cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000
 
     def _entry_tick_price(self, feed, symbol, clock, cutoff=0):
         """Read one tick snapshot and apply the same freshness/watermark gate."""
@@ -1192,13 +1200,14 @@ class DualMarket(DirectMarket):
     def _admission_evidence(self, feed, symbol, cutoff, clock, event):
         with feed._lock:
             latest = feed.latest_ingress.get(symbol)
-            if (event is not None and event.symbol == symbol and event.source == feed.source and event.receive_seq > cutoff
-                    and event.generation == feed.generation[event.group]
-                    and self._entry_quote_fresh(feed,event,clock)):
+            if (event is not None and event.symbol == symbol and event.source == feed.source
+                    and event.receive_seq > cutoff and event.generation == feed.generation[event.group]
+                    and self._entry_quote_fresh(feed, event, clock)):
                 # Preserve fresh ordered crossings even if a later rebound is
                 # already waiting on ingress. Keep the chosen price and clock paired.
                 latest = feed.quote_tick(symbol, event)
-            if latest is None or latest.receive_seq <= cutoff:
+            if (latest is None or latest.receive_seq <= cutoff
+                    or not self._entry_quote_fresh(feed, latest, clock)):
                 return None, None, False
             price = self._locked_quote_price(feed, latest, clock)
             return price, latest, False

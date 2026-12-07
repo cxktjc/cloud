@@ -1,4 +1,4 @@
-"""Ordinary entries use valid prices regardless of quote age."""
+"""Ordinary entries require fresh evidence while valuation retains cached prices."""
 from dataclasses import replace
 import time
 import unittest
@@ -46,34 +46,33 @@ class AdmissionFreshnessTests(unittest.TestCase):
         self.trade._io_signal = snapshot, status
         self.trade._execute_entries(snapshot, status, now=now, targets={}, final_exit_bar=False)
 
-    def test_old_low_quote_still_admits_and_valuation_stays_available(self):
+    def test_old_low_quote_is_valuation_only_and_fresh_book_does_not_revive_it(self):
         self.tick_ingress(1.009)
         self.drain_only()
         self.age_ingress(self.market)
         self.bid_ingress(1.03)  # Newer but outside the admission band.
         self.turn()
-        self.assertIn(self.symbol, self.trade.tracked)
+        self.assertNotIn(self.symbol, self.trade.tracked)
         self.assertEqual(self.market.prices()[self.symbol], 1.009)
-        self.assertEqual(self.market.admission_quote(self.symbol)['selected'], 1.009)
+        self.assertEqual(self.market.admission_quote(self.symbol)['selected'], 1.03)
 
-    def test_both_old_positive_prices_remain_eligible(self):
+    def test_old_positive_prices_do_not_start_entry_but_fresh_update_does(self):
         self.tick_ingress(1.009)
         self.bid_ingress(1.009)
         self.drain_only()
         self.age_ingress(self.market)
         self.age_ingress(self.market.book)
         self.turn()
-        self.assertIn(self.symbol, self.trade.tracked)
-        row = self.trade.tracked[self.symbol]
-        self.assertEqual(row['entry_qualified_by'], 'all')
-        new_bid = self.bid_ingress(1.009, 2)
-        self.assertEqual(self.market.events.qsize(), 1)  # unchanged price regained eligibility
+        self.assertNotIn(self.symbol, self.trade.tracked)
+        self.bid_ingress(1.0089, 2)
         self.market.decide(self.market.events.get_nowait(), self.trade.on_tick)
         self.market.events.task_done()
-        self.assertNotEqual(self.trade.tracked[self.symbol]['client_order_id'], row['client_order_id'])
-        self.assertGreater(new_bid.receive_seq, 0)
+        self.assertIn(self.symbol, self.trade.tracked)
+        row = self.trade.tracked[self.symbol]
+        self.assertEqual(row['entry_qualified_by'], 'depth')
+        self.assertGreater(self.market.book.latest_ingress[self.symbol].receive_seq, 0)
 
-    def test_rejection_watermark_not_age_controls_quote_eligibility(self):
+    def test_old_processed_and_ingress_quotes_are_not_entry_evidence(self):
         tick = self.tick_ingress(1.01)
         self.drain_only()
         self.market.reject_entry_quotes(self.symbol, {'tick': tick.receive_seq-1, 'bid0': 0})
@@ -84,10 +83,24 @@ class AdmissionFreshnessTests(unittest.TestCase):
                 received_ns=cache[self.symbol].received_ns-250_000_000)
 
         quote = self.market.entry_quote(self.symbol)
-        self.assertEqual(quote['tick'], 1.01)
-        self.assertEqual(quote['selected'], 1.01)
+        self.assertIsNone(quote['tick'])
+        self.assertIsNone(quote['selected'])
         _, _, entries = self.market.price_maps([self.symbol])
-        self.assertEqual(entries[self.symbol], 1.01)
+        self.assertNotIn(self.symbol, entries)
+        self.assertEqual(self.market.prices([self.symbol])[self.symbol], 1.01)
+
+    def test_stale_local_quote_cannot_be_revived_by_other_symbol_event_or_maintenance(self):
+        self.tick_ingress(1.009)
+        self.drain_only()
+        self.age_ingress(self.market)
+        processed = self.market.processed[self.symbol]
+        self.market.processed[self.symbol] = replace(
+            processed, received_ns=processed.received_ns-1_645_000_000,
+            received_epoch_ms=processed.received_epoch_ms-1645)
+        self.assertTrue(self.market.update('AUSDT', '1.04', self.stamp))
+        self.turn()
+        self.assertNotIn(self.symbol, self.trade.tracked)
+        self.assertEqual(self.market.prices([self.symbol])[self.symbol], 1.009)
 
     def test_rejected_unchanged_bid_gets_one_owner_wake_for_retry(self):
         self.tick_ingress(1.04)

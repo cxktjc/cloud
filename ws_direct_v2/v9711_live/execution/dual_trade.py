@@ -1379,6 +1379,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             return result
         started = time.perf_counter_ns()
         self._maintenance_mark, self._maintenance_segments = started, {}
+        self._maintenance_quotes_serviced = False
         try:
             return self._dual_step(now=now)
         finally:
