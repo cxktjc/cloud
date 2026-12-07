@@ -59,8 +59,10 @@ class QuoteQueue(queue.Queue):
         if not self._touch_plans:
             return False
         proof = getattr(item, 'touch', None) or self.touch_plan(
-            item.symbol, float(item.price), item.exchange_ms, now_ms)
-        return bool(proof and self.touch_plan(item.symbol, float(item.price),
+            item.symbol, item.price_value if item.price_value is not None else float(item.price),
+            item.exchange_ms, now_ms)
+        price = item.price_value if item.price_value is not None else float(item.price)
+        return bool(proof and self.touch_plan(item.symbol, price,
                                              item.exchange_ms, now_ms) == proof)
 
     def notify_owner(self):
@@ -155,7 +157,7 @@ class QuoteQueue(queue.Queue):
             return 0
         try:
             if price is None:
-                price = float(item.price)
+                price = item.price_value if item.price_value is not None else float(item.price)
             return (2 if price <= self._limits[item.symbol] else 1) if 0 < price <= threshold else 0
         except (ValueError, TypeError):
             return 0

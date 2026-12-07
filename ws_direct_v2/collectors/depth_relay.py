@@ -17,7 +17,8 @@ import uuid
 
 import websockets
 from . import depth_wire as wire
-from .ticker_ws import DEFAULT_SYMBOLS, BOOK_SUBSCRIBE_WS_BASE, chunks, load_symbols
+from .json_codec import loads as json_loads
+from .ticker_ws import DEFAULT_SYMBOLS, BOOK_SUBSCRIBE_WS_BASE, chunks, load_symbols, raw_receiver
 from .ws_diagnostics import ConnectionDiagnostics, ConnectLimiter, diagnosed_connection
 
 LOG = logging.getLogger('v9711.depth_relay.sender')
@@ -173,16 +174,17 @@ async def collect_group(symbols, publisher, group, stop, limiter, *, endpoint=BO
                 compression=None, max_queue=4096) as ws:
                 await asyncio.wait_for(ws.send(json.dumps(dict(method='SUBSCRIBE',
                     params=[s.lower()+'@depth5@100ms' for s in symbols], id=group))), 15.)
+                recv = raw_receiver(ws)
                 d.stage('SUBSCRIBE_SENT')
                 if startup_done is not None:
                     startup_done.set()
                 while not stop.is_set():
                     d.phase = 'RECEIVING'
-                    raw = await ws.recv()
+                    raw = await recv()
                     received_ns, received_us = time.monotonic_ns(), time.time_ns()//1000
                     d.wire(received_ns)
                     d.phase = 'PARSING'
-                    message = json.loads(raw)
+                    message = json_loads(raw)
                     if not isinstance(message, dict):
                         raise ValueError('depth5 response must be an object')
                     if 'code' in message or 'error' in message:

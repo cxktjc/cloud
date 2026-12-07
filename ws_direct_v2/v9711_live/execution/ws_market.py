@@ -49,6 +49,7 @@ class Tick:
     touch: tuple | None = None  # Original ordinary bar, fixed signal limit, exact plan key.
     observation_only: bool = False  # Historical event; must never replace current/valuation prices.
     source_age_ms: float | None = None  # Exchange/event clock age at application receive.
+    price_value: float | None = None  # Parsed once on ingress; price text remains exact authority.
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +122,8 @@ class QuoteHistory:
     def add(self, tick):
         limit = self.limits.get(tick.symbol)
         try:
-            if limit is None or abs(float(tick.price)/limit-1) > .06:
+            price = tick.price_value if tick.price_value is not None else float(tick.price)
+            if limit is None or abs(price/limit-1) > .06:
                 return
         except (TypeError, ValueError, OverflowError):
             return
@@ -162,6 +164,11 @@ class QuoteHistory:
 
 
 class DirectMarket:
+    # Marker used by the collector to skip checks already covered by update().
+    market_ingress = True
+    # update() records group receipt while holding the cache lock; the collector
+    # skips its redundant per-frame group_received() call on this path.
+    group_received_in_update = True
     def __init__(self, symbols, output: Path, *, group_size=100, queue_size=None, source='tick', dedupe_unchanged=False):
         self.source = source
         self.dedupe_unchanged = dedupe_unchanged
@@ -216,6 +223,7 @@ class DirectMarket:
         self._volume_bar = self._volume_bar_base = 0
         self._volume_bars = {}
         self.quote_history = QuoteHistory() if source == 'tick' else None
+        self._source_age_reference_ms = cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000
 
     def _wake(self):
         self.events.notify_owner()
@@ -296,18 +304,19 @@ class DirectMarket:
 
     def update(self, symbol, price, exchange_time_ms, *, valid=True, quantity=None,
                event_time_ms=None, trade_qty=None, ask=None, ask_quantity=None, relay_timing=None,
-               observation_only=False):
+               observation_only=False, numeric_price=None):
         received_ns = self._last_wire_ns or time.monotonic_ns()
         self._last_wire_ns = 0
         clock_ns = time.monotonic_ns()
         now = time.time()
         received_epoch_ms = now*1000-(clock_ns-received_ns)/1e6
         try:
-            value, stamp = float(price), int(exchange_time_ms)
+            value, stamp = (float(price) if numeric_price is None else numeric_price), int(exchange_time_ms)
         except (ValueError, TypeError, OverflowError):
             return False
-        touch = self.events.touch_plan(symbol, value, stamp, now*1000) if valid and math.isfinite(value) else None
-        if symbol not in self.group_for or not math.isfinite(value) or (valid and value <= 0):
+        value_finite = math.isfinite(value)
+        touch = self.events.touch_plan(symbol, value, stamp, now*1000) if valid and value_finite else None
+        if symbol not in self.group_for or not value_finite or (valid and value <= 0):
             return False
         if now-stamp/1000 < -5:
             self.record_quote_rejection(symbol, stamp, received_ns, 'future_timestamp',
@@ -333,7 +342,8 @@ class DirectMarket:
                     observation_only = True
                 if observation_only and touch is None:
                     return False
-                source_age_ms = received_epoch_ms-min(stamp, int(event_time_ms or stamp))
+                event_stamp = int(event_time_ms or stamp)
+                source_age_ms = received_epoch_ms-min(stamp, event_stamp)
                 if relay_timing is None:
                     # This is the exchange/source age when the frame reached
                     # the application. Do not add time later spent in this
@@ -342,8 +352,7 @@ class DirectMarket:
                     source_age_ms = max(0., source_age_ms)
                 # Keep a threshold counter for diagnosis only. It never decides
                 # whether a finite, ordered, positive quote enters the cache.
-                source_age_reference_ms = cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000
-                source_age_observed = source_age_ms > source_age_reference_ms
+                source_age_observed = source_age_ms > self._source_age_reference_ms
                 if source_age_observed:
                     self.counts['source_age_observed'] += 1
                 if not self._volume_bar <= now < self._volume_bar+180:
@@ -353,19 +362,20 @@ class DirectMarket:
                     self._volume_bars = {k: v for k, v in self._volume_bars.items() if k >= bar-59*180}
                     self._volume_bar, self._volume_bar_base = bar, self.counts['received']
                 self.counts['received'] += 1
-                normalized_price = str(price)
+                normalized_price = price if isinstance(price, str) else str(price)
                 unchanged = (old is not None and old.generation == generation and old.valid == valid
-                             and float(old.price) == value)
+                             and (old.price_value if old.price_value is not None else float(old.price)) == value)
                 if (self.dedupe_unchanged and not self.overloaded and old and unchanged
                         and not retry_wake and group not in self._overflow_groups
                         and not observation_only and touch is None):
                     # Same bid refreshes receipt, source age, quantity and update sequence.
                     # Elapsed age is diagnostic; a new update can matter to admission.
                     tick = Tick(symbol, normalized_price, stamp, received_ns, group, generation, self.source, valid, quantity,
-                                received_epoch_ms, self.counts['received'], int(event_time_ms or stamp),
+                                received_epoch_ms, self.counts['received'], event_stamp,
                                 None if trade_qty is None else str(trade_qty),
                                 None if ask is None else str(ask),
-                                None if ask_quantity is None else str(ask_quantity), relay_timing, touch, False, source_age_ms)
+                                None if ask_quantity is None else str(ask_quantity), relay_timing, touch, False,
+                                source_age_ms, value)
                     self.latest_ingress[symbol] = tick
                     receipt_time = time.monotonic()
                     previous_receipt = self.receipts.get(group)
@@ -379,17 +389,16 @@ class DirectMarket:
                     self.counts['unchanged'] += 1
                     return True
                 tick = Tick(symbol, normalized_price, stamp, received_ns, group, generation, self.source, valid, quantity,
-                            received_epoch_ms, self.counts['received'], int(event_time_ms or stamp),
+                            received_epoch_ms, self.counts['received'], event_stamp,
                             None if trade_qty is None else str(trade_qty),
                             None if ask is None else str(ask),
-                            None if ask_quantity is None else str(ask_quantity), relay_timing, touch, observation_only, source_age_ms)
+                            None if ask_quantity is None else str(ask_quantity), relay_timing, touch, observation_only,
+                            source_age_ms, value)
                 if observation_only:
                     # Preserve the observed crossing without changing any live
                     # cache, receipt, generation, valuation or unchanged-price run.
                     self.counts['touch_observations'] = self.counts.get('touch_observations', 0)+1
                 else:
-                    unchanged = (old is not None and old.generation == generation and old.valid == valid
-                                 and float(old.price) == value)
                     if not unchanged:
                         self._price_run_start[symbol] = tick.receive_seq
                     self.latest_ingress[symbol] = tick
@@ -403,6 +412,7 @@ class DirectMarket:
                             return True
                         self._overflow_groups.discard(group)
                         old = None
+                        unchanged = False
                     receipt_time = time.monotonic()
                     previous_receipt = self.receipts.get(group)
                     if (group in self.errors or previous_receipt is None
@@ -481,7 +491,8 @@ class DirectMarket:
         latest = self.latest_ingress.get(symbol)
         if ((self.dedupe_unchanged or self.coalesce_equal_trades) and latest and tick
                 and latest.generation == tick.generation and latest.valid == tick.valid
-                and float(latest.price) == float(tick.price)
+                and (latest.price_value if latest.price_value is not None else float(latest.price))
+                    == (tick.price_value if tick.price_value is not None else float(tick.price))
                 and tick.receive_seq >= self._price_run_start.get(symbol, 0)):
             return latest
         return tick
@@ -513,7 +524,8 @@ class DirectMarket:
         now = time.time()
         with self._lock:
             items = self.processed.items() if symbols is None else ((s,self.processed.get(s)) for s in symbols)
-            return {symbol:float(tick.price) for symbol,tick in items if tick is not None
+            return {symbol:(tick.price_value if tick.price_value is not None else float(tick.price))
+                    for symbol,tick in items if tick is not None
                     if self.generation[tick.group] == tick.generation
                     and tick.exchange_ms/1000 <= now+5}
 
@@ -903,8 +915,8 @@ class DualMarket(DirectMarket):
                             or not self._entry_quote_fresh(feed,tick,clock)
                             or self._locked_quote_price(feed, tick, clock) is None):
                         continue
-                    if latest is None or (tick.received_ns, -float(tick.price)) > (
-                            latest.received_ns, -float(latest.price)):
+                    if latest is None or (tick.received_ns, -(tick.price_value if tick.price_value is not None else float(tick.price))) > (
+                            latest.received_ns, -(latest.price_value if latest.price_value is not None else float(latest.price))):
                         latest, selected_feed = tick, feed
             if latest is None:
                 return
@@ -955,15 +967,15 @@ class DualMarket(DirectMarket):
     def _update_book(self, feed, ids, symbol, bid, quantity, stamp, update_id, *, event_time_ms=None,
                      ask=None, ask_quantity=None, relay_timing=None, observation_only=False):
         # Keep exchange decimal text in the cache; float conversion is only
-        # for finite/positive validation and must not rewrite the source price.
+        # for finite/positive price validation and must not rewrite source data.
         bid_text = bid if isinstance(bid, str) else str(bid)
         quantity_text = quantity if isinstance(quantity, str) else str(quantity)
         try:
-            bid_value, quantity_value, update_id = float(bid_text), float(quantity_text), int(update_id)
+            bid_value, update_id = float(bid_text), int(update_id)
         except (ValueError, TypeError, OverflowError):
             return False
         if (symbol not in feed.group_for or update_id <= 0
-                or not math.isfinite(bid_value) or not math.isfinite(quantity_value)):
+                or not math.isfinite(bid_value)):
             return False
         group = feed.group_for[symbol]
         key = (feed.generation[group], update_id)
@@ -979,7 +991,7 @@ class DualMarket(DirectMarket):
         accepted = feed.update(symbol, bid_text, stamp, valid=valid,
                                     quantity=quantity_text, event_time_ms=event_time_ms or stamp,
                                     ask=ask, ask_quantity=ask_quantity, relay_timing=relay_timing,
-                                    observation_only=observation_only)
+                                    observation_only=observation_only, numeric_price=bid_value)
         if accepted:
             ids[symbol] = key
         return accepted
@@ -1018,7 +1030,7 @@ class DualMarket(DirectMarket):
                 or tick.exchange_ms/1000 > epoch+5 or tick.received_ns > nano):
             return None
         try:
-            price = float(tick.price)
+            price = tick.price_value if tick.price_value is not None else float(tick.price)
         except (TypeError, ValueError, OverflowError):
             return None
         return price if math.isfinite(price) and price > 0 else None
@@ -1247,7 +1259,8 @@ class DualMarket(DirectMarket):
     def touch_quote(self, symbol, event, *, clock=None):
         if event is None or event.symbol != symbol or not event.valid:
             return None
-        proof = event.touch or self.events.touch_plan(symbol,float(event.price),
+        event_price = event.price_value if event.price_value is not None else float(event.price)
+        proof = event.touch or self.events.touch_plan(symbol,event_price,
             event.exchange_ms,event.received_epoch_ms)
         if proof is None:
             return None
@@ -1256,7 +1269,7 @@ class DualMarket(DirectMarket):
             return None
         source = 'tick' if event.source == 'tick' else 'bid0'
         bar, limit, key = proof
-        price = float(event.price)
+        price = event_price
         evidence = dict(symbol=symbol, bar_ms=bar, limit=limit, plan_key=key,
                         price=price, exchange_ms=event.exchange_ms, received_epoch_ms=event.received_epoch_ms)
         return dict(tick=price if source == 'tick' else None, bid0=price if source == 'bid0' else None,

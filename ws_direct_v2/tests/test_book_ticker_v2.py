@@ -134,6 +134,12 @@ class DualMarketTests(unittest.TestCase):
         self.assertEqual(rows[-1]['bid'], '1.02')
         self.assertEqual(rows[-1]['bid_quantity'], '0')
 
+    def test_invalid_display_quantity_does_not_hide_a_valid_positive_bid(self):
+        stamp = int(time.time()*1000)
+        self.assertTrue(self.market.update_book('XUSDT', '1.01', 'NaN', stamp, 1))
+        self.drain()
+        self.assertEqual(self.market.entry_quote('XUSDT')['bid0'], 1.01)
+        self.assertEqual(self.market.book.latest_ingress['XUSDT'].quantity, 'NaN')
     def test_book_reconnect_rejects_queued_old_generation(self):
         self.quote()
         self.market.update_book('XUSDT', '0.9', '2', int(time.time()*1000), 2)

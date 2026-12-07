@@ -19,6 +19,8 @@ import random
 import signal
 import tempfile
 import time
+import inspect
+from functools import partial
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ import websockets
 from websockets.exceptions import ConnectionClosed
 
 from . import binance_network
+from .json_codec import loads as json_loads
 from .ws_diagnostics import ConnectionDiagnostics, diagnosed_connection, RECEIVE_SLICE_SECONDS
 from v9711_live import config as live_cfg
 
@@ -216,6 +219,16 @@ class SnapshotState:
         return status == "ok"
 
 
+def raw_receiver(socket):
+    """Bind bytes-mode recv once per connection, off the frame loop."""
+    recv = socket.recv
+    try:
+        supports_decode = 'decode' in inspect.signature(recv).parameters
+    except (TypeError, ValueError):
+        supports_decode = True
+    return partial(recv, decode=False) if supports_decode else recv
+
+
 async def consume_group(
     group: list[str], state: SnapshotState, *, base: str, ping_interval: float,
     ping_timeout: float, read_timeout: float | None, reconnect_before: float | None,
@@ -250,6 +263,7 @@ async def consume_group(
                 LOG.info("market group=%s handshake complete; waiting for first valid %s endpoint=%s proxy=disabled/direct",
                          group_index, stream_kind, selected_base)
                 connected_at = time.monotonic()
+                recv = raw_receiver(socket)
                 last_data_at = connected_at
                 if subscribe:
                     await asyncio.wait_for(socket.send(json.dumps(dict(method='SUBSCRIBE',
@@ -263,17 +277,24 @@ async def consume_group(
                 valid_count = 0
                 raw_count = 0
                 rejected = {}
+                check_future_timestamp = getattr(state, 'market_ingress', None) is not True
                 def reject(reason):
                     rejected[reason] = rejected.get(reason, 0) + 1
                 slice_clock = time.perf_counter
                 yield_deadline = slice_clock()+RECEIVE_SLICE_SECONDS
+                mark_group_receipt = getattr(state, 'group_received_in_update', False) is not True
+                track_silence = read_timeout is not None
                 while not stop.is_set():
+                    # update() records the receipt on the trade market path.
+                    # The time budget remains checked on every frame so a costly
+                    # callback yields promptly; the 64-frame cap remains a hard
+                    # bound for cheap bursts.
                     if raw_count and (raw_count % 64 == 0 or slice_clock() >= yield_deadline):
                         await asyncio.sleep(0)
                         if stop.is_set():
                             break
                         yield_deadline = slice_clock()+RECEIVE_SLICE_SECONDS
-                    now_mono = time.monotonic()
+                    now_mono = time.monotonic() if reconnect_before is not None or read_timeout is not None else None
                     if reconnect_before is not None and now_mono - connected_at >= reconnect_before:
                         diagnostic.stage('SCHEDULED_RECONNECT')
                         state.group_failed(group_index, "scheduled reconnect")
@@ -282,7 +303,7 @@ async def consume_group(
                         # Trade: a quiet market is not a transport failure. The feed
                         # checks quote age separately; shutdown cancels this task.
                         diagnostic.phase = 'RECEIVING'
-                        raw = await socket.recv()
+                        raw = await recv()
                     else:
                         deadline = (last_data_at + min(read_timeout, MAX_SILENCE_SECONDS)
                                     if received else connected_at + FIRST_DATA_TIMEOUT)
@@ -295,9 +316,9 @@ async def consume_group(
                                 # Python 3.11+: avoid creating a separate Task for
                                 # every frame on high-rate bookTicker connections.
                                 async with asyncio.timeout(remaining):
-                                    raw = await socket.recv()
+                                    raw = await recv()
                             else:
-                                raw = await asyncio.wait_for(socket.recv(), timeout=remaining)
+                                raw = await asyncio.wait_for(recv(), timeout=remaining)
                         except asyncio.TimeoutError as exc:
                             raise TimeoutError(
                                 f"no valid {stream_kind}; endpoint={selected_base} received_messages={raw_count} "
@@ -306,7 +327,7 @@ async def consume_group(
                     raw_count += 1
                     diagnostic.wire(wire_ns)
                     diagnostic.phase = 'PARSING'
-                    message = json.loads(raw)
+                    message = json_loads(raw)
                     if not isinstance(message, dict):
                         raise ValueError("expected JSON object from combined stream")
                     data = message.get("data", message)
@@ -326,7 +347,9 @@ async def consume_group(
                                         stream_kind, group_index, list(message)[:8])
                         reject('unexpected_event')
                         continue
-                    symbol = str(data.get("s", "")).upper()
+                    symbol = data.get("s", "")
+                    if symbol not in allowed and isinstance(symbol, str):
+                        symbol = symbol.upper()
                     if data.get('st', 1) != 1:
                         reject('non_um_symbol_type')
                         continue
@@ -342,7 +365,7 @@ async def consume_group(
                         continue
                     if diagnostic.ingress_clocks:
                         diagnostic.quote_clock(symbol,event_stamp,stamp,wire_ns)
-                    if time.time() - stamp / 1000 < -5:
+                    if check_future_timestamp and time.time() - stamp / 1000 < -5:
                         reject('future_timestamp')
                         continue
                     if hasattr(state, '_last_wire_ns'):
@@ -361,17 +384,23 @@ async def consume_group(
                         diagnostic.overloads += 1
                         if diagnostic.overloads == 1:
                             diagnostic.stage('LOCAL_OVERLOAD', error=str(exc))
-                        last_data_at = time.monotonic()
+                        if track_silence:
+                            last_data_at = time.monotonic()
                         continue
                     if not accepted:
                         reject('invalid_or_duplicate_quote')
                         continue
-                    state.group_received(group_index)
-                    last_data_at = time.monotonic()
+                    if mark_group_receipt:
+                        state.group_received(group_index)
+                    if track_silence:
+                        last_data_at = time.monotonic()
                     valid_count += 1
                     diagnostic.valid(wire_ns)
                     if not received:
                         received = True
+                        # Keep first-data readiness timing without paying a
+                        # monotonic clock read for every trade frame.
+                        last_data_at = time.monotonic()
                         LOG.info("market stream=%s group=%s DATA READY endpoint=%s first_symbol=%s latency=%.3fs",
                                  stream_kind, group_index, selected_base, symbol, last_data_at - started)
         except asyncio.CancelledError:

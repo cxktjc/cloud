@@ -1,14 +1,16 @@
 """Small authenticated depth5 relay protocol; no trading or account imports."""
 from __future__ import annotations
 import asyncio
+import binascii
 import hashlib
 import hmac
 import ipaddress
-import json
 import math
 import os
 from pathlib import Path
 import socket
+
+from . import json_codec
 
 VERSION = 1
 PORT = 18765
@@ -16,7 +18,7 @@ LIMIT = 16384
 
 
 def encode(row):
-    return json.dumps(row, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+    return json_codec.dumps(row)
 
 
 def fingerprint(groups):
@@ -83,7 +85,7 @@ async def read_control(reader):
     raw = await asyncio.wait_for(reader.readline(), 5.)
     if not raw or len(raw) > LIMIT:
         raise ValueError('missing/oversized relay handshake')
-    row = json.loads(raw)
+    row = json_codec.loads(raw)
     if not isinstance(row, dict):
         raise ValueError('relay handshake must be an object')
     return row
@@ -105,9 +107,16 @@ def unframe(raw, key):
     if not raw or len(raw) > LIMIT or not raw.endswith(b'\n'):
         raise ValueError('missing/oversized relay frame')
     body, sep, signature = raw[:-1].rpartition(b'\t')
-    if not sep or not hmac.compare_digest(hmac.digest(key, body, 'sha256').hex().encode(), signature):
+    if not sep:
+        raise ValueError('missing relay frame signature')
+    try:
+        supplied = binascii.unhexlify(signature)
+    except (binascii.Error, ValueError):
+        raise ValueError('invalid relay frame signature') from None
+    if (len(supplied) != 32 or signature != signature.lower()
+            or not hmac.compare_digest(hmac.digest(key, body, 'sha256'), supplied)):
         raise ValueError('relay frame authentication failed')
-    row = json.loads(body)
+    row = json_codec.loads(body)
     if not isinstance(row, dict):
         raise ValueError('relay frame must be an object')
     return row
