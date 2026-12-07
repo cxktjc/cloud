@@ -620,9 +620,9 @@ class TradeTerminalView:
                 '-' * 116,
                 '本次启动漏开统计（重启清零；时间UTC）:',
                 f'  启动={iso(session["started_at_epoch"] * 1000)}  '
-                f'signal累计开仓={session["signal_entries"]}  '
-                f'trade已开仓（有成交）={session["trade_filled_entries"]}  '
-                f'未见trade成交={session["unfilled_entries"]}',
+                f'Signal模型目标={session.get("signal_model_entries", session["signal_entries"])}  '
+                f'Trade实际成交={session["trade_filled_entries"]}  '
+                f'目标未见Trade成交={session.get("signal_targets_without_trade_fill", session["unfilled_entries"])}',
                 f'  未成交分项: signal仍持仓={session["active_unfilled_entries"]}  '
                 f'signal已结束/撤回={session["ended_unfilled_entries"]}',
             ]

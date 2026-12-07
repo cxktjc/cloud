@@ -395,10 +395,15 @@ class SessionEntryStats:
         timing_revision = self.timings.diagnostic_revision(details)
         self._cache = {
             'started_at_epoch': self.started_at,
-            'scope': 'signal_entry_confirmation_after_trade_start; exact_owned_positive_fill',
+            'scope': 'signal_model_entry_targets_after_trade_start; exact_owned_positive_trade_fill',
+            # Signal rows are model targets/positions; they are not exchange
+            # fills. Keep the old key for readers, but publish explicit names
+            # so the panel cannot imply Signal executed an order.
             'signal_entries': self._signal_entries,
+            'signal_model_entries': self._signal_entries,
             'trade_filled_entries': self._trade_filled_entries,
             'unfilled_entries': self._unfilled_entries,
+            'signal_targets_without_trade_fill': self._unfilled_entries,
             'active_unfilled_entries': active,
             'ended_unfilled_entries': self._unfilled_entries - active,
             'recent_unfilled_entries': [self._detail(entry) for entry in details],
