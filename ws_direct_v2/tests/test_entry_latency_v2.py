@@ -120,6 +120,14 @@ class EntryLatencyTests(unittest.TestCase):
         self.assertEqual(self.timing.summary()['p95_ms'], 105)
         self.assertEqual(self.timing.summary()['within_10ms'], 0)
 
+    def test_queue_and_post_dequeue_work_are_distinct_stages(self):
+        self.timing.register('THEUSDT', 'first', dict(order_bar_open_ms=self.bar,
+            _entry_timing_context=dict(_received_ns=self.nano, _event_received_ns=self.nano,
+                _dequeued_ns=self.nano+120_000_000, _decision_ns=self.nano+127_000_000)))
+        timing=self.timing.order('first')
+        self.assertEqual(timing['latencies_ms']['queue_wait'],120.)
+        self.assertEqual(timing['latencies_ms']['dequeued_to_decision'],7.)
+
     def test_stats_cache_updates_after_worker_stage_without_new_signal(self):
         self.register()
         self.timing.mark('first', 'registered')

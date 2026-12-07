@@ -117,13 +117,19 @@ def entry_timing_lines(timing):
             f'来源={timing.get("quote_source", "未记录")} '
             f'通道={timing.get("transport", "未记录")} '
             f'行情时间={iso_ms(timing.get("exchange_time_ms"))}')
-    labels = (('quote_to_decision', '收行情→判断'), ('decision_to_registered', '判断→登记'),
+    labels = (('queue_wait', '入队→出队'), ('dequeued_to_callbacks_done', '出队→回执处理完'),
+              ('callbacks_done_to_signal_loaded', '回执→Signal刷新'),
+              ('signal_loaded_to_decision', 'Signal刷新→准入判断'),
+              ('decision_to_registered', '判断→登记'),
               ('registered_to_worker', '登记→线程'), ('worker_to_durable', '等待落盘'),
               ('durable_to_send', '落盘后→发送'), ('worker_to_send', '线程→发送'),
               ('send_to_response', '发送→回包'), ('response_to_owner', '回包→主线程确认'))
     delays = timing.get('latencies_ms') or {}
     if 'write_started_to_persisted' in delays:
-        labels = (('quote_to_decision', '收行情→判断'), ('decision_to_registered', '判断→登记'),
+        labels = (('queue_wait', '入队→出队'), ('dequeued_to_callbacks_done', '出队→回执处理完'),
+                  ('callbacks_done_to_signal_loaded', '回执→Signal刷新'),
+                  ('signal_loaded_to_decision', 'Signal刷新→准入判断'),
+                  ('decision_to_registered', '判断→登记'),
                   ('registered_to_write_started', '登记→开始保存'), ('write_started_to_persisted', '保存'),
                   ('persisted_to_durable', '保存后→线程'), ('durable_to_send', '线程→发送'),
                   ('send_to_response', '发送→回包'), ('response_to_owner', '回包→主线程确认'))
@@ -620,7 +626,7 @@ class TradeTerminalView:
                 '-' * 116,
                 '本次启动漏开统计（重启清零；时间UTC）:',
                 f'  启动={iso(session["started_at_epoch"] * 1000)}  '
-                f'Signal模型目标={session.get("signal_model_entries", session["signal_entries"])}  '
+                f'Signal模型开仓={session.get("signal_model_entries", session["signal_entries"])}  '
                 f'Trade实际成交={session["trade_filled_entries"]}  '
                 f'目标未见Trade成交={session.get("signal_targets_without_trade_fill", session["unfilled_entries"])}',
                 f'  未成交分项: signal仍持仓={session["active_unfilled_entries"]}  '

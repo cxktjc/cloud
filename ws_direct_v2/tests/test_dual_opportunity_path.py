@@ -1,6 +1,7 @@
 """Distinguish queue loss, admission refusal and final ingress rebound rejection."""
 from copy import deepcopy
 import json
+import time
 import unittest
 from unittest.mock import patch
 
@@ -35,6 +36,24 @@ class DualOpportunityPathTests(unittest.TestCase):
             self.assertEqual(self.attempts(leg)['latest']['status'],'NEW')
         stages = self.trade._dual_opportunity_snapshot(self.h.case.now)[self.h.case.bar]
         self.assertEqual((stages['owner_events'], stages['registered']), (1, 2))
+
+    def test_entry_is_reserved_before_position_maintenance_and_queue_wait_is_real(self):
+        self.market.update('N0USDT','1.017',int(self.h.case.now*1000))
+        tick = self.market.events.get_nowait()
+        self.addCleanup(self.market.events.task_done)
+        time.sleep(.02)
+        observed = []
+        def check_exits(*args):
+            observed.append(len(self.h.batches))
+        with patch.object(self.trade,'_check_exits',side_effect=check_exits):
+            self.market.decide(tick,self.trade.on_tick)
+        self.assertEqual(observed,[1])
+        latency = self.attempts('NEW')['latest']['latencies_ms']
+        self.assertGreaterEqual(latency['queue_wait'],10.)
+        self.assertIn('dequeued_to_callbacks_done',latency)
+        self.assertIn('callbacks_done_to_signal_loaded',latency)
+        self.assertLess(latency['dequeued_to_decision'],10.)
+        self.assertIn('decision_to_registered',latency)
 
     def test_far_screening_preserves_crossing_but_rebound_can_fail_final_send_check(self):
         stamp = int(self.h.case.now*1000)

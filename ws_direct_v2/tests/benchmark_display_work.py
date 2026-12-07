@@ -4,9 +4,11 @@ No live network/account/order calls. Fixed valid bar and simulated exact ACKs;
 quote monotonic clocks, producer/owner threads and output writers are real.
 """
 import argparse
+import ctypes
 import gc
 import json
 import logging
+import os
 from pathlib import Path
 import queue
 import statistics
@@ -17,11 +19,36 @@ from unittest.mock import patch
 
 from tests import benchmark_dual_hotpath as hot
 from tests.benchmark_ws_diagnostics import baseline_module
+from v9711_live import config as cfg
 from v9711_live.execution import dual_trade, ws_market, stream, session_entries, runner
 from v9711_live.execution.background_terminal import BackgroundTerminal
 from v9711_live.execution.feedback_writer import FeedbackWriter
 from v9711_live.execution.terminal import TradeTerminalView
 from v9711_live.execution.entry_timing import EntryTimings
+
+
+def current_rss_bytes():
+    if os.name == 'nt':
+        from ctypes import wintypes
+        class ProcessMemoryCounters(ctypes.Structure):
+            _fields_ = [('cb', wintypes.DWORD), ('PageFaultCount', wintypes.DWORD),
+                ('PeakWorkingSetSize', ctypes.c_size_t), ('WorkingSetSize', ctypes.c_size_t),
+                ('QuotaPeakPagedPoolUsage', ctypes.c_size_t), ('QuotaPagedPoolUsage', ctypes.c_size_t),
+                ('QuotaPeakNonPagedPoolUsage', ctypes.c_size_t), ('QuotaNonPagedPoolUsage', ctypes.c_size_t),
+                ('PagefileUsage', ctypes.c_size_t), ('PeakPagefileUsage', ctypes.c_size_t)]
+        counters = ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        get_info = ctypes.WinDLL('psapi', use_last_error=True).GetProcessMemoryInfo
+        get_info.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCounters), wintypes.DWORD)
+        get_info.restype = wintypes.BOOL
+        process = ctypes.windll.kernel32.GetCurrentProcess()
+        ok = get_info(process, ctypes.byref(counters), counters.cb)
+        return int(counters.WorkingSetSize) if ok else None
+    if os.path.exists('/proc/self/statm'):
+        with open('/proc/self/statm', encoding='ascii') as statm:
+            resident_pages = int(statm.read().split()[1])
+        return resident_pages * os.sysconf('SC_PAGE_SIZE')
+    return None
 
 
 def memory_case(market_module, timing_class, compact):
@@ -52,8 +79,11 @@ def memory_case(market_module, timing_class, compact):
         tracemalloc.stop()
 
 
-def run_case(case, market, *, seconds, rate, label, mirror=False):
+def run_case(case, market, *, seconds, rate, label, mirror=False, trace_tail=0.):
     trade, stats = case.trade, case.trade.session_entries
+    # The fixture uses Mocks for assertions; avoid retaining per-loop call history.
+    trade._stream_health = lambda: dict(fresh=True, age_seconds=0)
+    trade.client.query_exact_order = lambda ledger, **kw: (None, False)
     stats.started_at = case.case.bar/1000-181
     targets=[dict(symbol=f'OLD{i}USDT',quantity=1.,entry_bar_open_ms=case.case.bar-180000,
         entry_available_ms=case.case.bar) for i in range(12)]
@@ -82,8 +112,25 @@ def run_case(case, market, *, seconds, rate, label, mirror=False):
     # Production equal-price trade wake policy; all price transitions remain.
     market.coalesce_equal_trades=True
     stop,errors=threading.Event(),[]
-    samples,windows,mirror_samples=[],[],[]
+    samples,windows,mirror_samples,memory_samples=[],[],[],[]
+    trace_start=None
+    trace_before=None
+    trace_diff=[]
     start=time.perf_counter()
+    def memory_sample(elapsed):
+        memory_samples.append(dict(
+            through_seconds=round(elapsed,1),
+            rss_bytes=current_rss_bytes(),
+            quote_queue=market.events.qsize(),
+            signal_entries=len(stats._entries),
+            retired_entries=len(stats._retired),
+            unfilled_details=len(stats._unfilled_recent),
+            archived_details=len(stats._archived_unfilled),
+            timing_rows=len(stats.timings._rows),
+            timing_skips=len(stats.timings._skips),
+            tracked_orders=len(trade.tracked),
+            positions=len(trade.positions),
+            order_queries=len(trade.client._order_queries)))
     def producer():
         count=0
         try:
@@ -125,7 +172,7 @@ def run_case(case, market, *, seconds, rate, label, mirror=False):
         if mirror_thread is not None:
             mirror_thread.start()
         thread.start()
-        maintenance,feedback,report=start,start,start+min(30.,seconds)
+        maintenance,feedback,report,memory_at=start,start,start+min(30.,seconds),start
         try:
             while not stop.is_set() or not market.events.empty():
                 now=time.perf_counter()
@@ -158,7 +205,21 @@ def run_case(case, market, *, seconds, rate, label, mirror=False):
                     print(json.dumps(row),flush=True)
                     samples=[]
                     report=now+min(30.,seconds)
+                if now>=memory_at:
+                    memory_sample(now-start)
+                    memory_at=now+10.
+                if trace_tail > 0 and trace_start is None and now-start >= seconds-trace_tail:
+                    gc.collect()
+                    tracemalloc.start()
+                    trace_before=tracemalloc.take_snapshot()
+                    trace_start=now
             counts={key:sum(feed.counts.get(key,0) for feed in market.quote_feeds)-previous[key] for key in previous}
+            if not memory_samples or memory_samples[-1]['through_seconds'] < time.perf_counter()-start-1.:
+                memory_sample(time.perf_counter()-start)
+            if trace_before is not None:
+                gc.collect()
+                trace_diff=[str(row) for row in tracemalloc.take_snapshot().compare_to(trace_before,'lineno')[:15]]
+                tracemalloc.stop()
             if samples:
                 values=sorted(samples)
                 row=dict(version=label,through_seconds=round(time.perf_counter()-start,1),
@@ -169,7 +230,8 @@ def run_case(case, market, *, seconds, rate, label, mirror=False):
                 print(json.dumps(row),flush=True)
             assert not errors,errors
             assert len(trade.tracked)==16 and len(case.batches)==8
-            return dict(windows=windows,counters=counts,queue_peak=market.events.peak,
+            return dict(windows=windows,memory_samples=memory_samples,trace_tail_seconds=trace_tail,
+                trace_retained_diff=trace_diff,counters=counts,queue_peak=market.events.peak,
                 final_queue=market.events.qsize(),latency_cache_entries=len(stats.timings._rows),
                 skips_retained=len(stats.timings._skips),
                 mirror_writes=len(mirror_samples),
@@ -190,10 +252,11 @@ def main():
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--memory',action='store_true',help='measure retained pre-order evidence instead of sustained traffic')
     parser.add_argument('--mirror',action='store_true',help='also run the production mirror writer at its configured interval')
+    parser.add_argument('--trace-tail',type=float,default=0.,help='trace retained Python allocations only for the final N seconds')
     parser.add_argument('--versions',nargs='+',choices=('before','after'),default=['before','after'])
     args=parser.parse_args()
-    if not 1<=args.seconds<=600 or args.rate<1:
-        parser.error('seconds 1..600 and positive rate required')
+    if not 1<=args.seconds<=600 or args.rate<1 or args.trace_tail<0 or args.trace_tail>args.seconds:
+        parser.error('seconds 1..600, positive rate, and trace-tail between zero and seconds required')
     old_timing=baseline_module('v9711_live.execution._old_display_timing','v9711_live/execution/entry_timing.py',args.baseline)
     with patch.object(session_entries,'EntryTimings',old_timing.EntryTimings):
         old_stats=baseline_module('v9711_live.execution._old_display_stats','v9711_live/execution/session_entries.py',args.baseline)
@@ -220,7 +283,8 @@ def main():
             continue
         gc.collect()
         def capture(case,market,*unused):
-            return run_case(case,market,seconds=args.seconds,rate=args.rate,label=label,mirror=args.mirror)
+            return run_case(case,market,seconds=args.seconds,rate=args.rate,label=label,
+                mirror=args.mirror,trace_tail=args.trace_tail)
         with patch.object(hot,'feedback_case',capture),patch.object(runner,'SessionEntryStats',stats_class):
             result=hot.owner_case(trade_class,market_class,1,'feedback')
         results.append(dict(version=label,**result))

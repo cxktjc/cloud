@@ -772,6 +772,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         if bar_ms <= 0 or bar_ms == self._dual_cleanup_bar_ms:
             return
         self._dual_cleanup_bar_ms = int(bar_ms)
+        self.session_entries.prune_before_bar(bar_ms)
         active_cids = set(self.tracked) | set(self.positions)
         active_cids.update(str(p.get('close_client_order_id')) for p in self.positions.values()
                            if p.get('close_client_order_id'))
@@ -1095,13 +1096,23 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 context = dict(quote.get('timing') or {})
                 if source_clocks is None:
                     source_clocks = self.market.quote_diagnostics(symbol)
-                context.update(decision_epoch_ms=now*1000, _decision_ns=time.monotonic_ns(),
-                    dequeued_epoch_ms=now*1000, _dequeued_ns=time.monotonic_ns(),
+                decision_ns = time.monotonic_ns()
+                decision_epoch_ms = time.time()*1000
+                stage_context = getattr(self, '_event_stage_timing_context', None) or {}
+                decision_ns = stage_context.get('_decision_ns', decision_ns)
+                decision_epoch_ms = stage_context.get('decision_epoch_ms', decision_epoch_ms)
+                context.update(decision_epoch_ms=decision_epoch_ms, _decision_ns=decision_ns,
                     admission_price=price,source_clocks_at_registration=source_clocks,
                     evaluation_source='ws_event' if tick is not None else 'rotation_maintenance')
                 context['quote_history_start_ns'] = time.monotonic_ns()-self.market.quote_history.window_ns
                 if tick is not None:
+                    feed = self.market.feed_for(tick.source)
+                    dequeued = getattr(feed, '_dequeued_context', None)
+                    dequeued_ns, dequeued_ms = ((dequeued[1], dequeued[2])
+                        if dequeued and dequeued[0] is tick else (decision_ns, decision_epoch_ms))
+                    context.update(getattr(self, '_event_stage_timing_context', {}) or {})
                     context.update(event_received_epoch_ms=tick.received_epoch_ms, _event_received_ns=tick.received_ns,
+                        dequeued_epoch_ms=dequeued_ms, _dequeued_ns=dequeued_ns,
                         trigger_source=tick.source, trigger_symbol=symbol,
                         trigger_price=float(tick.price), trigger_exchange_time_ms=tick.exchange_ms,
                         trigger_event_time_ms=tick.event_ms)
@@ -1299,11 +1310,34 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             now = time.time()
             with self.ledger.batch_saves():
                 completed = self._drain_network()
+                callbacks_done_ns = time.monotonic_ns()
+                callbacks_done_ms = time.time()*1000
+                self._event_stage_timing_context = dict(
+                    callbacks_done_epoch_ms=callbacks_done_ms, _callbacks_done_ns=callbacks_done_ns)
                 self._quote_checkpoint('network_callbacks')
                 previous_signal = self._io_signal
                 previous_revision = self._dual_last_signal_revision
                 self._load_dual_signal(now)
+                self._event_stage_timing_context.update(
+                    signal_loaded_epoch_ms=time.time()*1000, _signal_loaded_ns=time.monotonic_ns())
                 self._quote_checkpoint('signal_queue_policy')
+                decision_ns = time.monotonic_ns()
+                decision_epoch_ms = time.time()*1000
+                self._event_stage_timing_context.update(
+                    decision_epoch_ms=decision_epoch_ms, _decision_ns=decision_ns)
+                # Reserve a qualifying current-symbol entry before per-position
+                # marks, exit checks, and capacity retries.
+                candidates = tuple(self._dual_templates.get(tick.symbol, {}).values())
+                if tick.valid and candidates:
+                    self._count_dual_opportunity(candidates[0], 'owner_events')
+                self._dual_admission_blocked_this_turn = False
+                admitted = bool(tick.valid and self._admit_symbol(tick.symbol, tick, now))
+                if admitted:
+                    for candidate in candidates:
+                        self._count_dual_opportunity(candidate, 'registered')
+                elif tick.valid and candidates and not self._dual_admission_blocked_this_turn:
+                    self._count_dual_opportunity(candidates[0], 'blocked:owner_no_registration_reason')
+                self._quote_checkpoint('entry_admission')
                 symbols = {p['symbol'] for p in self.positions.values()}
                 if symbols and len(symbols) <= 16:
                     view = self.market.position_price_views(symbols)
@@ -1318,7 +1352,6 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                     self._enforce_position_cap()
                     prices = self._risk_prices()
                 self._check_exits(prices, now)
-                self._retry_dual_capacity_waiters(now)
                 self._quote_checkpoint('risk_exits')
                 pending = self.ledger.state.get('dual_pending_rotation')
                 if pending and (completed or tick.symbol in symbols
@@ -1330,22 +1363,12 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                     # challenger. Exact callbacks, relevant quotes and the
                     # maintenance/expiry timer still retry it independently.
                     self._continue_dual_rotation(now)
-                # Original current-bar touches survive later rebounds and a
-                # transient local gate. Exact CID/outcome checks prevent a
-                # second physical order when one is already accepted/unknown.
-                candidates = tuple(self._dual_templates.get(tick.symbol, {}).values())
-                if tick.valid and candidates:
-                    self._count_dual_opportunity(candidates[0], 'owner_events')
-                self._dual_admission_blocked_this_turn = False
-                admitted = bool(tick.valid and self._admit_symbol(tick.symbol, tick, now))
-                if admitted:
-                    for candidate in candidates:
-                        self._count_dual_opportunity(candidate, 'registered')
-                elif tick.valid and candidates and not self._dual_admission_blocked_this_turn:
-                    self._count_dual_opportunity(candidates[0], 'blocked:owner_no_registration_reason')
+                self._retry_dual_capacity_waiters(now)
+                self._quote_checkpoint('post_admission')
                 return admitted
         finally:
-            self._quote_checkpoint('entry_admission')
+            self._event_stage_timing_context = None
+            self._quote_checkpoint('complete')
             self._owner_work.finish('quote',started,self._quote_segments)
 
     def step(self, *, now=None):
@@ -1373,9 +1396,9 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             self._maintenance_checkpoint('callbacks_account_metadata')
             payload, status = self._load_dual_signal(now)
             cleanup_bar = int(payload.get('bar_open_ms') or (int(now * 1000) // cfg.BAR_MS) * cfg.BAR_MS)
-            self._prune_dual_process_state(bar_ms=cleanup_bar, now=now)
             self.session_entries.observe_signal(payload,status=status,now=now)
-            self.session_entries.prune_before_bar(cleanup_bar)
+            # Archive old entry evidence before diagnostic timing rows are pruned.
+            self._prune_dual_process_state(bar_ms=cleanup_bar, now=now)
             self.session_entries.observe_owned_state(self.positions,self.tracked)
             self._maintenance_checkpoint('signal_session')
             self._reconcile_dual(now)

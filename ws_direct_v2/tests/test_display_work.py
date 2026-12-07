@@ -162,6 +162,108 @@ class DisplayTimingTests(unittest.TestCase):
         rows=stats.snapshot(max_rows=1)['recent_unfilled_entries']
         self.assertEqual(rows[0]['entry_bar_open_ms'],540000)
 
+    def test_signal_recent_trade_is_counted_once_and_miss_survives_bar_pruning(self):
+        stats=SessionEntryStats(started_at=0.)
+        entry=dict(symbol='XUSDT',position_id='session:XUSDT:180000:NEW',quantity=1.,
+                   entry_bar_open_ms=180000,entry_available_ms=360000,strategy_leg='NEW')
+        stats.observe_signal(dict(signal_ready=True,signal_session_id='session',portfolio={},
+            target_positions=[entry]),status='valid',now=361.)
+        closed=dict(entry,exit_available_ms=540000)
+        snapshot=dict(signal_ready=True,signal_session_id='session',
+            portfolio={'recent_trades':[closed]},target_positions=[])
+        stats.observe_signal(snapshot,status='valid',now=541.)
+        stats.prune_before_bar(360000)
+        for _ in range(5):
+            stats.observe_signal(snapshot,status='valid',now=541.)
+        result=stats.snapshot()
+        self.assertEqual((result['signal_entries'],result['unfilled_entries']),(1,1))
+        self.assertEqual(len(result['recent_unfilled_entries']),1)
+        self.assertEqual(result['recent_unfilled_entries'][0]['position_id'],entry['position_id'])
+        self.assertEqual(len(stats._entries),0)
+        self.assertEqual(result['retained_unfilled_diagnostics'],1)
+        stats.observe_fill('XUSDT',dict(position_id=entry['position_id'],entry_bar_open_ms=180000,
+            strategy_leg='NEW',client_order_id='late-fill'),quantity=1.)
+        result=stats.snapshot()
+        self.assertEqual((result['signal_entries'],result['trade_filled_entries'],result['unfilled_entries']),
+                         (1,1,0))
+        self.assertEqual(result['recent_unfilled_entries'],[])
+
+    def test_session_entry_pruning_uses_expired_inactive_index(self):
+        stats=SessionEntryStats(started_at=0.)
+        entries=[dict(symbol=f'X{i}USDT',position_id=f'entry-{i}',quantity=1.,
+            entry_bar_open_ms=180000+i*180000,entry_available_ms=360000+i*180000)
+            for i in range(3)]
+        for entry in entries:
+            stats.observe_signal(dict(signal_ready=True,signal_session_id='session',portfolio={},
+                target_positions=[entry]),status='valid',now=entry['entry_available_ms']/1000+1)
+            stats.observe_signal(dict(signal_ready=True,signal_session_id='session',portfolio={},
+                target_positions=[]),status='valid',now=entry['entry_available_ms']/1000+2)
+        original=stats._entries
+
+        class CountingEntries(type(original)):
+            iterations=0
+            def items(self):
+                self.iterations+=1
+                return super().items()
+
+        tracked=CountingEntries(original)
+        stats._entries=tracked
+        self.assertEqual(stats.prune_before_bar(540000),2)
+        self.assertEqual(tracked.iterations,0)
+        self.assertEqual(len(stats._entries),1)
+        self.assertEqual(stats.prune_before_bar(540000),0)
+        self.assertEqual(tracked.iterations,0)
+        self.assertEqual(stats.prune_before_bar(720000),1)
+        self.assertEqual(tracked.iterations,0)
+        self.assertEqual(len(stats._entries),0)
+
+    def test_active_entry_is_not_pruned_and_reactivation_invalidates_old_heap_row(self):
+        stats=SessionEntryStats(started_at=0.)
+        entry=dict(symbol='XUSDT',position_id='entry',quantity=1.,entry_bar_open_ms=180000,
+                   entry_available_ms=360000)
+        active=dict(signal_ready=True,signal_session_id='session',portfolio={},target_positions=[entry])
+        inactive=dict(signal_ready=True,signal_session_id='session',portfolio={},target_positions=[])
+        stats.observe_signal(active,status='valid',now=361.)
+        stats.prune_before_bar(900000)
+        self.assertIn(('XUSDT','180000:'),stats._entries)
+        stats.observe_signal(inactive,status='valid',now=362.)
+        stats.observe_signal(active,status='valid',now=363.)
+        stats.observe_signal(inactive,status='valid',now=364.)
+        self.assertEqual(stats.prune_before_bar(1080000),1)
+        self.assertEqual(stats._entries,{})
+
+    def test_signal_restart_identity_does_not_count_same_model_bar_twice(self):
+        stats=SessionEntryStats(started_at=0.)
+        original=dict(symbol='XUSDT',position_id='old-session:XUSDT:180000:NEW',quantity=1.,
+                      entry_bar_open_ms=180000,entry_available_ms=360000,strategy_leg='NEW')
+        stats.observe_signal(dict(signal_ready=True,signal_session_id='old-session',portfolio={},
+            target_positions=[original]),status='valid',now=361.)
+        restarted=dict(original,position_id='new-session:XUSDT:180000:NEW')
+        stats.observe_signal(dict(signal_ready=True,signal_session_id='new-session',portfolio={},
+            target_positions=[restarted]),status='valid',now=361.)
+        self.assertEqual((stats.snapshot()['signal_entries'],stats.snapshot()['unfilled_entries']),(1,1))
+        stats.observe_fill('XUSDT',dict(position_id=restarted['position_id'],entry_bar_open_ms=180000,
+            strategy_leg='NEW',client_order_id='late-owned-fill'),quantity=1.)
+        self.assertEqual((stats.snapshot()['trade_filled_entries'],stats.snapshot()['unfilled_entries']),(1,0))
+
+    def test_same_signal_revision_is_not_rescanned_until_a_trade_confirmation_is_due(self):
+        stats=SessionEntryStats(started_at=0.)
+        closed=dict(symbol='XUSDT',position_id='session:XUSDT:180000:NEW',quantity=1.,
+                    entry_bar_open_ms=180000,entry_available_ms=360000,exit_available_ms=540000,
+                    strategy_leg='NEW')
+        snapshot=dict(signal_ready=True,signal_session_id='session',signal_revision=7,
+            portfolio={'recent_trades':[closed]},target_positions=[])
+        with patch.object(stats,'_entry',wraps=stats._entry) as parse:
+            stats.observe_signal(snapshot,status='valid',now=500.)
+            self.assertEqual(parse.call_count,1)
+            stats.observe_signal(snapshot,status='valid',now=530.)
+            self.assertEqual(parse.call_count,1)
+            stats.observe_signal(snapshot,status='valid',now=541.)
+            self.assertEqual(parse.call_count,2)
+            self.assertEqual(stats.snapshot()['signal_entries'],1)
+            stats.observe_signal(snapshot,status='valid',now=542.)
+            self.assertEqual(parse.call_count,2)
+
     def test_old_error_is_removed_when_its_order_row_is_evicted(self):
         timings=EntryTimings()
         row=dict(order_bar_open_ms=180000)

@@ -6,6 +6,7 @@ invented intrabar fill time. Positive partial fills count as having opened.
 """
 from __future__ import annotations
 
+import heapq
 import math
 import time
 from collections import OrderedDict
@@ -37,19 +38,24 @@ class SessionEntryStats:
     MAX_RETAINED_ENTRIES = 8192
     MAX_RETIRED_IDENTITIES = 8192
     MAX_FILL_EVIDENCE = 16384
-    MAX_RECENT_UNFILLED_DETAILS = 8192
+    MAX_RECENT_UNFILLED_DETAILS = 200
 
     def __init__(self, *, started_at: float | None = None):
         self.started_at = time.time() if started_at is None else float(started_at)
         self._entries: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._active_keys: set[tuple[str, str]] = set()
         self._inactive_keys: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._prune_heap: list[tuple[int, int, tuple[str, str]]] = []
+        self._prune_index: dict[tuple[str, str], tuple[int, int]] = {}
+        self._prune_sequence = 0
         self._retired: OrderedDict[tuple[str, str], dict[str, Any] | None] = OrderedDict()
         self._entry_match_index: dict[tuple[Any, ...], set[tuple[str, str]]] = {}
         self._retired_match_index: dict[tuple[Any, ...], set[tuple[str, str]]] = {}
         self._filled_ids: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._filled_bars: OrderedDict[tuple[str, int], None] = OrderedDict()
+        self._filled_bar_position_ids: OrderedDict[tuple[str, int], str | None] = OrderedDict()
         self._unfilled_recent: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._archived_unfilled: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._signal_entries = 0
         self._trade_filled_entries = 0
         self._unfilled_entries = 0
@@ -59,6 +65,9 @@ class SessionEntryStats:
         self._cache_timing_revision = -1
         self._current_trade_positions: dict[str, dict[str, Any]] = {}
         self.leg_aware = False
+        self._last_signal_observation = None
+        self._next_signal_observation_ms = float('inf')
+        self._last_prune_before_bar = 0
 
     def _scope(self, symbol, row):
         return (symbol, row['strategy_leg']) if self.leg_aware and row.get('strategy_leg') else symbol
@@ -79,11 +88,20 @@ class SessionEntryStats:
             return
         if position_id:
             self._remember_fill(self._filled_ids, (scope, position_id))
-            key = ('id', scope, position_id)
-        else:
-            self._remember_fill(self._filled_bars, (scope, bar))
-            key = ('bar', scope, bar)
-        self._fill_index(key)
+            self._fill_index(('id', scope, position_id))
+        if bar:
+            # Keep the stable model event as a fallback when Signal restarts
+            # and republishes the same symbol/bar with a new session ID.
+            bar_key = (scope, bar)
+            self._remember_fill(self._filled_bars, bar_key)
+            if bar_key not in self._filled_bar_position_ids:
+                self._filled_bar_position_ids[bar_key] = position_id or None
+            elif position_id and self._filled_bar_position_ids[bar_key] not in (None, position_id):
+                self._filled_bar_position_ids[bar_key] = ''
+            self._filled_bar_position_ids.move_to_end(bar_key)
+            while len(self._filled_bar_position_ids) > self.MAX_FILL_EVIDENCE:
+                self._filled_bar_position_ids.popitem(last=False)
+            self._fill_index(('bar', scope, bar))
 
     def _remember_fill(self, evidence, key):
         evidence[key] = None
@@ -125,7 +143,10 @@ class SessionEntryStats:
             return None
         position_id = str(row.get('position_id') or '')
         leg = str(row.get('strategy_leg') or '')
-        key = (session_id, position_id or f'{symbol}:{bar}'+(':'+leg if leg else ''))
+        # Session IDs are process/book identities, not trade identities. A
+        # Signal restart can republish the same completed-bar entry under a new
+        # session ID; symbol + bar + leg is the stable model-entry identity.
+        key = (symbol, f'{bar}:{leg}')
         return key, dict(symbol=symbol, position_id=position_id,
                          **({'strategy_leg': leg} if leg else {}),
                          signal_session_id=session_id, entry_bar_open_ms=bar,
@@ -162,33 +183,48 @@ class SessionEntryStats:
         if entry.get('_trade_filled'):
             return True
         scope = self._scope(entry['symbol'], entry)
-        return ((bool(entry['position_id'])
-                 and (scope, entry['position_id']) in self._filled_ids)
-                or (scope, entry['entry_bar_open_ms']) in self._filled_bars)
+        bar_key = (scope, entry['entry_bar_open_ms'])
+        fill_pid = self._filled_bar_position_ids.get(bar_key)
+        bar_match = (bar_key in self._filled_bars and (self.leg_aware or not entry.get('position_id')
+            or fill_pid in (None, entry['position_id'])))
+        return ((bool(entry['position_id']) and (scope, entry['position_id']) in self._filled_ids)
+                or bar_match)
 
     def _fill_index(self, key):
         changed = False
         for identity in tuple(self._entry_match_index.get(key, ())):
             entry = self._entries.get(identity)
+            if entry is None:
+                self._index_remove(self._entry_match_index, identity, key)
+                continue
+            if key[0] == 'bar' and entry.get('position_id') and not self.leg_aware:
+                fill_pid = self._filled_bar_position_ids.get((key[1], key[2]))
+                if fill_pid not in (None, entry['position_id']):
+                    continue
             if entry is not None and not entry.get('_trade_filled'):
                 entry['_trade_filled'] = True
                 self._trade_filled_entries += 1
                 self._unfilled_entries -= 1
                 changed = True
             self._unfilled_recent.pop(identity, None)
-            if entry is not None:
-                self._unindex(self._entry_match_index, identity, entry)
-            else:
-                self._index_remove(self._entry_match_index, identity, key)
+            self._unindex(self._entry_match_index, identity, entry)
         for identity in tuple(self._retired_match_index.get(key, ())):
             entry = self._retired.get(identity)
-            if entry is not None:
-                self._trade_filled_entries += 1
-                self._unfilled_entries -= 1
-                self._retired[identity] = None
-                self._retired.move_to_end(identity)
-                self._unindex(self._retired_match_index, identity, entry)
-                changed = True
+            if entry is None:
+                self._index_remove(self._retired_match_index, identity, key)
+                continue
+            if key[0] == 'bar' and entry.get('position_id') and not self.leg_aware:
+                fill_pid = self._filled_bar_position_ids.get((key[1], key[2]))
+                if fill_pid not in (None, entry['position_id']):
+                    continue
+            self._trade_filled_entries += 1
+            self._unfilled_entries -= 1
+            self._retired[identity] = None
+            self._retired.move_to_end(identity)
+            self._archived_unfilled.pop(identity, None)
+            self._unfilled_recent.pop(identity, None)
+            self._unindex(self._retired_match_index, identity, entry)
+            changed = True
         if changed:
             self._cache = None
 
@@ -209,11 +245,39 @@ class SessionEntryStats:
         self._unfilled_recent[identity] = None
         self._unfilled_recent.move_to_end(identity)
         while len(self._unfilled_recent) > self.MAX_RECENT_UNFILLED_DETAILS:
-            self._unfilled_recent.popitem(last=False)
+            old_identity, _ = self._unfilled_recent.popitem(last=False)
+            self._archived_unfilled.pop(old_identity, None)
+
+    def _archive_unfilled(self, identity, entry):
+        if self._has_fill(entry):
+            return
+        self._archived_unfilled[identity] = self._detail(entry)
+        self._archived_unfilled.move_to_end(identity)
+        self._remember_unfilled(identity)
 
     def _mark_inactive(self, identity):
         self._inactive_keys[identity] = None
         self._inactive_keys.move_to_end(identity)
+        if identity not in self._prune_index:
+            entry = self._entries.get(identity)
+            if entry is not None:
+                self._prune_sequence += 1
+                marker = (int(entry.get('entry_bar_open_ms') or 0), self._prune_sequence)
+                self._prune_index[identity] = marker
+                heapq.heappush(self._prune_heap, (*marker, identity))
+                self._compact_prune_heap()
+
+    def _remove_prune_index(self, identity):
+        self._inactive_keys.pop(identity, None)
+        self._prune_index.pop(identity, None)
+        self._compact_prune_heap()
+
+    def _compact_prune_heap(self):
+        if len(self._prune_heap) <= max(64, len(self._prune_index) * 2 + 32):
+            return
+        self._prune_heap = [(bar, sequence, identity)
+                            for identity, (bar, sequence) in self._prune_index.items()]
+        heapq.heapify(self._prune_heap)
 
     def _prune_entries(self):
         overflow = len(self._entries) - self.MAX_RETAINED_ENTRIES
@@ -224,11 +288,13 @@ class SessionEntryStats:
             entry = self._entries.get(identity)
             if entry is None or entry.get('signal_active') or identity in self._active_keys:
                 continue
+            self._archive_unfilled(identity, entry)
+            self._remember_retired(identity, entry)
             self._entries.pop(identity, None)
             self._unindex(self._entry_match_index, identity, entry)
-            self._unfilled_recent.pop(identity, None)
-            self._remember_retired(identity, entry)
+            self._remove_prune_index(identity)
             overflow -= 1
+        self._compact_prune_heap()
 
     def observe_signal(self, snapshot: Mapping[str, Any], *, status: str, now: float) -> None:
         """Invalid/stale/unready input never creates entries or ends existing ones.
@@ -246,10 +312,17 @@ class SessionEntryStats:
         targets = snapshot.get('target_positions')
         if not isinstance(targets, list) or not session_id:
             return
+        revision = snapshot.get('signal_revision')
+        observation = (session_id, revision) if revision is not None else None
+        now_ms = now * 1000
+        if (observation is not None and observation == self._last_signal_observation
+                and now_ms < self._next_signal_observation_ms):
+            return
         recent = book.get('recent_trades') or []
         if not isinstance(recent, list):
             recent = []
         observed: dict[tuple[str, str], dict[str, Any]] = {}
+        next_observation_ms = float('inf')
         # Active targets win over an inconsistent duplicate in recent_trades.
         for rows, active in ((recent, False), (targets, True)):
             for row in rows:
@@ -260,10 +333,16 @@ class SessionEntryStats:
                 if key in self._retired:
                     self._retired.move_to_end(key)
                     continue
-                if not self.started_at * 1000 < entry['entry_available_ms'] <= now * 1000:
+                if not self.started_at * 1000 < entry['entry_available_ms']:
                     continue
-                if not active and (not entry['exit_available_ms']
-                                   or entry['exit_available_ms'] > now * 1000):
+                eligible_ms = entry['entry_available_ms']
+                if not active:
+                    if not entry['exit_available_ms']:
+                        continue
+                    eligible_ms = max(eligible_ms, entry['exit_available_ms'])
+                if eligible_ms > now_ms:
+                    if eligible_ms < next_observation_ms:
+                        next_observation_ms = eligible_ms
                     continue
                 entry['signal_active'] = active
                 observed[key] = entry
@@ -298,7 +377,7 @@ class SessionEntryStats:
                     self._remember_unfilled(key)
                 self._entries[key] = entry
                 if entry['signal_active']:
-                    self._inactive_keys.pop(key, None)
+                    self._remove_prune_index(key)
                 else:
                     self._mark_inactive(key)
                 self._cache = None
@@ -313,15 +392,20 @@ class SessionEntryStats:
                 self._cache = None
         self._active_keys = active_keys
         self._prune_entries()
+        self._last_signal_observation = observation
+        self._next_signal_observation_ms = next_observation_ms
 
     def _has_fill(self, entry: Mapping[str, Any]) -> bool:
         if entry.get('_trade_filled'):
             return True
         symbol = entry['symbol']
         scope = self._scope(symbol, entry)
-        return ((bool(entry['position_id'])
-                 and (scope, entry['position_id']) in self._filled_ids)
-                or (scope, entry['entry_bar_open_ms']) in self._filled_bars)
+        bar_key = (scope, entry['entry_bar_open_ms'])
+        fill_pid = self._filled_bar_position_ids.get(bar_key)
+        bar_match = (bar_key in self._filled_bars and (self.leg_aware or not entry.get('position_id')
+            or fill_pid in (None, entry['position_id'])))
+        return ((bool(entry['position_id']) and (scope, entry['position_id']) in self._filled_ids)
+                or bar_match)
 
     def _detail(self, entry):
         result = dict({key: value for key, value in entry.items() if not key.startswith('_')},
@@ -341,36 +425,40 @@ class SessionEntryStats:
         return result
 
     def prune_before_bar(self, bar_ms: int, *, keep_active: bool = True) -> int:
-        """Release old diagnostic entries once their execution bar is over."""
+        """Compact old rows while retaining bounded dedupe and miss evidence."""
         try:
             cutoff = int(bar_ms)
         except (TypeError, ValueError, OverflowError):
             return 0
         if cutoff <= 0:
             return 0
+        if cutoff == self._last_prune_before_bar:
+            return 0
+        self._last_prune_before_bar = cutoff
         removed = 0
-        # Owner-thread only; the durable ledger remains authoritative.
-        for identity, entry in list(self._entries.items()):
-            if int(entry.get('entry_bar_open_ms') or 0) >= cutoff:
-                continue
-            if keep_active and (identity in self._active_keys or entry.get('signal_active')):
-                continue
+        def prune(identity, entry):
+            nonlocal removed
+            self._archive_unfilled(identity, entry)
+            self._remember_retired(identity, entry)
             self._entries.pop(identity, None)
             self._unindex(self._entry_match_index, identity, entry)
-            self._inactive_keys.pop(identity, None)
-            self._unfilled_recent.pop(identity, None)
+            self._remove_prune_index(identity)
             removed += 1
-        for identity, entry in list(self._retired.items()):
-            if entry is None:
-                self._retired.pop(identity, None)
-                removed += 1
-            elif int(entry.get('entry_bar_open_ms') or 0) < cutoff:
-                self._retired.pop(identity, None)
-                self._unindex(self._retired_match_index, identity, entry)
-                removed += 1
-        for key in list(self._filled_bars):
-            if int(key[1] or 0) < cutoff:
-                self._filled_bars.pop(key, None)
+        if not keep_active:
+            for identity, entry in tuple(self._entries.items()):
+                if int(entry.get('entry_bar_open_ms') or 0) < cutoff:
+                    prune(identity, entry)
+        else:
+            while self._prune_heap and self._prune_heap[0][0] < cutoff:
+                bar, sequence, identity = heapq.heappop(self._prune_heap)
+                if self._prune_index.get(identity) != (bar, sequence):
+                    continue
+                self._prune_index.pop(identity, None)
+                self._inactive_keys.pop(identity, None)
+                entry = self._entries.get(identity)
+                if entry is not None and not entry.get('signal_active') and identity not in self._active_keys:
+                    prune(identity, entry)
+        self._compact_prune_heap()
         if removed:
             self._cache = None
         return removed
@@ -387,12 +475,15 @@ class SessionEntryStats:
         # Keep the historical newest-by-entry-time ordering even if a late
         # recent_trades row arrives after a newer signal snapshot. The index is
         # itself capped, so sorting it is bounded work.
-        candidates = [self._entries[key] for key in self._unfilled_recent if key in self._entries]
-        details = sorted(candidates,
-            key=lambda row: (row['entry_available_ms'], row['symbol'], row['position_id']), reverse=True)[:limit]
-        # Workers can add timing stages while details are copied. Capture the
-        # version before that work so a concurrent update forces the next read.
-        timing_revision = self.timings.diagnostic_revision(details)
+        candidates = [(self._entries.get(key), self._archived_unfilled.get(key))
+                      for key in self._unfilled_recent]
+        candidates = [(live, archived) for live, archived in candidates if live is not None or archived is not None]
+        candidates.sort(key=lambda pair: (pair[0] or pair[1])['entry_available_ms'], reverse=True)
+        selected = candidates[:limit]
+        timing_revision = self.timings.diagnostic_revision(
+            [live for live, _ in selected if live is not None])
+        details = [(self._detail(live) if live is not None else archived)
+                   for live, archived in selected]
         self._cache = {
             'started_at_epoch': self.started_at,
             'scope': 'signal_model_entry_targets_after_trade_start; exact_owned_positive_trade_fill',
@@ -406,10 +497,11 @@ class SessionEntryStats:
             'signal_targets_without_trade_fill': self._unfilled_entries,
             'active_unfilled_entries': active,
             'ended_unfilled_entries': self._unfilled_entries - active,
-            'recent_unfilled_entries': [self._detail(entry) for entry in details],
+            'recent_unfilled_entries': details,
             'recent_entry_errors': self.timings.recent_errors(),
             'details_truncated': self._unfilled_entries > len(details),
             'retained_entry_details': len(self._entries),
+            'retained_unfilled_diagnostics': len(self._archived_unfilled),
             'retired_entry_identities': len(self._retired),
             'retained_fill_identities': len(self._filled_ids) + len(self._filled_bars),
         }
