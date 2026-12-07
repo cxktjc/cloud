@@ -215,6 +215,8 @@ WS_MAX_QUEUE_AGE_SECONDS = env_float("V9711_WS_MAX_QUEUE_AGE_SECONDS", 0.5)
 # Separate the age of ordinary-order evidence from market/mirror backlog policy.
 WS_ENTRY_QUOTE_MAX_AGE_SECONDS = min(WS_MAX_QUEUE_AGE_SECONDS, max(.01,
     env_float("V9711_WS_ENTRY_QUOTE_MAX_AGE_SECONDS", .150)))
+# Compatibility name for source-age diagnostics; it never gates positive prices.
+WS_SOURCE_AGE_DIAGNOSTIC_SECONDS = WS_ENTRY_QUOTE_MAX_AGE_SECONDS
 WS_QUEUE_SIZE = env_int("V9711_WS_QUEUE_SIZE", 8192)
 # Bound parsed-but-unconsumed Trade WS frames so a CPU pause cannot hide a
 # multi-second stale backlog in the websocket library. TCP backpressure keeps

@@ -32,7 +32,7 @@ class DepthRelayServer:
         if not isinstance(self.secret, bytes) or len(self.secret) < 32:
             raise ValueError('depth relay secret must contain at least 32 bytes')
         self.shards = shards
-        self.max_age_ms = cfg.WS_SOURCE_AGE_DIAGNOSTIC_SECONDS*1000 if max_age_ms is None else max_age_ms
+        self.max_age_ms = getattr(cfg, 'WS_SOURCE_AGE_DIAGNOSTIC_SECONDS', cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS)*1000 if max_age_ms is None else max_age_ms
         if (not isinstance(self.max_age_ms, (int, float))
                 or not math.isfinite(self.max_age_ms) or self.max_age_ms <= 0):
             raise ValueError('relay age diagnostic threshold must be positive')
