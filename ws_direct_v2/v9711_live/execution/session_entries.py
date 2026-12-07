@@ -340,6 +340,40 @@ class SessionEntryStats:
                                     or current['entry_timing']))
         return result
 
+    def prune_before_bar(self, bar_ms: int, *, keep_active: bool = True) -> int:
+        """Release old diagnostic entries once their execution bar is over."""
+        try:
+            cutoff = int(bar_ms)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if cutoff <= 0:
+            return 0
+        removed = 0
+        # Owner-thread only; the durable ledger remains authoritative.
+        for identity, entry in list(self._entries.items()):
+            if int(entry.get('entry_bar_open_ms') or 0) >= cutoff:
+                continue
+            if keep_active and (identity in self._active_keys or entry.get('signal_active')):
+                continue
+            self._entries.pop(identity, None)
+            self._unindex(self._entry_match_index, identity, entry)
+            self._inactive_keys.pop(identity, None)
+            self._unfilled_recent.pop(identity, None)
+            removed += 1
+        for identity, entry in list(self._retired.items()):
+            if entry is None:
+                self._retired.pop(identity, None)
+                removed += 1
+            elif int(entry.get('entry_bar_open_ms') or 0) < cutoff:
+                self._retired.pop(identity, None)
+                self._unindex(self._retired_match_index, identity, entry)
+                removed += 1
+        for key in list(self._filled_bars):
+            if int(key[1] or 0) < cutoff:
+                self._filled_bars.pop(key, None)
+        if removed:
+            self._cache = None
+        return removed
     def snapshot(self, *, max_rows: int = 12) -> dict[str, Any]:
         """Stable, cached display data; no clocks/ages that force periodic redraws."""
         limit = max(0, int(max_rows))

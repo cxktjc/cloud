@@ -242,6 +242,47 @@ class EntryTimings:
                     break
             return errors
 
+    def prune_before_bar(self, bar_ms, *, keep_cids=()):
+        """Drop old diagnostic rows after a 3m bar rolls.
+
+        Timing and skip evidence are process-local diagnostics. Active or
+        unknown CIDs are retained so reconciliation can still explain them.
+        """
+        try:
+            cutoff = int(bar_ms)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if cutoff <= 0:
+            return 0
+        keep = {str(cid) for cid in keep_cids if cid}
+        removed = 0
+        with self._lock:
+            for cid, row in list(self._rows.items()):
+                if cid in keep or int(row.get('order_bar_open_ms') or 0) >= cutoff:
+                    continue
+                self._rows.pop(cid, None)
+                self._errors.pop(cid, None)
+                removed += 1
+            for key, bucket in list(self._plans.items()):
+                kept = deque(cid for cid in bucket if cid in self._rows)
+                if kept:
+                    self._plans[key] = kept
+                else:
+                    self._plans.pop(key, None)
+            self._recent = deque((cid for cid in self._recent if cid in self._rows), maxlen=512)
+            for key in list(self._skips):
+                if int(key[1] or 0) < cutoff:
+                    self._skips.pop(key, None)
+                    self._skip_evidence.pop(key, None)
+                    self._skip_plan_versions.pop(key[:3], None)
+            for key in list(self._skip_plan_versions):
+                if int(key[1] or 0) < cutoff:
+                    self._skip_plan_versions.pop(key, None)
+            if removed:
+                self.revision += 1
+                self._order_revision += 1
+                self._summary_cache = None
+        return removed
     def skipped(self, symbol, row, session, reason, *, details_factory=None):
         try:
             bar = int(row.get('order_bar_open_ms') or 0)

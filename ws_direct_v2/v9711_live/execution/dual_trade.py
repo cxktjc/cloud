@@ -74,6 +74,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_capacity_last_slots = MAX_LEGS
         self._dual_capacity_available = 0
         self._dual_admission_blocked_this_turn = False
+        self._dual_cleanup_bar_ms = 0
         super().__init__(**kwargs)
         self._runtime_source['build'] = '20261207-dual-positive-price-no-age-gate-v35'
         self._gap_policy = DUAL_GAP_POLICY
@@ -737,7 +738,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                     cid = p.get('close_client_order_id')
                     if cid:
                         self.ledger.state['dual_retired_closes'][cid] = dict(symbol=symbol,
-                            client_order_id=cid, order_id=p.get('close_order_id'), reason=reason)
+                            client_order_id=cid, order_id=p.get('close_order_id'), reason=reason,
+                            retired_at_epoch=now)
                     qty = float(p['quantity'])
                     pnl = qty*(price-p['entry_price'])-qty*price*cfg.TRADE_FEE_RATE
                     self.ledger.state['realized_balance'] += pnl
@@ -754,6 +756,136 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             except StreamUnavailable:
                 continue
 
+    @staticmethod
+    def _prune_history_limit(history, keep):
+        if not isinstance(history, dict):
+            return 0
+        removed = 0
+        keep = max(0, int(keep))
+        for key in list(history)[:-keep] if keep else list(history):
+            history.pop(key, None)
+            removed += 1
+        return removed
+
+    def _prune_dual_process_state(self, *, bar_ms: int, now: float) -> None:
+        """Bound terminal diagnostics when a new 3m execution plan starts."""
+        if bar_ms <= 0 or bar_ms == self._dual_cleanup_bar_ms:
+            return
+        self._dual_cleanup_bar_ms = int(bar_ms)
+        active_cids = set(self.tracked) | set(self.positions)
+        active_cids.update(str(p.get('close_client_order_id')) for p in self.positions.values()
+                           if p.get('close_client_order_id'))
+        pending = self.ledger.state.get('dual_pending_rotation') or {}
+        active_plan_keys = {str(r.get('plan_key')) for r in (*self.tracked.values(), *self.positions.values())
+                            if r.get('plan_key')}
+        active_plan_keys.update(str(k) for k in (pending.get('challenger_plan_keys') or ()))
+        active_plan_keys.update(str(k) for k in (pending.get('victim_plan_keys') or ()))
+        active_plan_keys.update(str(k) for k in self._dual_follow_targets)
+        state = self.ledger.state
+        changed = False
+        outcomes = state.get('dual_entry_outcomes') or {}
+        for key, record in list(outcomes.items()):
+            cid = str((record or {}).get('cid') or '')
+            parts = str(key).split(':')
+            plan_bar = int(parts[1]) if len(parts) >= 3 and parts[1].isdigit() else 0
+            if (key not in active_plan_keys and cid not in active_cids and plan_bar and plan_bar < bar_ms):
+                outcomes.pop(key, None)
+                changed = True
+        for name, keep in (('dual_close_history', 128), ('dual_external_history', 128),
+                           ('manual_close_history', 256), ('forced_close_history', 256),
+                           ('forced_close_cleanup_history', 256)):
+            changed |= bool(self._prune_history_limit(state.setdefault(name, {}), keep))
+        # Retired close records are kept while they are still referenced by
+        # cleanup/query state. Once they are old and unreferenced, remove the
+        # compact audit row together with its exact intent/query entry.
+        retired = state.setdefault('dual_retired_closes', {})
+        protected_retired = {str(r.get('client_order_id'))
+                             for r in state.get('forced_close_cleanup', {}).values()
+                             if r.get('client_order_id')}
+        protected_retired.update(str(k)[2:] for k in state.get('unknown_since_epoch', {})
+                                 if str(k).startswith('c:'))
+        protected_retired.update(str(k)[2:] if str(k).startswith('c:') else str(k)
+                                 for k in getattr(self.client, '_order_queries', {}))
+        protected_retired.update(active_cids)
+        def drop_retired(cid, record):
+            symbol = str((record or {}).get('symbol') or '').upper()
+            self.ledger.intents.pop('c:' + cid, None)
+            order_id = (record or {}).get('order_id')
+            if order_id not in (None, '', 0, '0'):
+                self.ledger.intents.pop('o:' + symbol + ':' + str(order_id), None)
+            state.get('unknown_since_epoch', {}).pop('c:' + cid, None)
+            getattr(self.client, '_order_queries', {}).pop('c:' + cid, None)
+        retired_age = 6 * 3600.0
+        for cid in list(retired):
+            if cid in protected_retired:
+                continue
+            record = retired.get(cid) or {}
+            stamp = float(record.get('retired_at_epoch') or 0)
+            if stamp and now - stamp > retired_age:
+                retired.pop(cid, None)
+                drop_retired(cid, record)
+                changed = True
+        if len(retired) > 128 + len(protected_retired):
+            for cid in list(retired):
+                if len(retired) <= 128 + len(protected_retired):
+                    break
+                if cid not in protected_retired:
+                    drop_retired(cid, retired.pop(cid, None) or {})
+                    changed = True
+        # Once there is no position, order, pending rotation or orphan close
+        # query, completed diagnostics can be dropped in one pass at the bar
+        # boundary. The signal and market feed caches remain live inputs.
+        idle = (not self.tracked and not self.positions and not pending
+                and not self._dual_follow_targets
+                and not state.get('forced_close_cleanup') and not protected_retired)
+        if idle:
+            for name in ('dual_close_history', 'dual_external_history',
+                         'manual_close_history', 'forced_close_history',
+                         'forced_close_cleanup_history'):
+                history = state.get(name) or {}
+                if history:
+                    history.clear()
+                    changed = True
+        external = state.get('dual_external_history') or {}
+        for key, record in list(external.items()):
+            if key in active_cids or key in active_plan_keys:
+                continue
+            stamp = float((record or {}).get('resolved_epoch') or 0)
+            if stamp and now - stamp > 3 * cfg.BAR_MS / 1000:
+                external.pop(key, None)
+                changed = True
+        for name in ('reopen_until_epoch', 'dual_entry_block_until', 'forced_close_blocks', 'dual_slot_locks'):
+            mapping = state.get(name) or {}
+            for key, value in list(mapping.items()):
+                due = value.get('until_epoch') if isinstance(value, dict) else value
+                try:
+                    if float(due or 0) <= now:
+                        mapping.pop(key, None)
+                except (TypeError, ValueError, OverflowError):
+                    mapping.pop(key, None)
+        unknown = state.get('unknown_since_epoch') or {}
+        valid_unknown = {'c:' + cid for cid in active_cids}
+        valid_unknown.update('c:' + str(r.get('client_order_id'))
+                             for r in state.get('forced_close_cleanup', {}).values()
+                             if r.get('client_order_id'))
+        for key in list(unknown):
+            if key not in valid_unknown:
+                unknown.pop(key, None)
+        self._dual_touch_events = OrderedDict(
+            (symbol, tick) for symbol, tick in self._dual_touch_events.items()
+            if symbol in self._dual_templates)
+        self._dual_capacity_wait = OrderedDict(
+            (symbol, waiter) for symbol, waiter in self._dual_capacity_wait.items()
+            if int(waiter.get('bar_open_ms') or 0) >= bar_ms)
+        self._dual_capacity_retry_queue = deque(
+            symbol for symbol in self._dual_capacity_retry_queue if symbol in self._dual_capacity_wait)
+        self._dual_owned_admission = {symbol: value for symbol, value in self._dual_owned_admission.items()
+                                      if symbol in self._dual_templates}
+        if hasattr(self.session_entries.timings, 'prune_before_bar'):
+            self.session_entries.timings.prune_before_bar(bar_ms, keep_cids=active_cids)
+        self._plan_evidence_indexes.clear()
+        if changed:
+            self.ledger.save()
     def _cleanup_dual_retired(self, now):
         # Retired records belong to the operator. No queries, cancels, inferred
         # completion or entry gating is driven by these historical rows.
@@ -1240,7 +1372,10 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             self._refresh_precision_readiness()
             self._maintenance_checkpoint('callbacks_account_metadata')
             payload, status = self._load_dual_signal(now)
+            cleanup_bar = int(payload.get('bar_open_ms') or (int(now * 1000) // cfg.BAR_MS) * cfg.BAR_MS)
+            self._prune_dual_process_state(bar_ms=cleanup_bar, now=now)
             self.session_entries.observe_signal(payload,status=status,now=now)
+            self.session_entries.prune_before_bar(cleanup_bar)
             self.session_entries.observe_owned_state(self.positions,self.tracked)
             self._maintenance_checkpoint('signal_session')
             self._reconcile_dual(now)
