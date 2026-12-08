@@ -153,6 +153,42 @@ class MarketOrderingTests(unittest.TestCase):
         self.assertFalse(market.book.overloaded)
         self.assertEqual(market.book.processed['TESTUSDT'].price, '1.00')
 
+    def test_stale_depth_reset_preserves_same_bar_limit_touch(self):
+        market = DualMarket(['OLDUSDT', 'FASTUSDT'], self.path, group_size=2,
+                            book_group_size=2, book_source='relay', relay_group_size=2,
+                            relay_options=dict(host='127.0.0.1', port=0,
+                                secret=b'offline-depth-backlog-test-secret!!', shards=1))
+        now_ms = int(time.time()*1000)
+        bar = now_ms//cfg.BAR_MS*cfg.BAR_MS
+        templates = {symbol:dict(order_bar_open_ms=bar,limit_price=1.,plan_key='plan-'+symbol,
+                                  strategy_leg='NEW')
+                     for symbol in ('OLDUSDT', 'FASTUSDT')}
+        market.events.set_policy(templates, set())
+        for group in (1,):
+            market.group_connected(group)
+            market.book.group_connected(group)
+            market.direct_book.group_connected(group)
+        while not market.events.empty():
+            item = market.events.get_nowait()
+            market.events.task_done()
+        market.update_book('OLDUSDT', '1.01', '2', now_ms, 1)
+        market.update_book('FASTUSDT', '.99', '2', now_ms, 1)
+        touch = next(item for bucket in market.events.queue.values() for _,item,_ in bucket[0]
+                     if item is not None and item.symbol == 'FASTUSDT')
+        self.assertIsNotNone(touch.touch)
+        old = next(item for bucket in market.events.queue.values() for _,item,_ in bucket[0]
+                    if item is not None and item.symbol == 'OLDUSDT')
+        with market.events.mutex:
+            market.events._queued_at_ns[id(old)] -= 150_000_000
+        self.assertFalse(market.decide(old, lambda event: self.fail('stale ordinary depth executed')))
+        self.assertTrue(any(item is touch for bucket in market.events.queue.values()
+                            for _,item,_ in bucket[0]))
+        admitted = []
+        self.assertTrue(market.decide(touch, lambda event: admitted.append(event.symbol)))
+        self.assertEqual(admitted, ['FASTUSDT'])
+        self.assertEqual(market.book.counts['touch_decided'], 1)
+        self.assertNotIn('FASTUSDT', market.book.processed)
+
     def test_queue_overflow_fails_closed(self):
         market = DirectMarket(['TESTUSDT'], self.path, queue_size=1)
         market.group_connected(1)

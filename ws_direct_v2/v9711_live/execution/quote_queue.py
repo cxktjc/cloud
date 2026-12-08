@@ -130,14 +130,16 @@ class QuoteQueue(queue.Queue):
             if self._rescreen:
                 self._replay_screened()
 
-    def discard_source(self, source):
+    def discard_source(self, source, *, preserve_touch=False):
         with self.not_full:
             removed = 0
             for key, bucket in tuple(self.queue.items()):
                 for _, item, _ in bucket[0]:
-                    if item is not None and item.source == source:
+                    if (item is not None and item.source == source
+                            and not (preserve_touch and getattr(item, 'touch', None) is not None)):
                         self._queued_at_ns.pop(id(item), None)
-                kept = deque(row for row in bucket[0] if row[1] is None or row[1].source != source)
+                kept = deque(row for row in bucket[0] if row[1] is None or row[1].source != source
+                             or preserve_touch and getattr(row[1], 'touch', None) is not None)
                 removed += len(bucket[0]) - len(kept)
                 if not kept:
                     del self.queue[key]

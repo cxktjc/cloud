@@ -87,6 +87,17 @@ class QuoteQueueTests(unittest.TestCase):
         self.assertEqual(events.unfinished_tasks, 2)
         self.assertEqual(self.drain(events), [values[1], None])
 
+    def test_discard_source_can_preserve_exact_touch_proofs(self):
+        events = QuoteQueue()
+        ordinary = tick('A', 1.1, source='bid0')
+        ordinary.touch = None
+        touch = tick('B', .99, source='bid0')
+        touch.touch = (180000, 1., 'plan-B')
+        for item in (ordinary, touch):
+            events.put(item)
+        self.assertEqual(events.discard_source('bid0', preserve_touch=True), 1)
+        self.assertEqual(self.drain(events), [touch])
+
     def test_qualifying_symbol_overtakes_thousands_of_unrelated_far_quotes_without_loss(self):
         events = self.make()
         old = [tick('A', 1.1, i) for i in range(3000)]

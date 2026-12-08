@@ -1506,7 +1506,8 @@ class DualMarket(DirectMarket):
             with self.events.mutex:
                 enqueued_ns = self.events._queued_at_ns.get(id(tick), time.monotonic_ns())
             queued_ms = (time.monotonic_ns()-enqueued_ns)/1e6
-            if queued_ms > 100:
+            touch_valid = self.events.touch_valid(tick, time.time()*1000)
+            if queued_ms > 100 and not touch_valid:
                 self.events.finish(tick)
                 self._reset_depth_backlog(queued_ms)
                 return False
@@ -1516,7 +1517,7 @@ class DualMarket(DirectMarket):
 
     def _reset_depth_backlog(self, age_ms):
         feed = self.book
-        removed = self.events.discard_source('bid0')
+        removed = self.events.discard_source('bid0', preserve_touch=True)
         with feed._lock:
             for group in feed.generation:
                 feed.generation[group] += 1
