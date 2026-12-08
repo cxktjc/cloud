@@ -125,6 +125,8 @@ class MarketOrderingTests(unittest.TestCase):
         market = DualMarket(['TESTUSDT'], self.path, book_source='relay', relay_group_size=1,
                             relay_options=dict(host='127.0.0.1', port=0,
                                 secret=b'offline-depth-backlog-test-secret!!', shards=1))
+        from v9711_live.execution.request_activity import RequestActivity
+        market.book.request_activity = RequestActivity()
         market.group_connected(1)
         market.book.group_connected(1)
         market.direct_book.group_connected(1)
@@ -144,6 +146,9 @@ class MarketOrderingTests(unittest.TestCase):
         remaining = [item for bucket in market.events.queue.values() for _,item,_ in bucket[0]]
         self.assertEqual({item.source for item in remaining if item is not None}, {'tick', 'bookTicker'})
         self.assertEqual(market.depth_backlog_discarded, 3)
+        pressure = market.book.request_activity.snapshot()['bars_3m']['current']
+        self.assertEqual(pressure['depth_queue_over_100ms'], 1)
+        self.assertEqual(pressure['queue_delay_max_ms'], 150.)
         self.assertTrue(market.book.overloaded)
         self.assertIsNone(market.book.processed.get('TESTUSDT'))
         market.update_book('TESTUSDT', '1.00', '2', stamp, 3)

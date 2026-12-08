@@ -1531,7 +1531,7 @@ class DualMarket(DirectMarket):
         self.depth_backlog_resets += 1
         self.depth_backlog_discarded += removed+1
         if feed.request_activity is not None:
-            feed.request_activity.market_pressure('depth_queue_over_100ms', age_ms=age_ms, discarded=removed+1)
+            feed.request_activity.market_pressure('depth_queue_over_100ms', age_ms=age_ms)
 
     def metrics(self, *, price_views=None, presentation=None):
         # A feedback cycle already values the full candidate pool. Reuse that
