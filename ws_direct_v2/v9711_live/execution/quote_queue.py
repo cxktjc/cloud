@@ -8,6 +8,7 @@ from collections import deque
 import heapq
 import itertools
 import queue
+import time
 
 
 class QuoteQueue(queue.Queue):
@@ -30,6 +31,7 @@ class QuoteQueue(queue.Queue):
         self.priority_taken = self.background_taken = 0
         self._screen_ingress = False
         self._inflight = {}
+        self._queued_at_ns = {}
         self._screened = {}
         self._rescreen = {}
         self.replayed = {'tick': 0, 'bid0': 0}
@@ -100,12 +102,17 @@ class QuoteQueue(queue.Queue):
                         # Only shrink an adjacent same-source far run. Keep every
                         # crossing, rebound boundary, invalidation and owned update.
                         bucket[0][-1] = (seq, item, False)
+                        if item.source == 'bid0':
+                            self._queued_at_ns.pop(id(old), None)
+                            self._queued_at_ns[id(item)] = time.monotonic_ns()
                         self.compacted_far += 1
                         self._observe_bar_peak(item)
                         return False
             if self.maxsize > 0 and self._qsize() >= self.maxsize:
                 raise queue.Full
             self._put(item, priority=priority)
+            if item.source == 'bid0':
+                self._queued_at_ns[id(item)] = time.monotonic_ns()
             self.unfinished_tasks += 1
             self.not_empty.notify()
             return True
@@ -114,6 +121,7 @@ class QuoteQueue(queue.Queue):
         if item is None:
             return
         with self.mutex:
+            self._queued_at_ns.pop(id(item), None)
             count = self._inflight.get(item.symbol, 0)
             if count <= 1:
                 self._inflight.pop(item.symbol, None)
@@ -121,6 +129,30 @@ class QuoteQueue(queue.Queue):
                 self._inflight[item.symbol] = count - 1
             if self._rescreen:
                 self._replay_screened()
+
+    def discard_source(self, source):
+        with self.not_full:
+            removed = 0
+            for key, bucket in tuple(self.queue.items()):
+                for _, item, _ in bucket[0]:
+                    if item is not None and item.source == source:
+                        self._queued_at_ns.pop(id(item), None)
+                kept = deque(row for row in bucket[0] if row[1] is None or row[1].source != source)
+                removed += len(bucket[0]) - len(kept)
+                if not kept:
+                    del self.queue[key]
+                else:
+                    self.queue[key] = (kept, deque(seq for seq, _, p in kept if p),
+                                      deque(seq for seq, _, p in kept if p == 2))
+            if removed:
+                self._length -= removed
+                self.unfinished_tasks -= removed
+                self._fifo, self._urgent, self._crossings = [], [], []
+                for key in self.queue:
+                    self._push_head(key)
+                self._compact()
+                self.not_full.notify_all()
+            return removed
 
     def _replay_screened(self):
         # A template/watch change can make completed far quotes relevant.
@@ -202,6 +234,8 @@ class QuoteQueue(queue.Queue):
         if priority is None:
             priority = self._priority(item)
         bucket[0].append((seq, item, priority))
+        if item is not None and item.source == 'bid0':
+            self._queued_at_ns[id(item)] = time.monotonic_ns()
         if priority:
             bucket[1].append(seq)
         if priority == 2:

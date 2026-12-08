@@ -77,6 +77,16 @@ class QuoteQueueTests(unittest.TestCase):
             events.put(item)
         self.assertEqual(self.drain(events), values)
 
+    def test_discard_source_preserves_other_sources_and_task_accounting(self):
+        events = QuoteQueue()
+        values = [tick('A', 1.1, source='bid0'), tick('B', 1.1),
+                  tick('C', 1.1, source='bid0'), None]
+        for item in values:
+            events.put(item)
+        self.assertEqual(events.discard_source('bid0'), 2)
+        self.assertEqual(events.unfinished_tasks, 2)
+        self.assertEqual(self.drain(events), [values[1], None])
+
     def test_qualifying_symbol_overtakes_thousands_of_unrelated_far_quotes_without_loss(self):
         events = self.make()
         old = [tick('A', 1.1, i) for i in range(3000)]

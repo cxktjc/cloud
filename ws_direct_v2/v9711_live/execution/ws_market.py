@@ -866,6 +866,8 @@ class DualMarket(DirectMarket):
         self.book_feeds = (self.book,) if self.direct_book is None else (self.book, self.direct_book)
         self.quote_feeds = (self, *self.book_feeds)
         self._direct_book_ids = {}
+        self.depth_backlog_resets = 0
+        self.depth_backlog_discarded = 0
 
     def feed_for(self, source):
         if source == 'bookTicker' and self.direct_book is not None:
@@ -1500,9 +1502,35 @@ class DualMarket(DirectMarket):
                 if self._locked_quote_price(state, DirectMarket.quote_tick(state,s,tick),clock) is not None}
 
     def decide(self, tick, callback):
+        if tick is not None and tick.source == 'bid0':
+            with self.events.mutex:
+                enqueued_ns = self.events._queued_at_ns.get(id(tick), time.monotonic_ns())
+            queued_ms = (time.monotonic_ns()-enqueued_ns)/1e6
+            if queued_ms > 100:
+                self.events.finish(tick)
+                self._reset_depth_backlog(queued_ms)
+                return False
         if tick is not None and tick.source != 'tick':
             return self.feed_for(tick.source).decide(tick, callback)
         return super().decide(tick, callback)
+
+    def _reset_depth_backlog(self, age_ms):
+        feed = self.book
+        removed = self.events.discard_source('bid0')
+        with feed._lock:
+            for group in feed.generation:
+                feed.generation[group] += 1
+            feed.processed.clear()
+            feed.committed.clear()
+            feed.committed_receipts.clear()
+            feed.overloaded = True
+            feed.counts['rejected_backlog'] += 1
+            feed.counts['depth_backlog_resets'] = feed.counts.get('depth_backlog_resets', 0)+1
+            feed.counts['depth_backlog_discarded'] = feed.counts.get('depth_backlog_discarded', 0)+removed+1
+        self.depth_backlog_resets += 1
+        self.depth_backlog_discarded += removed+1
+        if feed.request_activity is not None:
+            feed.request_activity.market_pressure('depth_queue_over_100ms', age_ms=age_ms, discarded=removed+1)
 
     def metrics(self, *, price_views=None, presentation=None):
         # A feedback cycle already values the full candidate pool. Reuse that
@@ -1547,6 +1575,8 @@ class DualMarket(DirectMarket):
         else:
             result['market_load_sources']['bookTicker'] = {key: books[0].get(key, 0.) for key in flow_keys}
         result['ws_receive_max_queue'] = cfg.WS_RECEIVE_MAX_QUEUE
+        result['depth_backlog_resets'] = self.depth_backlog_resets
+        result['depth_backlog_discarded'] = self.depth_backlog_discarded
         result['queue_peak'] = max(self.queue_peak, *(feed.queue_peak for feed in self.book_feeds), self.events.peak)
         result['compacted_far'] = self.events.compacted_far
         result.update(bid0_symbols=len(bids), entry_symbols=len(entries),
