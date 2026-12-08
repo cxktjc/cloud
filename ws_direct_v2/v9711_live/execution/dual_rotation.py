@@ -1,4 +1,4 @@
-"""Restore distance comparison for exact ordinary NEW/BASE order groups."""
+﻿"""Restore distance comparison for exact ordinary NEW/BASE order groups."""
 import logging
 
 from .. import config as cfg
@@ -12,6 +12,14 @@ POLICY = GapPolicy(minimum_groups_for_rotation=MIN_ROTATION_GROUPS)
 
 
 class DualRotationMixin:
+    @staticmethod
+    def _dual_first_admission_gap(plans, active_group_count):
+        if 'NEW' in plans or len(plans) != 1 or 'BASE' not in plans:
+            return cfg.SIGNAL_DISCOVERY_GAP
+        return (cfg.DUAL_BASE_BOOTSTRAP_PLACE_GAP
+                if active_group_count < cfg.BOOTSTRAP_PENDING_ORDERS
+                else cfg.DUAL_BASE_FILL_PLACE_GAP)
+
     def _rotation_plans(self, symbol, now):
         plans = self._dual_templates.get(symbol, {})
         return plans if plans and len({r['order_bar_open_ms'] for r in plans.values()}) == 1 and all(r['order_bar_open_ms'] <= now*1000 <
@@ -102,8 +110,11 @@ class DualRotationMixin:
 
     def _dual_admission_ceiling(self, symbol, plans, quote, prices, now, *, active_groups=None):
         """Compare at most eight incumbents; no pool scan, network or new identity."""
+        if active_groups is None:
+            active_groups = self.dual_book.pending_groups()
         anchor = plans.get('NEW') or plans['BASE']
         gap = quote['selected']/anchor['limit_price']-1
+        ordinary_gap = self._dual_first_admission_gap(plans, len(active_groups))
         pending = self._advance_dual_rotation(now)
         if pending:
             ceiling = min(POLICY.cancel_gap,pending['victim_gap']-pending['minimum_improvement'])
@@ -128,29 +139,28 @@ class DualRotationMixin:
                              pending['minimum_improvement'],
                              ','.join(v['client_order_id'] for v in pending['victims']))
                     return ceiling
-                return .0185 if at_most(gap,.0185) else None
+                return ordinary_gap if at_most(gap,ordinary_gap) else None
             if not at_most(gap,ceiling):
                 self._rotation_note('challenger_rebounded',victim=pending['victim'],challenger=symbol,
                     victim_gap=pending['victim_gap'],challenger_gap=gap,
                     minimum_improvement=pending['minimum_improvement'],ceiling=ceiling)
                 return None
             return ceiling
-        if active_groups is None:
-            active_groups = self.dual_book.pending_groups()
         retiring = self.dual_book.rotation_backlog_groups()
         if retiring:
             self._rotation_note('retiring_backlog',challenger=symbol,
                 retiring_groups=len(retiring),challenger_gap=gap)
             # Keep ordinary first-entry admission available in a real vacancy,
             # while preventing another victim group from joining the backlog.
-            return .0185 if len(active_groups) < MAX_PENDING_GROUPS and at_most(gap,.0185) else None
+            return ordinary_gap if len(active_groups) < MAX_PENDING_GROUPS and at_most(gap,ordinary_gap) else None
         policy = POLICY
         if not at_most(gap,policy.cancel_gap):
-            return None
+            return (ordinary_gap if len(active_groups) < MAX_PENDING_GROUPS
+                    and at_most(gap,ordinary_gap) else None)
         if len(active_groups) < MIN_ROTATION_GROUPS:
             self._rotation_note('below_minimum_groups', challenger=symbol, challenger_gap=gap,
                 original_group_count=len(active_groups), minimum_groups=MIN_ROTATION_GROUPS)
-            return .0185 if at_most(gap,.0185) else None
+            return ordinary_gap if at_most(gap,ordinary_gap) else None
         grouped = {}
         for row in self.tracked.values():
             if not row.get('signal_follow') and pending_group_key(row) in active_groups:
@@ -159,7 +169,7 @@ class DualRotationMixin:
         # Do not start a competing reservation against that exact identity.
         if not grouped or any(r.get('cancel_requested') or r.get('fate_unknown') or
                 not r.get('entry_ack_observed') for rows in grouped.values() for r in rows):
-            return .0185 if at_most(gap,.0185) else None
+            return ordinary_gap if at_most(gap,ordinary_gap) else None
         ranked = []
         for key,rows in grouped.items():
             old_anchor = next((r for r in rows if r['strategy_leg']=='NEW'),rows[0])
@@ -168,7 +178,7 @@ class DualRotationMixin:
             old_price = prices.get(key[0])
             if old_price is None:
                 self._rotation_note('incumbent_quote_unavailable',victim=key[0],challenger=symbol)
-                return .0185 if at_most(gap,.0185) else None
+                return ordinary_gap if at_most(gap,ordinary_gap) else None
             old_gap = old_price/old_anchor['limit_price']-1
             eligible = all(self._plan_retained(r) and r['client_order_id'] not in self.positions
                 and float(r.get('accounted_entry_qty') or 0) == 0
@@ -181,7 +191,7 @@ class DualRotationMixin:
             ranked.append((old_gap,key,rows,eligible))
         victims = [r for r in ranked if r[3] and r[1][0] != symbol]
         if not victims:
-            return .0185 if at_most(gap,.0185) else None
+            return ordinary_gap if at_most(gap,ordinary_gap) else None
         old_gap,key,rows,_ = max(victims,key=lambda r:(r[0],r[1]))
         improvement,similar = policy.rotation_improvement(old_gap,len(grouped),
             [r[0] for r in ranked if r[1] != key])
@@ -191,7 +201,7 @@ class DualRotationMixin:
         if (not policy.replacement_allowed(old_gap,gap,ceiling=policy.cancel_gap,
                 count=len(grouped),minimum_improvement=improvement)
                 or not self._rotation_preflight(plans,prices)):
-            return .0185 if at_most(gap,.0185) else None
+            return ordinary_gap if at_most(gap,ordinary_gap) else None
         pending = dict(victim=key[0],victim_bar_open_ms=key[1],
             victims=[dict(client_order_id=r['client_order_id'],plan_key=r['plan_key']) for r in rows],
             challenger=symbol,challenger_plan_keys=sorted(r['plan_key'] for r in plans.values()),

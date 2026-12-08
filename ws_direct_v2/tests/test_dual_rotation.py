@@ -49,6 +49,30 @@ class DualRotationTests(unittest.TestCase):
     def pending(self):
         return self.trade.ledger.state.get('dual_pending_rotation')
 
+    def test_base_only_first_admission_uses_wider_tiered_gaps_but_pair_keeps_new_gate(self):
+        base = {'BASE': dict(symbol='SOLOUSDT', strategy_leg='BASE', limit_price=1.,
+            order_bar_open_ms=self.h.case.bar, exit_due_epoch=self.h.case.now+180)}
+        pair = dict(base, NEW=dict(symbol='PAIRUSDT', strategy_leg='NEW', limit_price=1.,
+            order_bar_open_ms=self.h.case.bar, exit_due_epoch=self.h.case.now+1080))
+        self.assertEqual(self.trade._dual_first_admission_gap(base,0),.0215)
+        self.assertEqual(self.trade._dual_first_admission_gap(base,4),.0215)
+        self.assertEqual(self.trade._dual_first_admission_gap(base,5),.0195)
+        self.assertEqual(self.trade._dual_first_admission_gap(base,7),.0195)
+        self.assertEqual(self.trade._dual_first_admission_gap(pair,0),cfg.BOOTSTRAP_PLACE_GAP)
+        self.assertEqual(self.trade._dual_first_admission_gap(pair,5),cfg.SIGNAL_DISCOVERY_GAP)
+
+    def test_base_only_admission_ceiling_allows_215_with_free_slot_but_not_full_book(self):
+        self.h.publish(symbols=('N0USDT',))
+        self.trade._load_dual_signal(self.h.case.now)
+        plan = self.trade._dual_templates['N0USDT']
+        quote = {'selected':plan['BASE']['limit_price']*1.0215}
+        self.assertAlmostEqual(self.trade._dual_admission_ceiling(
+            'N0USDT',{'BASE':plan['BASE']},quote,{},self.h.case.now,active_groups=set()),.0215)
+        self.assertIsNone(self.trade._dual_admission_ceiling(
+            'N0USDT',{'BASE':plan['BASE']},quote,{},self.h.case.now,
+            active_groups={('A0USDT',1),('A1USDT',1),('A2USDT',1),('A3USDT',1),
+                           ('A4USDT',1),('A5USDT',1),('A6USDT',1),('A7USDT',1)}))
+
     def origin(self):
         return next(r['rotation_origin'] for r in self.trade.tracked.values() if r['symbol']=='N8USDT')
 
@@ -439,7 +463,7 @@ class DualRotationTests(unittest.TestCase):
         text = TradeTerminalView()._format(feedback)
         self.assertIn('5\u7ec4\u8d77\u4e14\u8ddd\u79bb\u76f8\u8fd1\u65f6\u22650.20\u4e2a\u767e\u5206\u70b9',text)
         self.assertIn('\u666e\u901a\u6302\u5355\u8ddd\u79bb\u6362\u7ec4: \u81f3\u5c114\u7ec4\u624d\u6bd4\u8f83',text)
-        self.assertIn('\u5c11\u4e8e4\u7ec4\u53ea\u63091.85%\u51c6\u5165\u8865\u7a7a\u4f4d',text)
+        self.assertIn('BASE_ONLY',text)
         self.assertIn('有旧换单积压时暂停再次换组',text)
         self.assertIn('换单积压保护: 旧组待撤1组，暂停再次换组',text)
         self.assertIn('N0USDT → N8USDT',text)

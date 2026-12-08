@@ -153,7 +153,7 @@ class TerminalView:
             f'entry_confirmed={f.get("total_entry_confirmed", 0)} expire={f.get("total_expire", 0)} '
             f'withdraw={f.get("total_withdraw", 0)} bars={f["total_bars"]} '
             f'price_updates={f["total_price_updates"]} evaluations={f["total_evaluations"]}'),
-            ('挂单策略: NEW偏移2.5% / BASE偏移3%；同币同bar NEW+BASE普通挂单算1笔（共8笔），独立CID、batch；补挂独立3笔不占普通名额；成交按独立腿计4仓；NEW准入1.85%，配对BASE沿用同一范围。' if dual else
+            ('挂单策略: NEW偏移2.5% / BASE偏移3%；同币同bar NEW+BASE普通挂单算1组（共8组），独立CID、batch；补挂独立3笔不占普通名额；成交按独立腿计4仓；NEW/配对BASE按1.85%/1.65%分档，BASE_ONLY前5组≤2.15%、第6～8组≤1.95%。' if dual else
              f'挂单策略: signal发布≤{100 * cfg.SIGNAL_DISCOVERY_GAP:g}%候选；trade不足5单准入≤{100 * cfg.BOOTSTRAP_PLACE_GAP:g}%，'
             f'第6～8单准入≤{100 * cfg.FILL_PLACE_GAP:g}%；trade任意单数更近≥{100 * cfg.SWITCH_TOLERANCE:g}个百分点优先换旧；'
             f'≥5单更近≥{100 * cfg.CROWDED_SWITCH_TOLERANCE:g}个百分点；替换不受分档限制；'

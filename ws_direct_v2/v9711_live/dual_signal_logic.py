@@ -35,7 +35,7 @@ def select_dual_orders(templates, quotes, *, now, incumbents=(), held_positions=
             continue
         anchor = legs.get('NEW') or legs['BASE']
         anchor_gap = (quote.price-anchor['limit_price'])/anchor['limit_price']
-        within = anchor_gap <= .0185+1e-12
+        within = anchor_gap <= cfg.SIGNAL_DISCOVERY_GAP+1e-12
         for row in legs.values():
             gap = (quote.price-row['limit_price'])/row['limit_price']
             near += int(within)

@@ -280,7 +280,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 signal_follow=bool(r.get('signal_follow')), exit_due_epoch=r['exit_due_epoch']) for cid, r in rows.items()},
             admitted_entry_quotes={cid: dict(symbol=r['symbol'], signal_follow=bool(r.get('signal_follow')),
                 signal_limit_price=r['limit_price'], **{k: r[k] for k in QUOTE_FIELDS if k in r}) for cid, r in rows.items()},
-            entry_gap_limits={cid: r.get('entry_gap_ceiling', .0185) for cid, r in rows.items()})
+            entry_gap_limits={cid: r.get('entry_gap_ceiling', cfg.CANCEL_GAP)
+                              for cid, r in rows.items()})
         gate['dual_close_allowed'] = frozenset(p['close_client_order_id'] for p in self.positions.values()
             if p.get('close_client_order_id') and p['symbol'] not in self.ledger.state['dual_external_flat_seen'])
         self.client.entry_gate = gate
@@ -1016,7 +1017,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             if past and (not past.get('retry') or now < past.get('retry_after',0)):
                 return False
         # Compare relative distance at every occupancy level. If no replacement
-        # qualifies, an available slot can still use the ordinary 1.85% gate.
+        # qualifies, an available slot uses the leg-specific ordinary gate.
         if self.ledger.state.get('dual_pending_rotation'):
             self._advance_dual_rotation(now)
         active_groups = (None if self.ledger.state.get('dual_pending_rotation') else self.dual_book.pending_groups())
@@ -1089,8 +1090,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                         continue
                     self._record_dual_reservation_failure(candidate, prices)
                     continue
-                # Paired BASE uses the same NEW-anchor selection envelope;
-                # each request still carries and rechecks its own fixed limit.
+                # Paired BASE follows NEW's envelope; standalone BASE uses its
+                # own distance ceiling for the asynchronous send-time check.
                 leg_ceiling = (anchor['limit_price']*(1+ceiling)-row['limit_price'])/row['limit_price']
                 row.update(qualify_quote(quote, row['limit_price'], leg_ceiling), entry_quote_policy='tiered_admission')
                 context = dict(quote.get('timing') or {})

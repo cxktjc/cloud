@@ -49,6 +49,12 @@ class DualSignalIntentTests(unittest.TestCase):
         self.assertGreater(base['gap'],.0185)
         self.assertLess(base['admission_anchor_gap'],.0185)
 
+    def test_base_only_signal_discovery_stays_at_existing_ceiling(self):
+        rows = [self.row('SOLO'), self.row('PAIR','NEW',96.7), self.row('PAIR','BASE',97.)]
+        quotes = {'SOLO':self.quote('SOLO',99.1), 'PAIR':self.quote('PAIR',99.1)}
+        desired, _ = select_dual_orders(rows,quotes,now=self.now)
+        self.assertEqual({(r['symbol'],r['strategy_leg']) for r in desired},set())
+
     def test_incumbent_is_retained_only_with_quote_current_bar_and_no_model_holding(self):
         row = self.row('X')
         kwargs = dict(now=self.now,incumbents={row['plan_key']})
