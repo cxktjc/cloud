@@ -198,6 +198,37 @@ class MarketOrderingTests(unittest.TestCase):
             market.update('TESTUSDT','2',int(time.time()*1000))
         self.assertFalse(market.healthy())
 
+    def test_overflow_watermark_does_not_discard_exact_limit_touch(self):
+        market = DualMarket(['FASTUSDT'], self.path, book_source='relay', relay_group_size=1,
+                            queue_size=8,
+                            relay_options=dict(host='127.0.0.1', port=0,
+                                secret=b'offline-depth-backlog-test-secret!!', shards=1))
+        now_ms = int(time.time()*1000)
+        bar = now_ms//cfg.BAR_MS*cfg.BAR_MS
+        market.events.set_policy({'FASTUSDT':dict(order_bar_open_ms=bar,
+            limit_price=1.,plan_key='plan-FASTUSDT',strategy_leg='NEW')}, set())
+        market.group_connected(1)
+        market.book.group_connected(1)
+        market.direct_book.group_connected(1)
+        while not market.events.empty():
+            item = market.events.get_nowait()
+            market.events.task_done()
+
+        # Simulate an overflowed producer while the shared queue remains above
+        # its recovery watermark; an exact touch must bypass only that discard.
+        for index in range(3):
+            market.events.put_quote(Tick(f'OTHER{index}USDT','1',now_ms,
+                time.monotonic_ns(),1,0), lambda _: False)
+        market.book._overflow_groups.add(1)
+        self.assertGreater(market.events.depth_hint(), min(256, market.events.maxsize//4))
+        self.assertTrue(market.update_book('FASTUSDT','.99','2',now_ms,1))
+        touch = next(item for bucket in market.events.queue.values() for _,item,_ in bucket[0]
+                     if item is not None and item.symbol == 'FASTUSDT')
+        self.assertIsNotNone(touch.touch)
+        admitted = []
+        self.assertTrue(market.decide(touch, lambda event: admitted.append(event.symbol)))
+        self.assertEqual(admitted, ['FASTUSDT'])
+
 
 class DirectAdmissionTests(unittest.TestCase):
     def setUp(self):

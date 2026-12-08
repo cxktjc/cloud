@@ -402,7 +402,7 @@ class DirectMarket:
                     if not unchanged:
                         self._price_run_start[symbol] = tick.receive_seq
                     self.latest_ingress[symbol] = tick
-                    if group in self._overflow_groups:
+                    if group in self._overflow_groups and touch is None:
                         # Keep draining this socket after explicit queue pressure.
                         watermark = min(256, self.events.maxsize//4) if self.events.maxsize else 256
                         if self.events.depth_hint() > watermark:
