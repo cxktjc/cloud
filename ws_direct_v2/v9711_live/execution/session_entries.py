@@ -56,6 +56,7 @@ class SessionEntryStats:
         self._filled_bar_position_ids: OrderedDict[tuple[str, int], str | None] = OrderedDict()
         self._unfilled_recent: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._archived_unfilled: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        self._completion_candidates: set[tuple[str, str]] = set()
         self._signal_entries = 0
         self._trade_filled_entries = 0
         self._unfilled_entries = 0
@@ -131,6 +132,7 @@ class SessionEntryStats:
             if isinstance(row, Mapping):
                 symbol = str(row.get('symbol') or symbol) if self.leg_aware else symbol
                 self.observe_fill(symbol, row, quantity=row.get('accounted_entry_qty'))
+        self._freeze_unfilled_details(tracked_orders)
 
     @staticmethod
     def _entry(row: Any, session_id: str) -> tuple[tuple[str, str], dict[str, Any]] | None:
@@ -207,6 +209,8 @@ class SessionEntryStats:
                 self._unfilled_entries -= 1
                 changed = True
             self._unfilled_recent.pop(identity, None)
+            self._archived_unfilled.pop(identity, None)
+            self._completion_candidates.discard(identity)
             self._unindex(self._entry_match_index, identity, entry)
         for identity in tuple(self._retired_match_index.get(key, ())):
             entry = self._retired.get(identity)
@@ -223,6 +227,7 @@ class SessionEntryStats:
             self._retired.move_to_end(identity)
             self._archived_unfilled.pop(identity, None)
             self._unfilled_recent.pop(identity, None)
+            self._completion_candidates.discard(identity)
             self._unindex(self._retired_match_index, identity, entry)
             changed = True
         if changed:
@@ -247,9 +252,35 @@ class SessionEntryStats:
         while len(self._unfilled_recent) > self.MAX_RECENT_UNFILLED_DETAILS:
             old_identity, _ = self._unfilled_recent.popitem(last=False)
             self._archived_unfilled.pop(old_identity, None)
+            self._completion_candidates.discard(old_identity)
+
+    def _freeze_unfilled_details(self, tracked_orders):
+        if not self._completion_candidates:
+            return
+        tracked = set()
+        for row in tracked_orders.values():
+            if not isinstance(row, Mapping):
+                continue
+            symbol = str(row.get('symbol') or '').upper()
+            bar = int(positive(row.get('order_bar_open_ms') or row.get('entry_bar_open_ms')))
+            leg = str(row.get('strategy_leg') or '')
+            if symbol and bar:
+                tracked.add((symbol, bar, leg))
+        for identity in tuple(self._completion_candidates):
+            entry = self._entries.get(identity)
+            if entry is None or entry.get('_trade_filled') or self._has_fill(entry):
+                self._completion_candidates.discard(identity)
+                continue
+            if ((entry['symbol'], entry['entry_bar_open_ms'], entry.get('strategy_leg') or '') in tracked
+                    or (entry['symbol'], entry['entry_bar_open_ms'], '') in tracked):
+                continue
+            self._archived_unfilled[identity] = self._detail(entry)
+            self._archived_unfilled.move_to_end(identity)
+            self._remember_unfilled(identity)
+            self._completion_candidates.discard(identity)
 
     def _archive_unfilled(self, identity, entry):
-        if self._has_fill(entry):
+        if self._has_fill(entry) or identity in self._archived_unfilled:
             return
         self._archived_unfilled[identity] = self._detail(entry)
         self._archived_unfilled.move_to_end(identity)
@@ -359,6 +390,7 @@ class SessionEntryStats:
                 self._entries[key] = entry
                 if not entry['signal_active']:
                     self._mark_inactive(key)
+                    self._completion_candidates.add(key)
                 if not entry.get('_trade_filled'):
                     self._index_add(self._entry_match_index, key, entry)
                 self._cache = None
@@ -378,8 +410,10 @@ class SessionEntryStats:
                 self._entries[key] = entry
                 if entry['signal_active']:
                     self._remove_prune_index(key)
+                    self._completion_candidates.discard(key)
                 else:
                     self._mark_inactive(key)
+                    self._completion_candidates.add(key)
                 self._cache = None
         # This is a complete valid target snapshot, not a quote or short read gap.
         # Absence can mean close OR a signal data correction; do not invent a fill.
@@ -389,6 +423,7 @@ class SessionEntryStats:
             if self._entries[key]['signal_active']:
                 self._entries[key]['signal_active'] = False
                 self._mark_inactive(key)
+                self._completion_candidates.add(key)
                 self._cache = None
         self._active_keys = active_keys
         self._prune_entries()
@@ -480,9 +515,9 @@ class SessionEntryStats:
         candidates = [(live, archived) for live, archived in candidates if live is not None or archived is not None]
         candidates.sort(key=lambda pair: (pair[0] or pair[1])['entry_available_ms'], reverse=True)
         selected = candidates[:limit]
-        timing_revision = self.timings.diagnostic_revision(
-            [live for live, _ in selected if live is not None])
-        details = [(self._detail(live) if live is not None else archived)
+        live_details = [live for live, archived in selected if live is not None and archived is None]
+        timing_revision = self.timings.diagnostic_revision(live_details)
+        details = [(archived if archived is not None else self._detail(live))
                    for live, archived in selected]
         self._cache = {
             'started_at_epoch': self.started_at,

@@ -188,6 +188,44 @@ class DisplayTimingTests(unittest.TestCase):
                          (1,1,0))
         self.assertEqual(result['recent_unfilled_entries'],[])
 
+    def test_completed_miss_freezes_order_attempts_before_timing_prune(self):
+        stats=SessionEntryStats(started_at=0.)
+        entry=dict(symbol='JCTUSDT',position_id='session:JCTUSDT:180000:BASE',quantity=1.,
+            entry_bar_open_ms=180000,entry_available_ms=360000,strategy_leg='BASE')
+        stats.observe_signal(dict(signal_ready=True,signal_session_id='session',portfolio={},
+            target_positions=[entry]),status='valid',now=361.)
+        stats.timings.register('JCTUSDT','cid-jct',dict(order_bar_open_ms=180000,
+            strategy_leg='BASE',limit_price=1.),session_id='session')
+        stats.timings.mark_at('cid-jct','send',1_000_000,1.)
+        closed=dict(entry,exit_available_ms=540000)
+        stats.observe_signal(dict(signal_ready=True,signal_session_id='session',
+            portfolio={'recent_trades':[closed]},target_positions=[]),status='valid',now=541.)
+        stats.observe_owned_state({}, {})
+        stats.timings.prune_before_bar(360000)
+        detail=stats.snapshot()['recent_unfilled_entries'][0]
+        self.assertEqual(detail['order_attempts']['ordinary']['registered'],1)
+        self.assertEqual(detail['order_attempts']['ordinary']['sent'],1)
+        self.assertEqual(detail['order_attempts']['ordinary']['latest_id'],'cid-jct')
+        with patch.object(stats,'_detail',side_effect=AssertionError('completed miss recalculated')):
+            for _ in range(5):
+                self.assertIs(stats.snapshot()['recent_unfilled_entries'][0],detail)
+
+    def test_completed_miss_does_not_freeze_while_matching_order_is_tracked(self):
+        stats=SessionEntryStats(started_at=0.)
+        entry=dict(symbol='JCTUSDT',position_id='session:JCTUSDT:180000:BASE',quantity=1.,
+            entry_bar_open_ms=180000,entry_available_ms=360000,strategy_leg='BASE')
+        stats.observe_signal(dict(signal_ready=True,signal_session_id='session',portfolio={},
+            target_positions=[entry]),status='valid',now=361.)
+        closed=dict(entry,exit_available_ms=540000)
+        stats.observe_signal(dict(signal_ready=True,signal_session_id='session',
+            portfolio={'recent_trades':[closed]},target_positions=[]),status='valid',now=541.)
+        active_order=dict(symbol='JCTUSDT',order_bar_open_ms=180000,strategy_leg='BASE',
+            accounted_entry_qty=0.)
+        stats.observe_owned_state({}, {'cid':active_order})
+        self.assertNotIn(('JCTUSDT','180000:BASE'),stats._archived_unfilled)
+        stats.observe_owned_state({}, {})
+        self.assertIn(('JCTUSDT','180000:BASE'),stats._archived_unfilled)
+
     def test_session_entry_pruning_uses_expired_inactive_index(self):
         stats=SessionEntryStats(started_at=0.)
         entries=[dict(symbol=f'X{i}USDT',position_id=f'entry-{i}',quantity=1.,
