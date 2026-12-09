@@ -23,6 +23,8 @@ from .ws_diagnostics import ConnectionDiagnostics, ConnectLimiter, diagnosed_con
 
 LOG = logging.getLogger('v9711.depth_relay.sender')
 DEPTH_RELAY_DROP_RISE = 0.001
+BOOKTICKER_IPC_HOST = '127.0.0.1'
+BOOKTICKER_IPC_PORT = 18766
 
 
 class PushChannel:
@@ -108,6 +110,7 @@ class PushChannel:
                     if (group-1) % len(self.publisher.channels) == self.shard:
                         for symbol in symbols:
                             self.publisher._last_depth_bid.pop(symbol, None)
+                            self.publisher._last_bookticker_bid.pop(symbol, None)
                 for group, row in self.publisher.states.items():
                     if (group-1) % len(self.publisher.channels) == self.shard:
                         self.put(row)
@@ -151,9 +154,23 @@ class Publisher:
         self.groups, self.session = groups, uuid.uuid4().hex
         self.generation, self.states, self._ws_connections = {}, {}, {}
         self._last_depth_bid = {}
+        self._last_bookticker_bid = {}
+        self._relay_update_ids = {}
+        self._bookticker_symbol_group = {}
+        self._bookticker_groups = []
+        self._relay_symbol_group = {symbol: group for group, symbols in enumerate(groups, 1)
+                                    for symbol in symbols}
+        self._ipc_server = None
         self.channels = [PushChannel(self, i, queue_size=queue_size) for i in range(shards)]
 
     def publish(self, row):
+        # Depth and bookTicker raw IDs are independent. The existing receiver
+        # uses u only as a monotonic per-symbol relay watermark.
+        if row.get('t') == 'q':
+            symbol = row['s']
+            update_id = self._relay_update_ids.get(symbol, 0)+1
+            self._relay_update_ids[symbol] = update_id
+            row['u'] = update_id
         self.channels[(row['g']-1) % len(self.channels)].put(row)
 
     def publish_depth_quote(self, row):
@@ -178,11 +195,87 @@ class Publisher:
         channel.counts['depth_filtered'] += 1
         return False
 
+    def publish_bookticker(self, row):
+        symbol, group = row['s'], row['g']
+        channel = self.channels[(group-1) % len(self.channels)]
+        bid = float(row['b'])
+        previous = self._last_bookticker_bid.get(symbol)
+        self._last_bookticker_bid[symbol] = bid if bid > 0 else 0.
+        if bid <= 0 or previous is None or previous <= 0:
+            channel.counts['bookticker_baseline_forwarded'] += 1
+            self.publish(row)
+            return True
+        if bid < previous * (1. - DEPTH_RELAY_DROP_RISE):
+            channel.counts['bookticker_drop_forwarded'] += 1
+            self.publish(row)
+            return True
+        channel.counts['bookticker_filtered'] += 1
+        return False
+
+    async def _handle_bookticker_ipc(self, reader, writer):
+        try:
+            while True:
+                raw = await reader.readline()
+                if not raw:
+                    break
+                if len(raw) > wire.LIMIT:
+                    raise ValueError('oversized local bookTicker frame')
+                row = wire.json_codec.loads(raw)
+                if not isinstance(row, dict) or row.get('t') not in ('q', 'reset'):
+                    raise ValueError('invalid local bookTicker control/quote')
+                group = wire.integer(row.get('g'), 'group')
+                if group > max(self._bookticker_symbol_group.values(), default=0):
+                    raise ValueError('local bookTicker group out of range')
+                if row['t'] == 'reset':
+                    if group > len(self._bookticker_groups):
+                        raise ValueError('local bookTicker reset group out of range')
+                    for symbol in self._bookticker_groups[group-1]:
+                        self._last_bookticker_bid.pop(symbol, None)
+                    continue
+                symbol = row.get('s')
+                if self._bookticker_symbol_group.get(symbol) != group:
+                    raise ValueError('local bookTicker symbol/group mismatch')
+                row['g'] = self._relay_symbol_group[symbol]
+                row['epoch'] = self.generation.get(row['g'], 0)
+                self.publish_bookticker(row)
+        except Exception as exc:
+            LOG.warning('local bookTicker IPC rejected peer=%s error=%s: %s',
+                        writer.get_extra_info('peername'), type(exc).__name__, exc)
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+    async def serve_bookticker_ipc(self, host=BOOKTICKER_IPC_HOST, port=BOOKTICKER_IPC_PORT):
+        self._ipc_server = await asyncio.start_server(self._handle_bookticker_ipc, host, port,
+                                                       limit=wire.LIMIT)
+        LOG.info('local bookTicker IPC listening tcp://%s:%s', host, port)
+        async with self._ipc_server:
+            await self._ipc_server.serve_forever()
+
     def group_connected(self, group):
         self.generation[group] = self.generation.get(group, 0)+1
+        self._reset_group_market_state(group)
+        self._state(group, True, 'connected; waiting for fresh depth5')
+
+    def _reset_group_market_state(self, group):
         for symbol in self.groups[group-1]:
             self._last_depth_bid.pop(symbol, None)
-        self._state(group, True, 'connected; waiting for fresh depth5')
+            self._last_bookticker_bid.pop(symbol, None)
+            self._relay_update_ids.pop(symbol, None)
+
+    def reset_bookticker_group(self, group):
+        for symbol in self.groups[group-1]:
+            self._last_bookticker_bid.pop(symbol, None)
+
+    def reset_bookticker_baseline(self, symbols):
+        for symbol in symbols:
+            self._last_bookticker_bid.pop(symbol, None)
+
+    def configure_bookticker_groups(self, groups):
+        self._bookticker_groups = groups
+        self._bookticker_symbol_group = {symbol: group for group, symbols in enumerate(groups, 1)
+                                         for symbol in symbols}
 
     def group_failed(self, group, reason):
         self._state(group, False, reason[:300])
@@ -208,6 +301,7 @@ async def collect_group(symbols, publisher, group, stop, limiter, *, endpoint=BO
                 d.stage('SUBSCRIBE_SENT')
                 if startup_done is not None:
                     startup_done.set()
+                publisher.group_connected(group)
                 while not stop.is_set():
                     d.phase = 'RECEIVING'
                     raw = await recv()
@@ -248,9 +342,115 @@ async def collect_group(symbols, publisher, group, stop, limiter, *, endpoint=BO
             retry = min(retry*2, 30.)
 
 
+async def collect_bookticker_group(symbols, group, stop, limiter, *, ipc_host=BOOKTICKER_IPC_HOST,
+                                    ipc_port=BOOKTICKER_IPC_PORT, endpoint=BOOK_SUBSCRIBE_WS_BASE):
+    allowed, retry = set(symbols), 1.
+    while not stop.is_set():
+        d = ConnectionDiagnostics('bookTicker-relay', group, endpoint, True, len(symbols), None)
+        writer = None
+        try:
+            async with diagnosed_connection(websockets.connect, endpoint, d, limiter,
+                proxy=None, ping_interval=30, ping_timeout=20, open_timeout=15, close_timeout=3,
+                compression=None, max_queue=4096) as ws:
+                await asyncio.wait_for(ws.send(json.dumps(dict(method='SUBSCRIBE',
+                    params=[s.lower()+'@bookTicker' for s in symbols], id=group))), 15.)
+                reader, writer = await asyncio.wait_for(asyncio.open_connection(
+                    ipc_host, ipc_port, limit=wire.LIMIT), 5.)
+                writer.write(wire.encode(dict(t='reset', g=group))+b'\n')
+                await asyncio.wait_for(writer.drain(), .05)
+                recv = raw_receiver(ws)
+                d.stage('SUBSCRIBE_SENT')
+                previous = {}
+                while not stop.is_set():
+                    raw = await recv()
+                    received_ns, received_us = time.monotonic_ns(), time.time_ns()//1000
+                    d.wire(received_ns)
+                    message = json_loads(raw)
+                    if not isinstance(message, dict):
+                        raise ValueError('bookTicker response must be an object')
+                    if 'code' in message or 'error' in message:
+                        raise ValueError('bookTicker subscription error: '+str(message)[:300])
+                    if message.get('id') == group and 'result' in message:
+                        if message['result'] is not None:
+                            raise ValueError('unexpected bookTicker SUBSCRIBE result')
+                        d.acked = True
+                        d.stage('SUBSCRIBE_ACK')
+                        continue
+                    data = message.get('data', message)
+                    if not isinstance(data, dict) or data.get('e') != 'bookTicker':
+                        continue
+                    symbol = data.get('s')
+                    if symbol not in allowed:
+                        continue
+                    try:
+                        bid = float(data.get('b', 0))
+                        ask = float(data.get('a', 0))
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if not (bid > 0 and ask > bid):
+                        continue
+                    update_id = wire.integer(data.get('u'), 'u')
+                    prev = previous.get(symbol)
+                    previous[symbol] = bid
+                    if prev is not None and bid >= prev*(1.-DEPTH_RELAY_DROP_RISE):
+                        continue
+                    event_ms = wire.integer(data.get('E'), 'E')
+                    transaction_ms = wire.integer(data.get('T', event_ms), 'T')
+                    row = dict(t='q', g=group, epoch=0, s=symbol, u=update_id,
+                        E=event_ms, T=transaction_ms, b=str(data['b']), B=str(data['B']),
+                        a=str(data['a']), A=str(data['A']), r=received_us)
+                    writer.write(wire.encode(row)+b'\n')
+                    await asyncio.wait_for(writer.drain(), .05)
+                    d.valid(received_ns)
+                    if d.raw_count % 64 == 0:
+                        await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            d.failure(exc)
+            delay = retry+random.uniform(0., .25)
+            d.stage('RECONNECTING', retry_seconds=delay)
+            await asyncio.sleep(delay)
+            retry = min(retry*2, 30.)
+        finally:
+            if writer is not None:
+                writer.close()
+                with contextlib.suppress(Exception):
+                    await writer.wait_closed()
+
+
+async def run_bookticker(args):
+    groups = list(chunks(load_symbols(args.symbols_file), args.bookticker_group_size))
+    stop, limiter, tasks = asyncio.Event(), ConnectLimiter(), []
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError, RuntimeError):
+            loop.add_signal_handler(sig, stop.set)
+    async def start_groups():
+        for group, symbols in enumerate(groups, 1):
+            if stop.is_set():
+                break
+            tasks.append(asyncio.create_task(collect_bookticker_group(symbols, group, stop, limiter,
+                ipc_host=args.ipc_host, ipc_port=args.ipc_port), name=f'bookticker-relay-group-{group}'))
+            await asyncio.sleep(1.)
+    startup = asyncio.create_task(start_groups(), name='bookticker-relay-startup')
+    LOG.info('bookTicker relay target=local:%s:%s symbols=%s groups=%s', args.ipc_host,
+             args.ipc_port, sum(map(len, groups)), len(groups))
+    try:
+        await stop.wait()
+    finally:
+        stop.set()
+        startup.cancel()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(startup, *tasks, return_exceptions=True)
+
+
 async def run(args):
     groups = list(chunks(load_symbols(args.symbols_file), args.group_size))
     publisher, stop, limiter = Publisher(groups, args.shards), asyncio.Event(), ConnectLimiter()
+    publisher.configure_bookticker_groups(list(chunks(load_symbols(args.symbols_file),
+        args.bookticker_group_size)))
     secret = wire.secret_from_env(args.secret_file)
     loop = asyncio.get_running_loop()
     exit_reason = 'stop_requested'
@@ -263,8 +463,10 @@ async def run(args):
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError, RuntimeError):
             loop.add_signal_handler(sig, request_stop, sig)
-    tasks = [asyncio.create_task(channel.run(args.target, args.port, secret, stop),
-                                name=f'depth-relay-shard-{channel.shard}') for channel in publisher.channels]
+    tasks = [asyncio.create_task(publisher.serve_bookticker_ipc(args.ipc_host, args.ipc_port),
+                                name='bookticker-relay-ipc')]
+    tasks.extend(asyncio.create_task(channel.run(args.target, args.port, secret, stop),
+                                name=f'depth-relay-shard-{channel.shard}') for channel in publisher.channels)
     async def start_groups():
         for index, group in enumerate(groups, 1):
             if stop.is_set():
@@ -279,8 +481,9 @@ async def run(args):
                 LOG.error('depth5 group=%s startup exceeded 35s; continuing later groups',index)
             await asyncio.sleep(1.)
     startup = asyncio.create_task(start_groups(), name='depth5-startup')
-    LOG.info('depth5 relay target=%s:%s symbols=%s upstream_groups=%s shards=%s',
-             args.target, args.port, sum(map(len, groups)), len(groups), args.shards)
+    LOG.info('depth5 relay target=%s:%s symbols=%s upstream_groups=%s shards=%s bookTicker_ipc=%s:%s bookTicker_group_size=%s',
+             args.target, args.port, sum(map(len, groups)), len(groups), args.shards,
+             args.ipc_host, args.ipc_port, args.bookticker_group_size)
     try:
         while not stop.is_set():
             try:
@@ -327,11 +530,26 @@ def main():
     parser.add_argument('--port', type=int, default=wire.PORT)
     parser.add_argument('--symbols-file', type=Path, default=DEFAULT_SYMBOLS)
     parser.add_argument('--group-size', type=int, default=50)
+    parser.add_argument('--bookticker-group-size', type=int, default=135)
     parser.add_argument('--shards', type=int, default=2)
     parser.add_argument('--secret-file', type=Path)
+    parser.add_argument('--source', choices=('depth', 'bookticker'), default='depth')
+    parser.add_argument('--ipc-host', default=BOOKTICKER_IPC_HOST)
+    parser.add_argument('--ipc-port', type=int, default=BOOKTICKER_IPC_PORT)
     args = parser.parse_args()
+    if args.source == 'bookticker':
+        if not 1 <= args.bookticker_group_size <= 135:
+            parser.error('bookticker-group-size 1..135 required')
+        logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+        try:
+            asyncio.run(run_bookticker(args))
+        except KeyboardInterrupt:
+            pass
+        return 0
     if not wire.relay_address(args.target) or not 0 < args.port < 65536:
         parser.error('target must be a private/loopback or public unicast literal IP and port 1..65535')
+    if not wire.private_address(args.ipc_host) or not 0 < args.ipc_port < 65536:
+        parser.error('bookTicker IPC must bind a private/loopback IP and port 1..65535')
     if not 1 <= args.group_size <= 100 or not 1 <= args.shards <= 8:
         parser.error('group-size 1..100 and shards 1..8 required; match the Trade grouping')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')

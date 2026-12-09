@@ -45,7 +45,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(publisher.publish_depth_quote(row(100., 1)))
         self.assertFalse(publisher.publish_depth_quote(row(99.95, 2)))
         self.assertTrue(publisher.publish_depth_quote(row(99.8, 3)))
-        self.assertEqual([item['u'] for item in channel.queue.rows], [1, 3])
+        self.assertEqual([item['u'] for item in channel.queue.rows], [1, 2])
         self.assertEqual(channel.counts['depth_filtered'], 1)
         self.assertEqual(channel.counts['depth_drop_forwarded'], 1)
 
@@ -67,6 +67,67 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(publisher.publish_depth_quote(row(100.)))
         self.assertEqual(channel.counts['depth_invalid_forwarded'], 1)
         self.assertEqual(channel.counts['depth_baseline_forwarded'], 3)
+
+    def test_bookticker_filter_uses_its_own_baseline_and_shared_relay_sequence(self):
+        publisher = sender.Publisher([['XUSDT']], shards=1)
+        channel = publisher.channels[0]
+        class Queue:
+            def __init__(self): self.rows = []
+            def put_nowait(self, row): self.rows.append(row)
+            def qsize(self): return len(self.rows)
+        channel.queue = Queue()
+        def row(source_bid, exchange_u):
+            return dict(t='q', g=1, epoch=1, s='XUSDT', u=exchange_u, E=1, T=1,
+                        b=str(source_bid), B='2', a=str(source_bid*1.01), A='3', r=1)
+        publisher.publish_depth_quote(row(100., 500))
+        self.assertTrue(publisher.publish_bookticker(row(200., 1)))
+        self.assertFalse(publisher.publish_bookticker(row(199.9, 2)))
+        self.assertTrue(publisher.publish_bookticker(row(199.7, 3)))
+        self.assertEqual([item['u'] for item in channel.queue.rows], [1, 2, 3])
+        self.assertEqual([item['b'] for item in channel.queue.rows], ['100.0', '200.0', '199.7'])
+        publisher.reset_bookticker_baseline(['XUSDT'])
+        self.assertTrue(publisher.publish_bookticker(row(199.6, 4)))
+        self.assertEqual(channel.queue.rows[-1]['u'], 4)
+
+    def test_bookticker_ipc_maps_135_symbol_group_to_depth_relay_group(self):
+        publisher = sender.Publisher([['XUSDT'], ['YUSDT']], shards=1)
+        publisher.configure_bookticker_groups([['XUSDT', 'YUSDT']])
+        publisher.generation.update({1: 4, 2: 7})
+        channel = publisher.channels[0]
+        class Queue:
+            def __init__(self): self.rows = []
+            def put_nowait(self, row): self.rows.append(row)
+            def qsize(self): return len(self.rows)
+        channel.queue = Queue()
+        async def check():
+            reader = asyncio.StreamReader()
+            writer = Mock()
+            writer.get_extra_info.return_value = ('127.0.0.1', 1)
+            writer.wait_closed = AsyncMock()
+            reader.feed_data(wire.encode(dict(t='q', g=1, s='YUSDT', u=1, epoch=0,
+                E=int(time.time()*1000), T=int(time.time()*1000), b='2', B='1', a='2.1', A='1',
+                r=time.time_ns()//1000))+b'\n')
+            reader.feed_eof()
+            await publisher._handle_bookticker_ipc(reader, writer)
+        asyncio.run(check())
+        forwarded = channel.queue.rows[0]
+        self.assertEqual((forwarded['g'], forwarded['epoch'], forwarded['u']), (2, 7, 1))
+
+    def test_bookticker_ipc_reset_control_clears_only_its_135_symbol_group(self):
+        publisher = sender.Publisher([['XUSDT', 'YUSDT']], shards=1)
+        publisher.configure_bookticker_groups([['XUSDT'], ['YUSDT']])
+        publisher._last_bookticker_bid.update(XUSDT=10., YUSDT=20.)
+        async def check():
+            reader = asyncio.StreamReader()
+            writer = Mock()
+            writer.get_extra_info.return_value = ('127.0.0.1', 1)
+            writer.wait_closed = AsyncMock()
+            reader.feed_data(wire.encode(dict(t='reset', g=1))+b'\n')
+            reader.feed_eof()
+            await publisher._handle_bookticker_ipc(reader, writer)
+        asyncio.run(check())
+        self.assertNotIn('XUSDT', publisher._last_bookticker_bid)
+        self.assertEqual(publisher._last_bookticker_bid['YUSDT'], 20.)
 
     def test_public_destination_and_exact_source_ip_policy(self):
         for host in ('43.128.252.22','43.165.186.215','10.7.0.16','127.0.0.1','::1'):
@@ -91,6 +152,15 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(sender.main(),0)
         args=run.await_args.args[0]
         self.assertEqual((args.target,args.port,args.group_size,args.shards),('43.128.252.22',18765,50,2))
+
+    def test_bookticker_cli_runs_as_independent_local_ipc_producer(self):
+        with patch('sys.argv',['depth_relay','--source','bookticker']), \
+             patch.object(sender,'run_bookticker',new_callable=AsyncMock) as run, \
+             patch.object(sender.logging,'basicConfig'):
+            self.assertEqual(sender.main(),0)
+        args=run.await_args.args[0]
+        self.assertEqual((args.source,args.ipc_host,args.ipc_port,args.bookticker_group_size),
+                         ('bookticker','127.0.0.1',18766,135))
 
     def test_probe_cli_accepts_explicit_public_source(self):
         from scripts import probe_depth_relay as probe
@@ -423,6 +493,31 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         await writer.drain()
         return reader,writer,key
 
+    async def test_depth_and_filtered_bookticker_share_existing_relay_format(self):
+        publisher=sender.Publisher([['XUSDT']],1)
+        channel=publisher.channels[0]
+        self.tasks.append(asyncio.create_task(channel.run('127.0.0.1',self.server.port,SECRET,self.stop)))
+        await until(lambda:channel.phase=='STREAMING' and channel.queue is not None)
+        publisher.group_connected(1)
+        await until(lambda:self.server.counts['upstream_up']==1)
+        row=lambda bid,update:dict(t='q',g=1,epoch=publisher.generation[1],s='XUSDT',u=update,
+            E=int(time.time()*1000),T=int(time.time()*1000),b=str(bid),B='2',a=str(bid*1.01),A='3',
+            r=time.time_ns()//1000)
+        publisher.publish_depth_quote(row(100.,101))
+        publisher.publish_bookticker(row(50.,1))
+        publisher.publish_bookticker(row(49.98,2))
+        publisher.publish_bookticker(row(49.9,3))
+        await until(lambda:self.server.counts['quotes']==3)
+        self.assertEqual(self.server.counts['accepted'],3)
+        self.assertEqual(self.server.counts['duplicate_or_old'],0)
+        queued=[]
+        while not self.market.events.empty():
+            tick=self.market.events.get_nowait()
+            if tick is not None:
+                queued.append(tick.price)
+        self.assertEqual(queued,['100.0','50.0','49.9'])
+        self.assertEqual(publisher.channels[0].counts['bookticker_filtered'],1)
+
     async def test_authenticated_same_session_reconnect_replaces_open_socket_and_fences_old_quotes(self):
         reader,writer,key=await self.connect()
         self.assertTrue((await wire.read_control(reader))['ok'])
@@ -607,7 +702,8 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         publisher=sender.Publisher(self.market.book.groups,1)
         channel=publisher.channels[0]
         self.tasks.append(asyncio.create_task(channel.run('127.0.0.1',self.server.port,SECRET,self.stop)))
-        await until(lambda:channel.queue is not None)
+        await until(lambda:channel.phase=='STREAMING' and channel.queue is not None)
+        publisher.group_connected(1)
         requests=[]
         async def upstream(ws):
             requests.append(json.loads(await ws.recv()))
@@ -620,13 +716,13 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
             collector=asyncio.create_task(sender.collect_group(['XUSDT'],publisher,1,self.stop,
                 sender.ConnectLimiter(),endpoint=f'ws://127.0.0.1:{port}/public/ws'))
             self.tasks.append(collector)
-            await until(lambda:self.server.counts['quotes']==3)
+            await until(lambda:self.server.counts['quotes']==2)
             rows=[]
             while not self.market.events.empty():
                 self.market.decide(self.market.events.get_nowait(),lambda row:rows.append(row))
-            self.assertEqual([row.price for row in rows if row.source=='bid0'],['1.02','1.00','1.02'])
+            self.assertEqual([row.price for row in rows if row.source=='bid0'],['1.02','1.00'])
             self.assertEqual(requests[0]['params'],['xusdt@depth5@100ms'])
-            self.assertEqual(self.market.send_quote('XUSDT')['bid0'],1.02)
+            self.assertEqual(self.market.send_quote('XUSDT')['bid0'],1.00)
             collector.cancel()
             await asyncio.gather(collector,return_exceptions=True)
             await until(lambda:self.server.counts['upstream_down']>0)
