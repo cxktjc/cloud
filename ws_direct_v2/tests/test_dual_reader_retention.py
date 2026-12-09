@@ -77,8 +77,10 @@ class DualReaderRetentionTests(unittest.TestCase):
         self.h.h.case.now+=.7
         self.h.feedback()
         self.assertTrue(self.trade._dual_retention_only)  # File TTL has not expired.
-        for cid in pair:
-            self.assertNotIn(cid,self.trade.tracked)
+        pending = [cid for cid in pair if cid in self.trade.tracked]
+        self.assertTrue(pending)
+        for cid in pending:
+            self.assertTrue(self.trade.tracked[cid]['cancel_requested'])
             self.assertEqual(self.trade.session_entries.timings.order(cid)['cancel_reason'],'order_bar_expired')
 
     def test_unchanged_stall_logs_once_then_fresh_read_recovers_without_resend(self):

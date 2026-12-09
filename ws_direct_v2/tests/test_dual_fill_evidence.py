@@ -203,7 +203,7 @@ class DualFillEvidenceTests(unittest.TestCase):
         self.assertTrue(self.trade.ledger.owns_client(self.cid))
 
     def test_cancel_callbacks_drain_and_unblock_another_same_symbol_cancel(self):
-        io=NetworkIO(workers=2)
+        io=NetworkIO(workers=2,cancel_clock=time.perf_counter)
         self.trade._network_io=self.trade.client.network_io=io
         base=next(cid for cid,row in self.trade.tracked.items() if row['strategy_leg']=='BASE')
         self.trade.client.cancel=Mock(side_effect=lambda **kw:self.result()

@@ -94,7 +94,9 @@ class DualQueueAuditTests(unittest.TestCase):
         timing=self.trade.session_entries.timings.order(cid)
         self.assertEqual(timing['cancel_reason'],'order_bar_expired')
         self.assertIn('cancel_requested_epoch_ms',timing)
-        self.assertEqual(self.trade.client.cancel.call_count,2)
+        self.assertEqual(self.trade.client.cancel.call_count,1)  # Sync fallback sends one due cancel.
+        self.assertIn(cid,self.trade.tracked)  # Unknown cancel fate keeps exact identity reserved.
+        self.assertTrue(self.trade.tracked[cid]['cancel_requested'])
 
     def test_confirmed_absence_retains_send_evidence_without_not_sent_claim(self):
         self.h.h.event()
@@ -154,7 +156,7 @@ class DualQueueAuditTests(unittest.TestCase):
         text=TradeTerminalView()._format(feedback)
         self.assertIn('当前dual按精确CID异步发送',text)
         self.assertIn('前笔返回后间隔1.5s',text)
-        self.assertIn('原bar/腿到期及风控/平仓相关撤单立即处理',text)
+        self.assertIn('普通单3m到期立即登记、单笔串行发送',text)
 
 
 if __name__=='__main__':unittest.main()

@@ -67,6 +67,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_reservation_log = ReservationLog(LOG)
         self._dual_sync_cancel_after = float('-inf')
         self._dual_opportunity_bars = OrderedDict()
+        self._dual_opportunity_seen = OrderedDict()
         self._dual_capacity_wait = OrderedDict()
         self._dual_touch_events = OrderedDict()
         self._dual_capacity_retry_queue = deque()
@@ -106,7 +107,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         times.extend(max(float(row.get('cancel_not_before_epoch') or 0),
                          float(row.get('cancel_retry_after') or 0),
                          now+max(0.,self._dual_sync_cancel_after-time.monotonic())
-                             if self._network_io is None and not row.get('cancel_urgent_reason') else 0.)
+                             if self._network_io is None and row.get('cancel_urgent_reason') in (None, 'order_bar_expired') else 0.)
                      for cid, row in self.tracked.items() if row.get('cancel_requested')
                      and not (self._network_io is not None and
                               self._network_io.contains(('cancel', row['symbol'], cid))))
@@ -486,10 +487,11 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             return
         key = ('cancel', row['symbol'], cid)
         now = time.time()
-        urgent = reason in ('order_bar_expired', 'signal_follow_due', 'signal_follow_overflow',
+        urgent = reason in ('signal_follow_due', 'signal_follow_overflow',
             'position_cap_reached', 'actual_gross_cap_reached', 'close_partial_entry_first',
             'external_flat_pending_entry')
-        deadline_reason = ('signal_follow_due' if now >= row['exit_due_epoch'] else
+        deadline_reason = ('order_bar_expired' if reason == 'order_bar_expired' else
+            'signal_follow_due' if now >= row['exit_due_epoch'] else
             'order_bar_expired' if not row.get('signal_follow') and
                 now*1000 >= row['order_bar_open_ms']+cfg.BAR_MS else None)
         urgent_reason = reason if urgent else deadline_reason
@@ -508,22 +510,25 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                      row['symbol'], row['strategy_leg'], cid, bool(row.get('signal_follow')), reason,
                      row['order_bar_open_ms'], row['exit_due_epoch'], status,
                      bool(payload.get('signal_ready')), row['qty'], row['submitted_limit_price'], delay)
-        urgent_changed = bool(urgent_reason and not row.get('cancel_urgent_reason'))
+        previous = row.get('cancel_urgent_reason')
+        urgent_changed = bool(urgent_reason and (not previous or
+            previous == 'order_bar_expired' and urgent_reason != previous))
         if urgent_changed:
             row.update(cancel_not_before_epoch=now, cancel_urgent_reason=urgent_reason)
             self.session_entries.timings.outcome(cid, cancel_override_reason=urgent_reason)
-        self.session_entries.timings.outcome(cid,cancel_reason=reason)
+        if first_request:
+            self.session_entries.timings.outcome(cid,cancel_reason=reason)
+        paced = row.get('cancel_urgent_reason') in (None, 'order_bar_expired')
         if first_request or urgent_changed:
             self.ledger.save()
             self._publish_entry_gate()
         if self._network_io is not None and self._network_io.contains(key):
-            if urgent_changed:
+            if urgent_changed and not paced:
                 self._network_io.expedite_entry_cancel(key)
             return
         if now < max(float(row.get('cancel_not_before_epoch') or 0),
                      float(row.get('cancel_retry_after') or 0)):
             return  # Owner timer; no sleeping worker and no new registration/send permission.
-        paced = not row.get('cancel_urgent_reason')
         if paced and self._network_io is None and time.monotonic() < self._dual_sync_cancel_after:
             return
         row['cancel_retry_after'] = now+5.
@@ -1270,6 +1275,12 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         if not bar:
             return
         row = self._dual_opportunity_bars.setdefault(bar, {'owner_events': 0, 'registered': 0, 'blocked': {}})
+        if key == 'owner_events':
+            seen = self._dual_opportunity_seen.setdefault(bar, set())
+            symbol = candidate.get('symbol')
+            if symbol in seen:
+                return
+            seen.add(symbol)
         if key.startswith('blocked:'):
             reason = key[8:]
             row['blocked'][reason] = row['blocked'].get(reason, 0) + amount
@@ -1277,7 +1288,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             row[key] = row.get(key, 0) + amount
         self._dual_opportunity_bars.move_to_end(bar)
         while len(self._dual_opportunity_bars) > 60:
-            self._dual_opportunity_bars.popitem(last=False)
+            old_bar, _ = self._dual_opportunity_bars.popitem(last=False)
+            self._dual_opportunity_seen.pop(old_bar, None)
 
     def _dual_opportunity_snapshot(self, now):
         current = int(now * 1000) // cfg.BAR_MS * cfg.BAR_MS
@@ -1412,18 +1424,19 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             with self.entry_cancel_plan():
                 self._maintain_dual_follows(now)
                 self._maintenance_checkpoint('follow_orders')
-                for cid, row in list(self.tracked.items()):
+                for index, (cid, row) in enumerate(tuple(self.tracked.items()), 1):
                     if row.get('signal_follow'):
-                        continue  # Active exact Signal targets govern follow lifetime.
-                    reason = ('order_bar_expired' if now*1000 >= row['order_bar_open_ms']+cfg.BAR_MS
-                        else 'dual_signal_invalid' if status != 'valid' and not self._dual_retention_only
-                        else 'dual_signal_not_ready' if not payload.get('signal_ready')
-                        else 'dual_plan_withdrawn' if not self._plan_retained(row) else None)
+                        reason = row.get('cancel_reason') if row.get('cancel_requested') else None
+                    else:
+                        reason = ('order_bar_expired' if now*1000 >= row['order_bar_open_ms']+cfg.BAR_MS
+                            else 'dual_signal_invalid' if status != 'valid' and not self._dual_retention_only
+                            else 'dual_signal_not_ready' if not payload.get('signal_ready')
+                            else 'dual_plan_withdrawn' if not self._plan_retained(row)
+                            else row.get('cancel_reason') if row.get('cancel_requested') else None)
                     if reason:
                         self._cancel_entry(cid, reason)
-                for cid, row in list(self.tracked.items()):
-                    if row.get('cancel_requested'):
-                        self._cancel_entry(cid, row['cancel_reason'])
+                    if index % 16 == 0:
+                        time.sleep(0)  # Let quote/network threads run during a large expiry wave.
             self._check_exits(self._risk_prices(), now)
             self._retry_dual_capacity_waiters(now)
             self._retry_dual_touches(now)

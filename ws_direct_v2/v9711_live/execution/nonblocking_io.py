@@ -133,7 +133,8 @@ class NetworkIO(EntryCancelPacing):
             # One new job needs one idle worker. Waking all 19 on every entry
             # creates avoidable GIL/condition contention during a burst.
             if ready is None or ready.done():
-                self._condition.notify(1)
+                if not (entry_cancel and self._entry_cancel_hold):
+                    self._condition.notify(1)
             else:
                 count = self._watched_ready.get(ready, 0)
                 self._watched_ready[ready] = count + 1
@@ -348,6 +349,10 @@ class NetworkIO(EntryCancelPacing):
         count = len(eligible)-queries+min(queries, query_slots)
         if count:
             self._condition.notify(min(count, self.worker_count))
+        elif self._entry_cancel_timeout() is not None:
+            # The last callback may have retired the running cancel after all
+            # workers went idle. Let one worker arm the next deadline.
+            self._condition.notify(1)
 
     def _loop(self) -> None:
         try:

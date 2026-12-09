@@ -119,13 +119,48 @@ class DualCancelPacingTests(unittest.TestCase):
     def test_bar_expiry_upgrades_queued_cancel_during_quiet_period(self):
         self.cancel_broker()
         cid = self.cid('N0USDT')
+        second = self.cid('N1USDT')
         self.io._entry_cancel_after = self.clock[0]+60
         self.trade._cancel_entry(cid,'dual_plan_withdrawn')
         self.assertEqual(len(self.io.health()['entry_cancel_pacing']['queued']),1)
         self.h.case.now = self.h.case.bar/1000+180
         self.trade._cancel_entry(cid,'order_bar_expired')
+        self.assertEqual(self.io._entry_cancel_after,160.)
+        self.clock[0] = 160.
+        self.wake()
         self.until(lambda:cid not in self.trade.tracked)
-        self.assertEqual(self.calls,[(cid,100.)])
+        self.assertEqual(self.calls,[(cid,160.)])
+        self.trade._cancel_entry(second,'order_bar_expired')
+        self.until(lambda:len(self.calls)==1)
+        self.clock[0] = 161.499
+        self.wake()
+        self.assertEqual(len(self.calls),1)
+        self.clock[0] = 161.5
+        self.wake()
+        self.until(lambda:second not in self.trade.tracked)
+        self.assertEqual(self.calls,[(cid,160.),(second,161.5)])
+
+    def test_due_bar_maintenance_marks_batch_but_sends_only_one_cancel(self):
+        self.cancel_broker()
+        self.h.case.now = self.h.case.bar/1000+180
+        self.trade.step(now=self.h.case.now)
+        rows = [row for row in self.trade.tracked.values() if not row.get('signal_follow')]
+        self.assertGreaterEqual(len(rows), 4)
+        self.assertTrue(all(row.get('cancel_requested') for row in rows))
+        self.until(lambda:len(self.calls)==1)
+        self.assertEqual(len(self.calls),1)
+        active = self.io.health()['entry_cancel_pacing']['active']
+        queued = self.io.health()['entry_cancel_pacing']['queued']
+        self.assertLessEqual(len(active),1)
+        self.assertGreaterEqual(len(queued)+len(active),len(rows)-1)
+        self.assertTrue(all(self.trade.ledger.owns_client(item['client_order_id']) for item in queued))
+        for n in range(2, len(rows)+1):
+            self.until(lambda:len(self.trade.tracked)==len(rows)-(n-1))
+            self.clock[0] += 1.5
+            self.wake()
+            self.until(lambda:len(self.calls)==n)
+        self.until(lambda:not self.trade.tracked)
+        self.assertEqual([stamp for _,stamp in self.calls], [100.+1.5*i for i in range(len(rows))])
 
     def test_fill_prunes_unsent_cancel_without_consuming_interval(self):
         self.cancel_broker()
