@@ -22,7 +22,7 @@ from .ticker_ws import DEFAULT_SYMBOLS, BOOK_SUBSCRIBE_WS_BASE, chunks, load_sym
 from .ws_diagnostics import ConnectionDiagnostics, ConnectLimiter, diagnosed_connection
 
 LOG = logging.getLogger('v9711.depth_relay.sender')
-DEPTH_RELAY_DROP_RISE = 0.001
+DEPTH_RELAY_DROP_RISE = 0.0005
 BOOKTICKER_IPC_HOST = '127.0.0.1'
 BOOKTICKER_IPC_PORT = 18766
 
