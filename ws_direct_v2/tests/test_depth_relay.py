@@ -29,6 +29,45 @@ def quote(symbol='XUSDT', bid='1.01', u=1, group=1, epoch=1, age_ms=0):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_sender_filters_adjacent_non_drop_and_forwards_drop_over_point_one_percent(self):
+        publisher = sender.Publisher([['XUSDT']], shards=1)
+        channel = publisher.channels[0]
+        class Queue:
+            def __init__(self):
+                self.rows = []
+            def put_nowait(self, row):
+                self.rows.append(row)
+            def qsize(self):
+                return len(self.rows)
+        channel.queue = Queue()
+        def row(bid, update):
+            return dict(t='q', g=1, s='XUSDT', b=str(bid), B='2', a=str(bid*1.01), A='3', u=update)
+        self.assertTrue(publisher.publish_depth_quote(row(100., 1)))
+        self.assertFalse(publisher.publish_depth_quote(row(99.95, 2)))
+        self.assertTrue(publisher.publish_depth_quote(row(99.8, 3)))
+        self.assertEqual([item['u'] for item in channel.queue.rows], [1, 3])
+        self.assertEqual(channel.counts['depth_filtered'], 1)
+        self.assertEqual(channel.counts['depth_drop_forwarded'], 1)
+
+    def test_sender_forwards_invalid_book_and_resets_baseline_on_reconnect(self):
+        publisher = sender.Publisher([['XUSDT']], shards=1)
+        channel = publisher.channels[0]
+        class Queue:
+            def __init__(self): self.rows = []
+            def put_nowait(self, row): self.rows.append(row)
+            def qsize(self): return len(self.rows)
+        channel.queue = Queue()
+        def row(bid, bqty='2', update=1):
+            return dict(t='q', g=1, s='XUSDT', b=str(bid), B=bqty, a='102', A='3', u=update)
+        publisher.publish_depth_quote(row(100.))
+        self.assertTrue(publisher.publish_depth_quote(row(0., '0', 2)))
+        self.assertTrue(publisher.publish_depth_quote(row(100., update=3)))
+        publisher.group_connected(1)
+        self.assertIsNone(publisher._last_depth_bid.get('XUSDT'))
+        self.assertTrue(publisher.publish_depth_quote(row(100.)))
+        self.assertEqual(channel.counts['depth_invalid_forwarded'], 1)
+        self.assertEqual(channel.counts['depth_baseline_forwarded'], 3)
+
     def test_public_destination_and_exact_source_ip_policy(self):
         for host in ('43.128.252.22','43.165.186.215','10.7.0.16','127.0.0.1','::1'):
             self.assertTrue(wire.relay_address(host),host)

@@ -22,6 +22,7 @@ from .ticker_ws import DEFAULT_SYMBOLS, BOOK_SUBSCRIBE_WS_BASE, chunks, load_sym
 from .ws_diagnostics import ConnectionDiagnostics, ConnectLimiter, diagnosed_connection
 
 LOG = logging.getLogger('v9711.depth_relay.sender')
+DEPTH_RELAY_DROP_RISE = 0.001
 
 
 class PushChannel:
@@ -103,6 +104,10 @@ class PushChannel:
                 self.phase = 'STREAMING'
                 self.writer = writer
                 queue = self.queue = asyncio.Queue(self.queue_size)
+                for group, symbols in enumerate(self.publisher.groups, 1):
+                    if (group-1) % len(self.publisher.channels) == self.shard:
+                        for symbol in symbols:
+                            self.publisher._last_depth_bid.pop(symbol, None)
                 for group, row in self.publisher.states.items():
                     if (group-1) % len(self.publisher.channels) == self.shard:
                         self.put(row)
@@ -145,13 +150,38 @@ class Publisher:
     def __init__(self, groups, shards=2, *, queue_size=2048):
         self.groups, self.session = groups, uuid.uuid4().hex
         self.generation, self.states, self._ws_connections = {}, {}, {}
+        self._last_depth_bid = {}
         self.channels = [PushChannel(self, i, queue_size=queue_size) for i in range(shards)]
 
     def publish(self, row):
         self.channels[(row['g']-1) % len(self.channels)].put(row)
 
+    def publish_depth_quote(self, row):
+        symbol, group = row['s'], row['g']
+        channel = self.channels[(group-1) % len(self.channels)]
+        bid = float(row['b'])
+        previous = self._last_depth_bid.get(symbol)
+        if not (bid > 0 and float(row['B']) > 0 and float(row['a']) > 0 and float(row['A']) > 0):
+            self._last_depth_bid[symbol] = 0.
+            channel.counts['depth_invalid_forwarded'] += 1
+            self.publish(row)
+            return True
+        self._last_depth_bid[symbol] = bid
+        if previous is None or previous <= 0:
+            channel.counts['depth_baseline_forwarded'] += 1
+            self.publish(row)
+            return True
+        if bid < previous * (1. - DEPTH_RELAY_DROP_RISE):
+            channel.counts['depth_drop_forwarded'] += 1
+            self.publish(row)
+            return True
+        channel.counts['depth_filtered'] += 1
+        return False
+
     def group_connected(self, group):
         self.generation[group] = self.generation.get(group, 0)+1
+        for symbol in self.groups[group-1]:
+            self._last_depth_bid.pop(symbol, None)
         self._state(group, True, 'connected; waiting for fresh depth5')
 
     def group_failed(self, group, reason):
@@ -197,7 +227,7 @@ async def collect_group(symbols, publisher, group, stop, limiter, *, endpoint=BO
                         continue
                     row = wire.depth5_quote(message, allowed, group, publisher.generation[group], received_us)
                     if row is not None:
-                        publisher.publish(row)
+                        publisher.publish_depth_quote(row)
                         if float(row['b']) > 0 and float(row['B']) > 0:
                             d.valid(received_ns)
                     if d.raw_count % 64 == 0:
