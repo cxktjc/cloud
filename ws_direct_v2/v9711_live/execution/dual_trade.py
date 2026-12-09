@@ -987,6 +987,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 return False
         plans = self._rotation_plans(symbol,now)
         if not plans:
+            self._record_dual_admission_failure(symbol, 'entry_bar_expired_before_admission')
             return False
         # An accepted/unknown member already blocks a second ordinary pair.
         # Resolve that exact identity before reading three feeds or valuing
@@ -1011,7 +1012,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         paired = 'NEW' in plans and 'BASE' in plans
         if paired:
             candidates = [plans[leg] for leg in ('NEW','BASE')]
-            if any(not r['order_bar_open_ms'] <= now*1000 < r['order_bar_open_ms']+cfg.BAR_MS
+            if any(not r['order_bar_open_ms'] <= now*1000 < r['order_bar_open_ms']+cfg.BAR_MS+cfg.ENTRY_BAR_ADMISSION_GRACE_MS
                    for r in candidates):
                 return False
             if any(past and (not past.get('retry') or now < past.get('retry_after',0))
@@ -1080,7 +1081,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                     symbol,plan_bar,','.join(reserved[0]['pair_admitted_by']),','.join(reserved[0]['pair_members']))
             for leg in ('NEW', 'BASE'):
                 candidate = plans.get(leg)
-                if not candidate or not candidate['order_bar_open_ms'] <= now*1000 < candidate['order_bar_open_ms']+cfg.BAR_MS:
+                if not candidate or not candidate['order_bar_open_ms'] <= now*1000 < candidate['order_bar_open_ms']+cfg.BAR_MS+cfg.ENTRY_BAR_ADMISSION_GRACE_MS:
                     continue
                 past = self.ledger.state['dual_entry_outcomes'].get(candidate['plan_key'])
                 if past and (not past.get('retry') or now < past.get('retry_after', 0)):

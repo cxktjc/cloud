@@ -13,7 +13,7 @@ def check_dual_gate(gate, symbol, cid, bar_ms, *, now):
         raise EntrySendGateRejection('dual_entry_gate_changed')
     following = bool(row and row.get('signal_follow'))
     active = (bar_ms+cfg.BAR_MS <= now*1000 < float(row.get('exit_due_epoch') or 0)*1000
-              if following else bar_ms <= now*1000 < bar_ms+cfg.BAR_MS)
+              if following else bar_ms <= now*1000 < bar_ms+cfg.BAR_MS+cfg.ENTRY_BAR_ADMISSION_GRACE_MS)
     if (not gate.get('ready')
             or row.get('symbol') != symbol or row.get('bar_ms') != bar_ms
             or cid not in gate.get('allowed', ())

@@ -116,6 +116,10 @@ DB_SETTLE_SECONDS = env_float('V9711_LIVE_DB_SETTLE_SECONDS', 4.0)
 # A status bar is only a frozen planning reference. It stops being an active
 # order interval at open_time + 2*3m (its own close plus one next-bar open).
 ORDER_BAR_LIFETIME_MS = 2 * BAR_MS
+# Allow a short bounded window for Signal confirmation and local scheduling at the 3m boundary.
+ENTRY_BAR_ADMISSION_GRACE_MS = env_int('V9711_LIVE_ENTRY_BAR_ADMISSION_GRACE_MS', 10_000)
+if not 0 <= ENTRY_BAR_ADMISSION_GRACE_MS <= 30_000:
+    raise ValueError("Require entry admission grace in [0, 30000] ms")
 
 # Current-bar pending order policy. Signed gap includes all below-limit prices.
 # Signal publishes eligible candidates up to +1.85%; trade admits the
@@ -129,8 +133,8 @@ BOOTSTRAP_PLACE_GAP = 0.0185
 FILL_PLACE_GAP = 0.0165
 BOOTSTRAP_PENDING_ORDERS = 5
 SIGNAL_DISCOVERY_GAP = BOOTSTRAP_PLACE_GAP
-DUAL_BASE_BOOTSTRAP_PLACE_GAP = 0.0215
-DUAL_BASE_FILL_PLACE_GAP = 0.0195
+DUAL_BASE_BOOTSTRAP_PLACE_GAP = 0.0245
+DUAL_BASE_FILL_PLACE_GAP = 0.0245
 if not (0 <= PLACE_GAP <= FILL_PLACE_GAP <= BOOTSTRAP_PLACE_GAP < 1):
     raise ValueError('Require strict <= fill <= bootstrap pending-entry gaps')
 if not (BOOTSTRAP_PLACE_GAP <= DUAL_BASE_FILL_PLACE_GAP

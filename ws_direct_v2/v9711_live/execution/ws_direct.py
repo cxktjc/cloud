@@ -207,7 +207,7 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
             entry = gate.get('dual_entries', {}).get(cid) or {}
             bar = touch.get('bar_ms')
             if (touch.get('symbol') != symbol or entry.get('bar_ms') != bar
-                    or not isinstance(bar,int) or not bar <= time.time()*1000 < bar+cfg.BAR_MS
+                    or not isinstance(bar,int) or not bar <= time.time()*1000 < bar+cfg.BAR_MS+cfg.ENTRY_BAR_ADMISSION_GRACE_MS
                     or not 0 < self._finite(touch.get('price')) <= self._finite(touch.get('limit'))
                     or not bar <= self._finite(touch.get('exchange_ms')) < bar+cfg.BAR_MS
                     or cid not in gate.get('allowed', ())):

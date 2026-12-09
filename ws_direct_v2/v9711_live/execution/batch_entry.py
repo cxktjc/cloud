@@ -87,8 +87,10 @@ class BatchEntryMixin:
                 following = follow_send_allowed(gate, symbol, cid, bar, now=time.time())
         detail = self._checked_entry_quote(symbol, cid, float(row['limit_price'])) if check_quotes else {}
         from .. import config as cfg
-        if not following and not bar <= time.time() * 1000 < bar + cfg.BAR_MS:
-            raise ConfirmedSubmitRejection('entry order bar expired/not active before batch send')
+        dual_contract = bool(getattr(self.network_io, '_entry_gate', getattr(self, 'entry_gate', {})).get('dual_contract'))
+        if not following and not bar <= time.time() * 1000 < bar + cfg.BAR_MS + (
+                cfg.ENTRY_BAR_ADMISSION_GRACE_MS if dual_contract else 0):
+            raise ConfirmedSubmitRejection("entry order bar expired/not active before batch send")
         if time.monotonic() < self._broker_rate_limit_until_mono:
             raise ConnectionError('trade broker rate limit cooldown; no batch request sent')
         return detail

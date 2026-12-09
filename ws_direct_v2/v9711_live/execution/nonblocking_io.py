@@ -251,7 +251,7 @@ class NetworkIO(EntryCancelPacing):
             for due in gate.get('position_exit_due_epochs', ())
         )
         now_ms = now * 1000
-        close_ms = bar_ms + gate.get('bar_length_ms', 0)
+        close_ms = bar_ms + gate.get('bar_length_ms', 0) + cfg.ENTRY_BAR_ADMISSION_GRACE_MS
         if self._closed:
             raise EntrySendGateRejection('entry_worker_closed')
         if not gate.get('ready'):

@@ -730,9 +730,11 @@ class ExchangeClient(BatchEntryMixin):
                     following = follow_send_allowed(gate, symbol, client_order_id,
                                                     int(order_bar_open_ms or 0), now=time.time())
             detail = self._checked_entry_quote(symbol.upper(), client_order_id, limit_price)
+            dual_contract = bool(getattr(self, 'entry_gate', {}).get('dual_contract'))
             if not following and order_bar_open_ms is not None and not (
                     order_bar_open_ms > 0
-                    and order_bar_open_ms <= time.time() * 1000 < order_bar_open_ms + cfg.BAR_MS):
+                    and order_bar_open_ms <= time.time() * 1000 < order_bar_open_ms + cfg.BAR_MS
+                    + (cfg.ENTRY_BAR_ADMISSION_GRACE_MS if dual_contract else 0)):
                 raise ConfirmedSubmitRejection('entry order bar expired/not active before send')
             send_quote = detail
         result = self._broker_call(

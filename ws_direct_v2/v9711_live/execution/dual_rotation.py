@@ -1,4 +1,4 @@
-﻿"""Restore distance comparison for exact ordinary NEW/BASE order groups."""
+"""Restore distance comparison for exact ordinary NEW/BASE order groups."""
 import logging
 
 from .. import config as cfg
@@ -22,8 +22,10 @@ class DualRotationMixin:
 
     def _rotation_plans(self, symbol, now):
         plans = self._dual_templates.get(symbol, {})
-        return plans if plans and len({r['order_bar_open_ms'] for r in plans.values()}) == 1 and all(r['order_bar_open_ms'] <= now*1000 <
-            r['order_bar_open_ms']+cfg.BAR_MS for r in plans.values()) else {}
+        grace = cfg.ENTRY_BAR_ADMISSION_GRACE_MS
+        return plans if plans and len({r["order_bar_open_ms"] for r in plans.values()}) == 1 and all(
+            r["order_bar_open_ms"] <= now*1000 < r["order_bar_open_ms"]+cfg.BAR_MS+grace
+            for r in plans.values()) else {}
 
     def _rotation_note(self, reason, **details):
         self._dual_rotation_last = dict(reason=reason, **details)

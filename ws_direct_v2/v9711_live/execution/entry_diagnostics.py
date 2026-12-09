@@ -78,6 +78,7 @@ REASONS = {
     'dual_no_admission_quote': 'tick/bid0没有有效准入报价，尚未登记',
     'dual_position_valuation_unavailable': '已有持仓缺有效估值，暂停新开仓',
     'dual_admission_distance_rejected': '本次报价未通过首次准入或相对换单条件，尚未登记',
+    'entry_bar_expired_before_admission': 'entry bar expired before admission',
     'order_bar_expired_before_submit': '入场 bar 已过期',
     'admission_quote_expired': '历史记录：报价时龄拦截（已移除）',
     'quote_unavailable_both_sources': 'tick/bid0均无有效价格或连接已失效',
