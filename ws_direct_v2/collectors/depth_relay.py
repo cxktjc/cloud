@@ -489,9 +489,16 @@ async def run(args):
             try:
                 await asyncio.wait_for(stop.wait(), 5.)
             except asyncio.TimeoutError:
-                LOG.info('relay statistics channels=%s', [dict(c.counts, shard=c.shard,
-                    queue=c.queue.qsize() if c.queue else 0, connected=c.queue is not None,
-                    phase=c.phase, last_failure_phase=c.last_failure_phase) for c in publisher.channels])
+                channel_stats = []
+                for channel in publisher.channels:
+                    counts = channel.counts
+                    channel_stats.append(dict(counts, shard=channel.shard,
+                        bookticker_forwarded=(counts['bookticker_baseline_forwarded']+
+                                              counts['bookticker_drop_forwarded']),
+                        queue=channel.queue.qsize() if channel.queue else 0,
+                        connected=channel.queue is not None, phase=channel.phase,
+                        last_failure_phase=channel.last_failure_phase))
+                LOG.info('relay statistics channels=%s', channel_stats)
             if stop.is_set():
                 break
             if startup.done():

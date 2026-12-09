@@ -88,6 +88,10 @@ class ProtocolTests(unittest.TestCase):
         publisher.reset_bookticker_baseline(['XUSDT'])
         self.assertTrue(publisher.publish_bookticker(row(199.6, 4)))
         self.assertEqual(channel.queue.rows[-1]['u'], 4)
+        counts = channel.counts
+        self.assertEqual(counts['bookticker_baseline_forwarded']+
+                         counts['bookticker_drop_forwarded'], 3)
+        self.assertEqual(counts['bookticker_filtered'], 1)
 
     def test_bookticker_ipc_maps_135_symbol_group_to_depth_relay_group(self):
         publisher = sender.Publisher([['XUSDT'], ['YUSDT']], shards=1)
