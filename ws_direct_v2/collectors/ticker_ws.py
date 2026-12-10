@@ -21,6 +21,7 @@ import tempfile
 import time
 import inspect
 from functools import partial
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -235,37 +236,51 @@ async def consume_group(
     stop: asyncio.Event, group_index: int, stream_kind='aggTrade', subscribe=False,
     startup_done: asyncio.Event | None = None, diagnostic_observer=None,
     connect_kwargs=None, connect_limiter=None, retry_jitter=.25, max_queue=4096,
+    subscriptions=None,
 ) -> None:
+    if subscriptions is not None and not subscribe:
+        raise ValueError('dynamic subscriptions require SUBSCRIBE transport')
     retry = 1.0
     endpoints = endpoint_candidates(base, stream_kind, subscribe=subscribe)
     endpoint_index = 0
-    allowed = set(group)
+    allowed = set(group) if subscriptions is None else set()
     traces = set()
     while not stop.is_set():
+        if subscriptions is not None:
+            await subscriptions.wait_nonempty()  # No startup universe subscription or polling.
+            if stop.is_set():
+                break
         started = time.monotonic()
         selected_base = endpoints[endpoint_index % len(endpoints)]
         received = False
         connected_at = None
         raw_count = valid_count = 0
+        symbol_count = len(group) if subscriptions is None else len(subscriptions.desired)
         diagnostic = ConnectionDiagnostics(stream_kind, group_index, selected_base,
-            subscribe, len(group), state, diagnostic_observer, traces)
+            subscribe, symbol_count, state, diagnostic_observer, traces)
         try:
             url = selected_base if subscribe else stream_url(group, selected_base, stream_kind)
             LOG.info("market stream=%s group=%s connecting symbols=%s endpoint=%s proxy=disabled/direct subscription=%s",
-                     stream_kind, group_index, len(group), selected_base, 'SUBSCRIBE' if subscribe else 'URL')
+                     stream_kind, group_index, symbol_count, selected_base, 'SUBSCRIBE' if subscribe else 'URL')
             options = dict(binance_network.websocket_connect_kwargs(), **(connect_kwargs or {}))
             options['proxy'] = None
             async with diagnosed_connection(websockets.connect,
                 url, diagnostic, connect_limiter, ping_interval=ping_interval, ping_timeout=ping_timeout,
                 open_timeout=15, close_timeout=3, max_queue=max_queue, compression=None,
                 **options,
-            ) as socket:
+            ) as socket, AsyncExitStack() as subscription_stack:
                 LOG.info("market group=%s handshake complete; waiting for first valid %s endpoint=%s proxy=disabled/direct",
                          group_index, stream_kind, selected_base)
                 connected_at = time.monotonic()
                 recv = raw_receiver(socket)
                 last_data_at = connected_at
-                if subscribe:
+                subscription_session = None
+                if subscriptions is not None:
+                    allowed.clear()
+                    subscription_session = await subscription_stack.enter_async_context(
+                        subscriptions.session(socket, allowed, stream_kind, group_index))
+                    diagnostic.stage('SUBSCRIBE_SENT')
+                elif subscribe:
                     await asyncio.wait_for(socket.send(json.dumps(dict(method='SUBSCRIBE',
                         params=[f'{symbol.lower()}@{stream_kind}' for symbol in group], id=group_index))),
                         timeout=FIRST_DATA_TIMEOUT)
@@ -333,7 +348,12 @@ async def consume_group(
                     data = message.get("data", message)
                     if "code" in message:
                         raise ValueError(f"subscription error code={message.get('code')} msg={str(message.get('msg'))[:200]}")
-                    if subscribe and message.get('id') == group_index and 'result' in message:
+                    if (subscription_session is not None and 'result' in message
+                            and subscription_session.acknowledge(message)):
+                        diagnostic.acked = True
+                        diagnostic.stage('SUBSCRIBE_ACK')
+                        continue
+                    if subscription_session is None and subscribe and message.get('id') == group_index and 'result' in message:
                         if message['result'] is not None:
                             raise ValueError(f"unexpected SUBSCRIBE result={str(message['result'])[:200]}")
                         LOG.info("market stream=%s group=%s SUBSCRIBE acknowledged id=%s; waiting for valid data",

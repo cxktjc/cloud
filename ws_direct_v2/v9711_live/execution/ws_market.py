@@ -212,6 +212,9 @@ class DirectMarket:
         self._closing = threading.Event()
         self._threads = []
         self._loop = self._async_stop = None
+        self._subscription_symbols = None  # None preserves standalone/static collectors.
+        self._subscription_cutoffs = {}
+        self._subscription_controls = ()
         self._last_wire_ns = 0
         self._ws_connections = {}
         self._last_decided_by_group = {}
@@ -307,6 +310,8 @@ class DirectMarket:
                observation_only=False, numeric_price=None):
         received_ns = self._last_wire_ns or time.monotonic_ns()
         self._last_wire_ns = 0
+        if self._subscription_symbols is not None and symbol not in self._subscription_symbols:
+            return False
         clock_ns = time.monotonic_ns()
         now = time.time()
         received_epoch_ms = now*1000-(clock_ns-received_ns)/1e6
@@ -327,6 +332,8 @@ class DirectMarket:
         with self._lock:
             lock_acquired_ns = time.monotonic_ns()
             try:
+                if self._subscription_symbols is not None and symbol not in self._subscription_symbols:
+                    return False  # Policy may have changed while waiting for the cache lock.
                 # Rejection callbacks arm this flag under the same lock.
                 # A receiver waiting for the cache must observe that new wake
                 # before deciding whether its equal-price update can coalesce.
@@ -478,7 +485,8 @@ class DirectMarket:
         # Called under the policy mutex; no order mutation or network/disk IO.
         # Queue residence is measured separately and never invalidates a price.
         with self._lock:
-            if self.overloaded or tick.generation != self.generation[tick.group]:
+            if (self.overloaded or tick.generation != self.generation[tick.group]
+                    or not DirectMarket._subscription_tick_current(self, tick)):
                 return False
             self.processed[tick.symbol] = tick
             self.committed[tick.symbol] = tick
@@ -499,6 +507,10 @@ class DirectMarket:
 
     def healthy(self):
         with self._lock:
+            if self._subscription_symbols is not None:
+                groups = {self.group_for[s] for s in self._subscription_symbols}
+                return bool(groups and not self.overloaded and -1 not in self.errors
+                            and all(g in self.receipts and g not in self.errors for g in groups))
             return not self.overloaded and not self.errors and len(self.receipts) == len(self.groups)
 
     def order_allowed(self, symbol):
@@ -537,6 +549,8 @@ class DirectMarket:
 
     def _decide(self, tick, callback):
         if tick is None:
+            return False
+        if not DirectMarket._subscription_tick_current(self, tick):
             return False
         # Owner-only boundary, immediately after the caller takes the event.
         # Keep lock validation/screening out of the queue-wait measurement.
@@ -607,12 +621,20 @@ class DirectMarket:
             state = SimpleNamespace(generation=dict(self.generation), receipts=dict(self.receipts),
                 errors=dict(self.errors), overloaded=self.overloaded,
                 latest_ingress=dict(self.latest_ingress), _price_run_start=dict(self._price_run_start),
-                dedupe_unchanged=self.dedupe_unchanged, coalesce_equal_trades=self.coalesce_equal_trades)
+                dedupe_unchanged=self.dedupe_unchanged, coalesce_equal_trades=self.coalesce_equal_trades,
+                _subscription_symbols=self._subscription_symbols,
+                _subscription_cutoffs=dict(self._subscription_cutoffs))
+        if state._subscription_symbols is not None:
+            active_groups = {self.group_for[s] for s in state._subscription_symbols}
+            state.generation = {g: v for g, v in state.generation.items() if g in active_groups}
+            state.receipts = {g: v for g, v in state.receipts.items() if g in active_groups}
+            state.errors = {g: v for g, v in state.errors.items() if g in active_groups or g == -1}
+            committed_receipts = {g: v for g, v in committed_receipts.items() if g in active_groups}
         # The mirror is a file consumer, not a price authority. Never retain
         # an ingress lock while filtering/formatting the pool, or call virtual
         # healthy() here: DualMarket's implementation also reads book locks.
         mono = time.monotonic()
-        ready = (not state.overloaded and not state.errors
+        ready = (bool(state.generation) and not state.overloaded and not state.errors
             and len(state.receipts) == len(state.generation)
             and all(mono-row[0] <= ticker_ws.MAX_SILENCE_SECONDS for row in state.receipts.values())
             and all(index in committed_receipts and committed_receipts[index][0] == generation
@@ -668,7 +690,8 @@ class DirectMarket:
                         discarded_per_second=rates['overload_discarded'],
                         healthy=self.healthy() if stream_healthy is None else stream_healthy,
                         screened_far_per_second=rates['screened_far'],
-                        subscribed=len(self.symbols), received_symbols=received_symbols,
+                        subscribed=len(self.symbols) if self._subscription_symbols is None else len(self._subscription_symbols),
+                        received_symbols=received_symbols,
                         fresh_symbols=len(self.prices() if fresh_prices is None else fresh_prices),
                         receive_to_decision_us_p50=percentile(.5),
                         receive_to_decision_us_p95=percentile(.95),
@@ -680,6 +703,49 @@ class DirectMarket:
 
     async def _receive(self):
         await self._receive_feeds(((self, 'aggTrade', ticker_ws.MARKET_SUBSCRIBE_WS_BASE, True),))
+
+    @staticmethod
+    def _subscription_tick_current(feed, tick):
+        symbols = getattr(feed, '_subscription_symbols', None)
+        return (symbols is None or (tick.symbol in symbols
+                and tick.receive_seq > feed._subscription_cutoffs.get(tick.symbol, 0)))
+
+    def set_signal_subscriptions(self, symbols):
+        """Owner publishes an immutable set only when Signal/owned membership changes.
+
+        Relay sockets and market-machine subscriptions are deliberately untouched.
+        Fixed WS shards keep their connections and receive incremental changes.
+        """
+        symbols = frozenset(s for s in symbols if s in self.group_for)
+        feeds = [self]
+        if hasattr(self, 'book'):
+            feeds.append(self.direct_book if self.direct_book is not None else self.book)
+        changed = False
+        for feed in feeds:
+            with feed._lock:
+                previous = feed._subscription_symbols
+                if previous == symbols:
+                    continue
+                removed = (set(feed.symbols) if previous is None else previous) - symbols
+                feed._subscription_symbols = symbols
+                for symbol in removed:
+                    # Fence old queued events even after remove -> resubscribe.
+                    feed._subscription_cutoffs[symbol] = feed.counts['received']
+                    for cache in (feed.latest_ingress, feed.processed, feed.committed,
+                                  feed.rejected_ingress, feed._price_run_start, feed._last_tick_wake):
+                        cache.pop(symbol, None)
+                    feed._entry_recheck_symbols.discard(symbol)
+                changed = True
+        if changed:
+            LOG.info('trade Signal subscriptions eligible_or_managed=%d universe=%d', len(symbols), len(self.symbols))
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(self._refresh_subscription_controls)
+
+    def _refresh_subscription_controls(self):
+        for feed, group, control in self._subscription_controls:
+            symbols = feed._subscription_symbols
+            control.update(s for s in group if symbols is None or s in symbols)
 
     async def _startup_pause(self):
         deadline = time.perf_counter()+1.
@@ -699,22 +765,31 @@ class DirectMarket:
             startup_done = asyncio.Event()
             tasks.append(asyncio.create_task(self._supervise_receiver(feed, stream, base, subscribe,
                 index, group, startup_done)))
+            if feed._subscription_symbols is not None:
+                continue  # Dormant shards must not delay other newly eligible symbols.
             await startup_done.wait()
             if offset+1 < len(specs) and not self._async_stop.is_set():
                 await self._startup_pause()
 
     async def _supervise_receiver(self, feed, stream, base, subscribe, index, group, startup_done):
         retry = 1.
+        options = {}
+        if feed._subscription_symbols is not None:
+            from collectors.ws_subscriptions import DynamicSubscriptions
+            control = DynamicSubscriptions(s for s in group if s in feed._subscription_symbols)
+            self._subscription_controls += ((feed, group, control),)
+            options['subscriptions'] = control
+            startup_done.set()  # Signal, not a 35s handshake timer, gates dormant shards.
         while not self._async_stop.is_set():
             attempt_done = asyncio.Event()
             receiver = asyncio.create_task(ticker_ws.consume_group(group, feed,
                 base=base, stream_kind=stream, ping_interval=30, ping_timeout=20, read_timeout=None,
                 reconnect_before=None, stop=self._async_stop, group_index=index,
                 subscribe=subscribe, startup_done=attempt_done, connect_limiter=self._connect_limiter,
-                max_queue=cfg.WS_RECEIVE_MAX_QUEUE))
+                max_queue=cfg.WS_RECEIVE_MAX_QUEUE, **options))
             waiting = asyncio.create_task(attempt_done.wait())
             try:
-                completed, _ = await asyncio.wait((receiver, waiting), timeout=RECEIVER_STARTUP_TIMEOUT,
+                completed, _ = await asyncio.wait((receiver, waiting), timeout=None if options else RECEIVER_STARTUP_TIMEOUT,
                                                  return_when=asyncio.FIRST_COMPLETED)
                 if not completed:
                     raise TimeoutError(f'receiver startup handshake/subscription exceeded {RECEIVER_STARTUP_TIMEOUT}s')
@@ -739,6 +814,7 @@ class DirectMarket:
     async def _receive_feeds(self, feeds, *, auxiliary=()):
         self._loop = asyncio.get_running_loop()
         self._async_stop = asyncio.Event()
+        self._subscription_controls = ()
         self._connect_limiter = ConnectLimiter(concurrency=2, interval=.25)
         tasks = []
         if self._closing.is_set():
@@ -1035,6 +1111,8 @@ class DualMarket(DirectMarket):
         mono, epoch, nano = clock
         if self._closing.is_set() or feed.overloaded or -1 in self.errors or not tick or not tick.valid:
             return None
+        if not DirectMarket._subscription_tick_current(feed, tick):
+            return None
         receipt = feed.receipts.get(tick.group)
         if (receipt is None or tick.group in feed.errors or tick.generation != feed.generation[tick.group]
                 or tick.exchange_ms/1000 > epoch+5 or tick.received_ns > nano):
@@ -1133,6 +1211,8 @@ class DualMarket(DirectMarket):
                     processed=dict(feed.processed), latest_ingress=dict(feed.latest_ingress),
                     generation=dict(feed.generation), errors=dict(feed.errors),
                     receipts=dict(feed.receipts), overloaded=feed.overloaded,
+                    _subscription_symbols=feed._subscription_symbols,
+                    _subscription_cutoffs=dict(feed._subscription_cutoffs),
                     dedupe_unchanged=feed.dedupe_unchanged, coalesce_equal_trades=feed.coalesce_equal_trades,
                     _price_run_start=dict(feed._price_run_start),
                     relay_age_reference_ms=getattr(feed,'relay_age_diagnostic_ms',cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000)))

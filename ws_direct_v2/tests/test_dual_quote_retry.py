@@ -118,6 +118,11 @@ class DualQuoteRetryTests(unittest.TestCase):
         self.assertEqual(len(self.h.batches), 1)
 
     def coalesced_before_callback(self, *, full=False):
+        if full:
+            # Queue pressure must come from another subscribed symbol, not a
+            # symbol the new Signal eligibility policy has already retired.
+            self.h.publish(symbols=('N0USDT', 'N1USDT'))
+            self.trade._load_dual_signal(self.h.case.now)
         self.market.coalesce_equal_trades = True
         original = self.trade.client.place_dual_limit_pair
         first = True

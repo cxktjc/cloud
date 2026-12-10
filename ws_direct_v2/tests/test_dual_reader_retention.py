@@ -57,6 +57,7 @@ class DualReaderRetentionTests(unittest.TestCase):
 
     def test_resting_ordinary_pair_is_retained_with_original_quantities(self):
         self.h.publish([self.target],('N1USDT',))
+        self.trade._load_dual_signal(self.h.h.case.now)  # Owner consumes Signal before subscribing N1.
         self.h.h.event('N1USDT')
         pair={cid:deepcopy(row) for cid,row in self.trade.tracked.items() if row['symbol']=='N1USDT'}
         self.assertEqual(len(pair),2)
@@ -70,6 +71,7 @@ class DualReaderRetentionTests(unittest.TestCase):
     def test_ordinary_bar_expiry_still_cancels_retained_pair(self):
         self.h.h.case.now=self.h.h.case.bar/1000+179.5
         self.h.publish([self.target],('N1USDT',))
+        self.trade._load_dual_signal(self.h.h.case.now)
         self.h.h.event('N1USDT')
         pair=[cid for cid,row in self.trade.tracked.items() if row['symbol']=='N1USDT']
         self.assertEqual(len(pair),2)

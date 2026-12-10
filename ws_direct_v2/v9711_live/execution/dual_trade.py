@@ -64,6 +64,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_queue_templates = {}
         self._dual_force_owner_epochs = {}
         self._dual_force_owner_signature = None
+        self._dual_force_owner_template_source = None
+        self._dual_subscription_sources = None
         self._dual_admission_gaps = {}
         self._dual_error = ''
         self._dual_external_barriers = {}
@@ -80,7 +82,11 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_admission_blocked_this_turn = False
         self._dual_cleanup_bar_ms = 0
         super().__init__(**kwargs)
-        self._runtime_source['build'] = '20261207-dual-positive-price-no-age-gate-v35'
+        # Before market.start(): never subscribe the full universe while waiting
+        # for the first ready Signal. Restarted owned orders still need quotes.
+        self.market.set_signal_subscriptions(
+            r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
+        self._runtime_source['build'] = '20261210-dual-signal-subscriptions-v36'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -202,22 +208,23 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             if self._templates:
                 self._templates = {}
             self._dual_last_signal_revision = -1  # Revalidate same bytes after a transient gate.
-        force_signature = tuple(sorted(
-            (symbol, tuple(sorted(int(row['order_bar_open_ms']) for row in rows.values())))
-            for symbol, rows in self._dual_templates.items()
-            if any(isinstance(row.get('order_bar_open_ms'), int) for row in rows.values())))
-        if force_signature != self._dual_force_owner_signature:
-            self._dual_force_owner_signature = force_signature
-            self._dual_force_owner_epochs = {
-                symbol: tuple(sorted(int(row['order_bar_open_ms']) for row in rows.values()
-                                     if isinstance(row.get('order_bar_open_ms'), int)))
-                for symbol, rows in self._dual_templates.items()
-                if any(isinstance(row.get('order_bar_open_ms'), int) for row in rows.values())}
-            self._dual_admission_gaps = {
-                symbol: max((cfg.DUAL_BASE_BOOTSTRAP_PLACE_GAP
-                             if row.get('strategy_leg') == 'BASE'
-                             else cfg.CANCEL_GAP) for row in rows.values())
-                for symbol, rows in self._dual_templates.items()}
+        # Candidates are immutable between publications: no all-symbol sorting
+        # on every market tick just to discover an unchanged Signal bar.
+        if self._dual_force_owner_template_source is not self._dual_templates:
+            self._dual_force_owner_template_source = self._dual_templates
+            force_signature = tuple(sorted(
+                (symbol, tuple(sorted(int(row['order_bar_open_ms']) for row in rows.values()
+                                      if isinstance(row.get('order_bar_open_ms'), int))))
+                for symbol, rows in self._dual_templates.items()))
+            if force_signature != self._dual_force_owner_signature:
+                self._dual_force_owner_signature = force_signature
+                self._dual_force_owner_epochs = {
+                    symbol: epoch for symbol, epoch in force_signature if epoch}
+                self._dual_admission_gaps = {
+                    symbol: max((cfg.DUAL_BASE_BOOTSTRAP_PLACE_GAP
+                                 if row.get('strategy_leg') == 'BASE'
+                                 else cfg.CANCEL_GAP) for row in rows.values())
+                    for symbol, rows in self._dual_templates.items()}
         follow_templates = self._dual_follow_policy_templates
         if follow_templates is self._dual_policy_follow_source:
             follow_key = self._dual_policy_follow_key
@@ -242,6 +249,12 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             self._dual_policy_owned_keys = owned_keys
         self.market.events.set_policy(self._dual_queue_templates, self._dual_policy_watched,
                                       self._dual_force_owner_epochs, self._dual_admission_gaps)
+        sources = self._dual_subscription_sources
+        if (sources is None or sources[0] is not self._dual_queue_templates
+                or sources[1] is not self._dual_policy_watched):
+            self._dual_subscription_sources = self._dual_queue_templates, self._dual_policy_watched
+            self.market.set_signal_subscriptions(
+                self._dual_queue_templates.keys() | self._dual_policy_watched)
         return payload, status
 
     def _dual_prices(self):

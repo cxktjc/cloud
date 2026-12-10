@@ -1,4 +1,21 @@
 # v9711 WS-DIRECT v2：dual_final 双挂单
+
+2026-12-10 Trade 动态订阅（运行标识 `20261210-dual-signal-subscriptions-v36`）：
+启动时不全量订阅，先读取有效且已就绪的 Signal，
+按 `candidate_templates` 中至少有一条 NEW/BASE 候选的币对订阅本机 aggTrade 和 bookTicker。
+沿用 Signal 已计算的 QV、dvol、参考价等资格，不重复计算或反转 QV 条件
+（当前 QV 规则是 `0 < qv20 <= 对应腿阈值`，不是大于阈值）。
+每次新 3m bar/Signal 发布后增量 SUBSCRIBE/UNSUBSCRIBE；不因报价离挂单价远而取消订阅。
+已有持仓、未结束委托（含待撤/未知）和有效 Signal 补挂目标继续保留管理所需行情，结束后退出订阅。
+Signal 未就绪/过期时不订阅新候选；短暂读文件停顿沿用原有、有界的 Signal 保留规则。
+退订清理对应本机缓存并隔离旧队列事件，重新合格后等待新本机行情；不重连整池，
+不增加逐 tick 全市场扫描或逐帧异步任务。空分片在首次订阅前事件等待，不建立 WS。
+日志 `trade Signal subscriptions eligible_or_managed=...` 显示目标币对数，
+`market stream=... SUBSCRIBE/UNSUBSCRIBE acknowledged changed=... active=...` 显示分片实际增减。
+此改动只作用于交易机本机 WS；行情机 depth5/bookTicker 转发、relay 协议与接收不变。
+离线回归入口：`D:\program\python.exe -B -m pytest -q tests/test_dynamic_subscriptions.py`。
+这些测试验证订阅与订单管理逻辑，不等同于生产延迟或长期内存的压力验收。
+
 2026-12-07报价可用规则（dual v35）：只要 tick、depth5 或 bookTicker 提供有限正数价格，且对应来源连接/代次和更新顺序有效，就按价格距离判断，不以源龄或本地队列等待时长拒绝。年龄阈值只用于诊断和负载观测。无价格、非法价格、明显未来时间、重复/倒序更新、来源断线或代次失效仍不可用；策略距离、订单bar、容量、精确订单身份和发送许可继续单独检查。
 
 2026-12-06 rotation rule: require at least four effective ordinary groups before distance replacement. Below four, fill vacancies only under the 1.85% rule. At four groups require 0.30 percentage points; from five groups require 0.22 points, except similarly priced groups still require at least 0.20 points. The relative replacement ceiling remains 2.1%; paired registration, exact CIDs, 15-second retention, 1.5-second cancel pacing, and the existing backlog guard remain active. This does not authorize deployment.
