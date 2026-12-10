@@ -34,6 +34,9 @@ class QuoteQueue(queue.Queue):
         self._queued_at_ns = {}
         self._screened = {}
         self._rescreen = {}
+        self._force_owner_epochs = {}
+        self._force_owner_pending = set()
+        self._admission_gaps = {}
         self.replayed = {'tick': 0, 'bid0': 0}
         self.refresh_quotes = {}
         self.compacted_far = 0
@@ -86,8 +89,11 @@ class QuoteQueue(queue.Queue):
         """
         with self.not_full:
             priority = self._priority(item, price=price)
+            force_owner = item.symbol in self._force_owner_pending
+            if force_owner:
+                priority = max(priority, 1)
             if (self._screen_ingress and self._enabled and self._thresholds and item.valid
-                    and item.symbol not in self._watched
+                    and item.symbol not in self._watched and not force_owner
                     and not priority):
                 bucket = self.queue.get(item.symbol)
                 if bucket is None and item.symbol not in self._inflight and complete_far(item):
@@ -111,6 +117,8 @@ class QuoteQueue(queue.Queue):
             if self.maxsize > 0 and self._qsize() >= self.maxsize:
                 raise queue.Full
             self._put(item, priority=priority)
+            if force_owner:
+                self._force_owner_pending.discard(item.symbol)
             if item.source == 'bid0':
                 self._queued_at_ns[id(item)] = time.monotonic_ns()
             self.unfinished_tasks += 1
@@ -191,7 +199,8 @@ class QuoteQueue(queue.Queue):
             return 0
         try:
             if price is None:
-                price = item.price_value if item.price_value is not None else float(item.price)
+                price_value = getattr(item, 'price_value', None)
+                price = price_value if price_value is not None else float(item.price)
             return (2 if price <= self._limits[item.symbol] else 1) if 0 < price <= threshold else 0
         except (ValueError, TypeError):
             return 0
@@ -331,21 +340,34 @@ class QuoteQueue(queue.Queue):
         self._compact()
         return item
 
-    def set_policy(self, templates, watched):
+    def set_policy(self, templates, watched, force_epochs=None, admission_gaps=None):
         """Owner publishes immutable limits and the current protected symbols."""
         watched = frozenset(watched)
+        force_epochs = force_epochs if isinstance(force_epochs, dict) else dict(force_epochs or ())
+        admission_gaps = admission_gaps if isinstance(admission_gaps, dict) else dict(admission_gaps or ())
         # Only the owner publishes policy/watch changes. Unchanged quotes
         # must not compete with receivers for the shared queue mutex.
-        if templates is self._templates and watched == self._watched and self._enabled:
+        if (templates is self._templates and watched == self._watched
+                and force_epochs is self._force_owner_epochs
+                and admission_gaps is self._admission_gaps and self._enabled):
             return
         with self.mutex:
             changed_limits = templates is not self._templates
             changed_watch = watched ^ self._watched
-            if not changed_limits and not changed_watch and self._enabled:
+            changed_admission = admission_gaps is not self._admission_gaps
+            changed_force = (force_epochs is not self._force_owner_epochs
+                             or changed_admission)
+            if not changed_limits and not changed_watch and not changed_force and self._enabled:
                 return
             self._enabled = True
             self._templates, self._watched = templates, watched
-            if changed_limits:
+            newly_forced = {symbol for symbol, epoch in force_epochs.items()
+                            if self._force_owner_epochs.get(symbol) != epoch}
+            self._force_owner_pending.intersection_update(force_epochs)
+            self._force_owner_pending.update(newly_forced)
+            self._force_owner_epochs = force_epochs
+            self._admission_gaps = admission_gaps
+            if changed_limits or changed_admission:
                 from .. import config as cfg
                 self._touch_plans = {s: (int(row['order_bar_open_ms']), float(row['limit_price']), row['plan_key'])
                     for s, row in templates.items() if row.get('strategy_leg') in ('NEW', 'BASE')
@@ -353,7 +375,13 @@ class QuoteQueue(queue.Queue):
                     and float(row.get('limit_price') or 0) > 0}
                 self._limits = {s: float(row['limit_price'])
                     for s, row in templates.items() if float(row.get('limit_price') or 0) > 0}
-                self._thresholds = {s: p*(1+cfg.CANCEL_GAP+1e-12) for s, p in self._limits.items()}
+                self._thresholds = {}
+                for symbol, row in templates.items():
+                    limit = self._limits.get(symbol)
+                    if limit is None:
+                        continue
+                    gap = max(cfg.CANCEL_GAP, self._admission_gaps.get(symbol, 0.))
+                    self._thresholds[symbol] = limit*(1+gap+1e-12)
                 for key, bucket in self.queue.items():
                     rows = deque((seq, item, self._priority(item)) for seq, item, _ in bucket[0])
                     self.queue[key] = (rows, deque(seq for seq, _, p in rows if p),

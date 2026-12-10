@@ -39,6 +39,29 @@ class IngressTests(unittest.TestCase):
         self.assertEqual(self.market.committed['XUSDT'].price, '1.05')
         self.assertEqual(self.market.counts['screened_far'], 3)
 
+    def test_new_bar_forces_only_next_new_quote_through_owner(self):
+        self.market.events.set_policy({'XUSDT': {'limit_price': 1.}}, set(),
+                                      {'XUSDT': 180000}, {'XUSDT': .0245})
+        self.market.update('XUSDT', '1.10', self.stamp)
+        self.assertEqual(self.market.events.qsize(), 1)
+        self.assertNotIn('XUSDT', self.market.events._force_owner_pending)
+        self.market.update('XUSDT', '1.11', self.stamp+1)
+        self.assertEqual(self.market.events.qsize(), 2)
+        self.assertNotIn('XUSDT', self.market.events._force_owner_pending)
+        self.assertEqual(self.drain(), [('tick', '1.10'), ('tick', '1.11')])
+        self.assertEqual(self.market.processed['XUSDT'].price, '1.11')
+        self.market.events.set_policy({'XUSDT': {'limit_price': 1.}}, set(),
+                                      {'XUSDT': 180000}, {'XUSDT': .0245})
+        self.market.update('XUSDT', '1.12', self.stamp+2)
+        self.assertTrue(self.market.events.empty())
+
+    def test_base_admission_gap_is_not_prefiltered_at_cancel_gap(self):
+        self.market.events.set_policy({'XUSDT': {'limit_price': 1.}}, set(), {},
+                                      {'XUSDT': .0245})
+        self.market.update('XUSDT', '1.0244', self.stamp)
+        self.assertEqual(self.market.events.qsize(), 1)
+        self.assertEqual(self.drain(), [('tick', '1.0244')])
+
     def test_crossing_and_rebound_from_other_source_cannot_overtake_or_disappear(self):
         self.market.update('XUSDT', '1.04', self.stamp)
         self.market.update_book('XUSDT', '1.01', '2', self.stamp, 1)

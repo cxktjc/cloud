@@ -62,6 +62,9 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_policy_owned_keys = None
         self._dual_policy_watched = frozenset()
         self._dual_queue_templates = {}
+        self._dual_force_owner_epochs = {}
+        self._dual_force_owner_signature = None
+        self._dual_admission_gaps = {}
         self._dual_error = ''
         self._dual_external_barriers = {}
         self._dual_reservation_log = ReservationLog(LOG)
@@ -199,6 +202,22 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             if self._templates:
                 self._templates = {}
             self._dual_last_signal_revision = -1  # Revalidate same bytes after a transient gate.
+        force_signature = tuple(sorted(
+            (symbol, tuple(sorted(int(row['order_bar_open_ms']) for row in rows.values())))
+            for symbol, rows in self._dual_templates.items()
+            if any(isinstance(row.get('order_bar_open_ms'), int) for row in rows.values())))
+        if force_signature != self._dual_force_owner_signature:
+            self._dual_force_owner_signature = force_signature
+            self._dual_force_owner_epochs = {
+                symbol: tuple(sorted(int(row['order_bar_open_ms']) for row in rows.values()
+                                     if isinstance(row.get('order_bar_open_ms'), int)))
+                for symbol, rows in self._dual_templates.items()
+                if any(isinstance(row.get('order_bar_open_ms'), int) for row in rows.values())}
+            self._dual_admission_gaps = {
+                symbol: max((cfg.DUAL_BASE_BOOTSTRAP_PLACE_GAP
+                             if row.get('strategy_leg') == 'BASE'
+                             else cfg.CANCEL_GAP) for row in rows.values())
+                for symbol, rows in self._dual_templates.items()}
         follow_templates = self._dual_follow_policy_templates
         if follow_templates is self._dual_policy_follow_source:
             follow_key = self._dual_policy_follow_key
@@ -221,7 +240,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             self._dual_policy_watched = frozenset(r['symbol']
                 for r in (*self.tracked.values(), *self.positions.values()))
             self._dual_policy_owned_keys = owned_keys
-        self.market.events.set_policy(self._dual_queue_templates, self._dual_policy_watched)
+        self.market.events.set_policy(self._dual_queue_templates, self._dual_policy_watched,
+                                      self._dual_force_owner_epochs, self._dual_admission_gaps)
         return payload, status
 
     def _dual_prices(self):
