@@ -85,7 +85,6 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
         self._account_changed = threading.Event()
         self._background_terminal = None
         self._servicing_quotes = False
-        self._maintenance_quotes_serviced = False
         self._maintenance_mark = None
         self._last_presentation_mono = None
         self._shortlist_maintenance = False
@@ -289,12 +288,11 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
         # Only called at explicit state-consistent phase boundaries. The same
         # owner still reserves capacity; no worker can mutate tracked/positions.
         if (self._maintenance_mark is not None and not self._servicing_quotes
-                and not self._maintenance_quotes_serviced):
+                and self.market.events.depth_hint()):
             self._servicing_quotes = True
             started = time.perf_counter_ns()
             try:
                 self._service_pending_quotes(limit=32, budget_seconds=.001)
-                self._maintenance_quotes_serviced = True
             finally:
                 elapsed = time.perf_counter_ns()-started
                 self._maintenance_segments['admission_turn'] = self._maintenance_segments.get('admission_turn', 0)+elapsed/1e6

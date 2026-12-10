@@ -25,15 +25,18 @@ class PriceViewTests(unittest.TestCase):
         self.quote(tick=None, bid=1.02, update_id=2)
         self.assertEqual(self.market.price_maps(), ({}, {'XUSDT': 1.02}, {'XUSDT': 1.02}))
         self.quote(tick=None, bid=1.02, quantity=0, update_id=3)
+        self.assertEqual(self.market.price_maps(), ({}, {'XUSDT': 1.02}, {'XUSDT': 1.02}))
+        self.quote(tick=None, bid=0, quantity=0, update_id=4)
         self.assertEqual(self.market.price_maps(), ({}, {}, {}))
 
-    def test_batch_clock_is_shared_but_freshness_is_rechecked_next_call(self):
+    def test_batch_clock_is_shared_and_elapsed_age_does_not_revoke_positive_quotes(self):
         self.quote()
+        views = self.market.price_maps()
         with patch.object(self.market, '_quote_clock', wraps=self.market._quote_clock) as clock:
             self.assertTrue(self.market.entry_prices())
             clock.assert_called_once()
         with patch('time.time', return_value=time.time()+120):
-            self.assertEqual(self.market.price_maps(), ({}, {}, {}))
+            self.assertEqual(self.market.price_maps(), views)
         self.assertTrue(self.market.entry_prices())
 
     def test_large_dual_incumbent_view_matches_full_and_uses_batch_path(self):

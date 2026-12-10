@@ -337,7 +337,12 @@ class DirectMarket:
                 # Rejection callbacks arm this flag under the same lock.
                 # A receiver waiting for the cache must observe that new wake
                 # before deciding whether its equal-price update can coalesce.
-                retry_wake = symbol in self._entry_recheck_symbols
+                # Queue policy arms one owner check per new Signal bar. Observe
+                # it before either book dedupe or the equal-trade 50ms window;
+                # put_quote consumes it atomically only after a successful enqueue.
+                # This lock-free membership read adds no queue lock or pool scan.
+                retry_wake = (symbol in self._entry_recheck_symbols
+                              or symbol in self.events._force_owner_pending)
                 generation = self.generation[group]
                 old = self.latest_ingress.get(symbol)
                 if old and stamp < old.exchange_ms:
@@ -990,7 +995,6 @@ class DualMarket(DirectMarket):
                 with feed._lock:
                     tick = feed.latest_ingress.get(symbol)
                     if (tick is None or tick.receive_seq <= cutoffs.get(feed.source, 0)
-                            or not self._entry_quote_fresh(feed,tick,clock)
                             or self._locked_quote_price(feed, tick, clock) is None):
                         continue
                     if latest is None or (tick.received_ns, -(tick.price_value if tick.price_value is not None else float(tick.price))) > (
@@ -1086,24 +1090,11 @@ class DualMarket(DirectMarket):
                 tick = feed.quote_tick(symbol, tick)
             return self._locked_quote_price(feed, tick, clock)
 
-    def _entry_quote_fresh(self, feed, tick, clock):
-        # Cached prices remain available to valuation, but stale source data
-        # cannot independently authorize a new order.
-        if tick is None:
-            return False
-        local_age = clock[2]-tick.received_ns
-        if not 0 <= local_age <= cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1e9:
-            return False
-        source_age = (tick.relay_timing[3]/1000 if tick.relay_timing is not None
-                      else tick.source_age_ms)
-        return source_age is None or 0 <= source_age <= cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000
-
     def _entry_tick_price(self, feed, symbol, clock, cutoff=0):
-        """Read one tick snapshot and apply the same freshness/watermark gate."""
+        """Read ordered, live-generation evidence; quote age is diagnostic only."""
         with feed._lock:
             tick = feed.quote_tick(symbol, feed.processed.get(symbol))
-            if (tick is None or tick.receive_seq <= cutoff
-                    or not self._entry_quote_fresh(feed, tick, clock)):
+            if tick is None or tick.receive_seq <= cutoff:
                 return None
             return self._locked_quote_price(feed, tick, clock)
 
@@ -1228,17 +1219,14 @@ class DualMarket(DirectMarket):
                 if index == 0:
                     if price is not None:
                         ticks[symbol] = price
-                        if (tick.receive_seq > cutoffs.get(feed.source,0)
-                                and self._entry_quote_fresh(feed,tick,clock)):
+                        if tick.receive_seq > cutoffs.get(feed.source,0):
                             entry_tick = price
-                elif (price is not None and tick.receive_seq > cutoffs.get(feed.source,0)
-                        and self._entry_quote_fresh(feed,tick,clock)):
+                elif price is not None and tick.receive_seq > cutoffs.get(feed.source,0):
                     if best_tick is None or (tick.exchange_ms,tick.received_ns) > (best_tick.exchange_ms,best_tick.received_ns):
                         best_tick, best_bid = tick, price
                 if feed.source == 'bookTicker':
                     latest = feed.latest_ingress.get(symbol)
                     fresh_direct += int(latest is not None and latest.receive_seq > 0
-                        and self._entry_quote_fresh(feed,latest,clock)
                         and self._locked_quote_price(feed,latest,clock) is not None)
             if best_bid is not None:
                 bids[symbol] = best_bid
@@ -1283,13 +1271,12 @@ class DualMarket(DirectMarket):
         with feed._lock:
             latest = feed.latest_ingress.get(symbol)
             if (event is not None and event.symbol == symbol and event.source == feed.source
-                    and event.receive_seq > cutoff and event.generation == feed.generation[event.group]
-                    and self._entry_quote_fresh(feed, event, clock)):
-                # Preserve fresh ordered crossings even if a later rebound is
-                # already waiting on ingress. Keep the chosen price and clock paired.
+                    and event.receive_seq > cutoff and event.generation == feed.generation[event.group]):
+                # Preserve ordered crossings even if a later rebound is already
+                # waiting on ingress. Age does not revoke positive evidence;
+                # lifecycle, validity, future clocks and cutoffs still do.
                 latest = feed.quote_tick(symbol, event)
-            if (latest is None or latest.receive_seq <= cutoff
-                    or not self._entry_quote_fresh(feed, latest, clock)):
+            if latest is None or latest.receive_seq <= cutoff:
                 return None, None, False
             price = self._locked_quote_price(feed, latest, clock)
             return price, latest, False
@@ -1446,8 +1433,7 @@ class DualMarket(DirectMarket):
                 for symbol in symbols:
                     tick = feed.quote_tick(symbol, feed.processed.get(symbol))
                     cutoffs = self._entry_reject_cutoffs.get(symbol)
-                    if (tick is None or (cutoffs and tick.receive_seq <= cutoffs.get(feed.source, 0))
-                            or not self._entry_quote_fresh(feed,tick,clock)):
+                    if tick is None or (cutoffs and tick.receive_seq <= cutoffs.get(feed.source, 0)):
                         continue
                     value = self._locked_quote_price(feed, tick, clock)
                     if value is not None and (symbol not in entries or value < entries[symbol]):
@@ -1468,8 +1454,7 @@ class DualMarket(DirectMarket):
                     tick = feed.quote_tick(symbol, feed.processed.get(symbol))
                     if tick is None:
                         continue
-                    if (entries and tick.receive_seq <= self._entry_reject_cutoffs.get(symbol, {}).get(feed.source, 0)
-                            or entries and not self._entry_quote_fresh(feed,tick,clock)):
+                    if entries and tick.receive_seq <= self._entry_reject_cutoffs.get(symbol, {}).get(feed.source, 0):
                         continue
                     value = self._locked_quote_price(feed, tick, clock)
                     if value is None:

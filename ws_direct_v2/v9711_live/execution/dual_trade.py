@@ -86,7 +86,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261210-dual-signal-subscriptions-v36'
+        self._runtime_source['build'] = '20261210-dual-entry-wakes-age-yields-v37'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -1426,7 +1426,6 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             return result
         started = time.perf_counter_ns()
         self._maintenance_mark, self._maintenance_segments = started, {}
-        self._maintenance_quotes_serviced = False
         try:
             return self._dual_step(now=now)
         finally:

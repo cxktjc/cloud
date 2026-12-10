@@ -122,7 +122,9 @@ class DualQuoteRetryTests(unittest.TestCase):
             # Queue pressure must come from another subscribed symbol, not a
             # symbol the new Signal eligibility policy has already retired.
             self.h.publish(symbols=('N0USDT', 'N1USDT'))
-            self.trade._load_dual_signal(self.h.case.now)
+        # This test exercises post-admission coalescing, not the new-bar wake
+        # armed when the owner first consumes a Signal revision.
+        self.trade._load_dual_signal(self.h.case.now)
         self.market.coalesce_equal_trades = True
         original = self.trade.client.place_dual_limit_pair
         first = True
@@ -158,7 +160,7 @@ class DualQuoteRetryTests(unittest.TestCase):
     def test_coalesced_retry_defers_when_full_then_preserves_queue_accounting(self):
         self.coalesced_before_callback(full=True)
 
-    def test_replay_uses_real_tick_once_and_does_not_refresh_expired_evidence(self):
+    def test_replay_uses_real_newer_tick_once_without_retimestamping_aged_evidence(self):
         self.market.coalesce_equal_trades = True
         self.market.update('N0USDT', '1.018', int(self.h.case.now*1000))
         while not self.market.events.empty():
@@ -173,7 +175,7 @@ class DualQuoteRetryTests(unittest.TestCase):
         old = (clock[0]+.2, clock[1]+.2, clock[2]+200_000_000)
         with patch.object(self.market, '_quote_clock', return_value=old):
             self.market.reject_entry_quotes('N0USDT', failed_view)
-        self.assertTrue(self.market.events.empty())
+        self.assertEqual(self.market.events.qsize(), 1)
         self.assertFalse(self.market.events._rescreen)
         self.market.reject_entry_quotes('N0USDT', failed_view)
         self.market.reject_entry_quotes('N0USDT', failed_view)

@@ -155,15 +155,17 @@ class IngressTests(unittest.TestCase):
         self.assertEqual(self.drain(), [('tick', '1.01'), ('tick', '1.05'), ('tick', '1.01')])
         self.assertEqual(self.market.counts['unchanged'], 2)
 
-    def test_fresh_bid_can_admit_but_older_lower_tick_cannot(self):
+    def test_aged_positive_tick_and_bid_share_admission_and_send_rules(self):
         self.market.update('XUSDT', '1.01', self.stamp)
         old = self.market.latest_ingress['XUSDT']
         self.market.latest_ingress['XUSDT'] = replace(old, received_ns=old.received_ns-468_000_000)
         self.market.update_book('XUSDT', '1.017', '2', self.stamp, 1)
         evidence = self.market.admission_quote('XUSDT')
-        self.assertEqual(evidence['selected'], 1.017)
-        self.assertIsNone(evidence['tick'])
-        self.assertEqual(self.market.send_quote('XUSDT')['selected'], 1.017)
+        self.assertEqual(evidence['selected'], 1.01)
+        self.assertEqual(evidence['tick'], 1.01)
+        sent = self.market.send_quote('XUSDT')
+        self.assertEqual(sent['selected'], 1.01)
+        self.assertEqual(sent['bid0'], 1.017)
 
     def test_failed_callback_releases_inflight_protection_without_publishing_crossing(self):
         self.market.update('XUSDT', '1.01', self.stamp)
