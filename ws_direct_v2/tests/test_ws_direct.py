@@ -121,7 +121,7 @@ class MarketOrderingTests(unittest.TestCase):
         self.assertFalse(self.market.healthy())
         self.assertEqual(self.market.counts['rejected_backlog'], 1)
 
-    def test_stale_depth_batch_is_discarded_without_dropping_other_feeds(self):
+    def test_delayed_depth_is_processed_without_resetting_or_dropping_queues(self):
         market = DualMarket(['TESTUSDT'], self.path, book_source='relay', relay_group_size=1,
                             relay_options=dict(host='127.0.0.1', port=0,
                                 secret=b'offline-depth-backlog-test-secret!!', shards=1))
@@ -141,24 +141,19 @@ class MarketOrderingTests(unittest.TestCase):
         old_depth = next(item for bucket in market.events.queue.values() for _,item,_ in bucket[0]
                          if item is not None and item.source == 'bid0')
         queued_at = market.events._queued_at_ns[id(old_depth)]
+        processed = []
         with patch('time.monotonic_ns', return_value=queued_at+150_000_000):
-            self.assertFalse(market.decide(old_depth, lambda event: self.fail('stale depth callback ran')))
+            self.assertTrue(market.decide(old_depth, lambda event: processed.append(event.symbol)))
         remaining = [item for bucket in market.events.queue.values() for _,item,_ in bucket[0]]
-        self.assertEqual({item.source for item in remaining if item is not None}, {'tick', 'bookTicker'})
-        self.assertEqual(market.depth_backlog_discarded, 3)
+        self.assertEqual(processed, ['TESTUSDT'])
+        self.assertEqual({item.source for item in remaining if item is not None}, {'tick', 'bid0', 'bookTicker'})
+        self.assertEqual(market.depth_backlog_discarded, 0)
         pressure = market.book.request_activity.snapshot()['bars_3m']['current']
-        self.assertEqual(pressure['depth_queue_over_100ms'], 1)
-        self.assertEqual(pressure['queue_delay_max_ms'], 150.)
-        self.assertTrue(market.book.overloaded)
-        self.assertIsNone(market.book.processed.get('TESTUSDT'))
-        market.update_book('TESTUSDT', '1.00', '2', stamp, 3)
-        fresh = next(item for bucket in market.events.queue.values() for _,item,_ in bucket[0]
-                     if item is not None and item.source == 'bid0')
-        self.assertTrue(market.decide(fresh, lambda event: None))
+        self.assertNotIn('depth_queue_over_100ms', pressure)
         self.assertFalse(market.book.overloaded)
-        self.assertEqual(market.book.processed['TESTUSDT'].price, '1.00')
+        self.assertEqual(market.book.processed['TESTUSDT'].price, '1.01')
 
-    def test_stale_depth_reset_preserves_same_bar_limit_touch(self):
+    def test_delayed_depth_does_not_reset_or_discard_same_bar_limit_touch(self):
         market = DualMarket(['OLDUSDT', 'FASTUSDT'], self.path, group_size=2,
                             book_group_size=2, book_source='relay', relay_group_size=2,
                             relay_options=dict(host='127.0.0.1', port=0,
@@ -185,14 +180,13 @@ class MarketOrderingTests(unittest.TestCase):
                     if item is not None and item.symbol == 'OLDUSDT')
         with market.events.mutex:
             market.events._queued_at_ns[id(old)] -= 150_000_000
-        self.assertFalse(market.decide(old, lambda event: self.fail('stale ordinary depth executed')))
+        self.assertTrue(market.decide(old, lambda event: None))
         self.assertTrue(any(item is touch for bucket in market.events.queue.values()
                             for _,item,_ in bucket[0]))
         admitted = []
         self.assertTrue(market.decide(touch, lambda event: admitted.append(event.symbol)))
         self.assertEqual(admitted, ['FASTUSDT'])
-        self.assertEqual(market.book.counts['touch_decided'], 1)
-        self.assertNotIn('FASTUSDT', market.book.processed)
+        self.assertIn('FASTUSDT', market.book.processed)
 
     def test_queue_overflow_fails_closed(self):
         market = DirectMarket(['TESTUSDT'], self.path, queue_size=1)

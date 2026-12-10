@@ -1502,15 +1502,7 @@ class DualMarket(DirectMarket):
                 if self._locked_quote_price(state, DirectMarket.quote_tick(state,s,tick),clock) is not None}
 
     def decide(self, tick, callback):
-        if tick is not None and tick.source == 'bid0':
-            with self.events.mutex:
-                enqueued_ns = self.events._queued_at_ns.get(id(tick), time.monotonic_ns())
-            queued_ms = (time.monotonic_ns()-enqueued_ns)/1e6
-            touch_valid = self.events.touch_valid(tick, time.time()*1000)
-            if queued_ms > 100 and not touch_valid:
-                self.events.finish(tick)
-                self._reset_depth_backlog(queued_ms)
-                return False
+
         if tick is not None and tick.source != 'tick':
             return self.feed_for(tick.source).decide(tick, callback)
         return super().decide(tick, callback)
