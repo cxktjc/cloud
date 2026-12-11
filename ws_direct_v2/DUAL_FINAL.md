@@ -1,6 +1,23 @@
 # dual_final 迁移说明
 
-Current build: dual v47, `20261211-dual-two-extra-ordinary-base-v47`.
+Current build: dual v48, `20261211-dual-new-signal-absence-exit-v48`.
+At a later bar, reconcile owned NEW legs against a fresh, ready Signal whose
+portfolio confirms the immediately preceding completed bar. Match symbol, NEW
+leg and original entry bar exactly; another leg/bar is not a match. If absent,
+use the existing exact MARKET exit flow (`new_signal_absent`) for real owned
+quantity, cancelling any partial entry remainder first and accounting racing fills.
+Do not close within the unconfirmed entry bar, from stale/not-ready/invalid input,
+missing targets or inconsistent target/portfolio identities. Signal restart alone
+is not evidence; a new internally consistent, completed authoritative book is.
+Unknown closes and unpriced/partial fills retain ownership and their capacity
+until exact reconciliation. A confirmed full absence exit releases its slot
+without an additional intrabar stop/TP lock. Existing risk exits keep their locks.
+Persist the triggering Signal bar/session/revision with position and close history.
+This reuses the bounded position exit loop and caches normalization per publication;
+no new thread, per-quote full-universe scan or dependency on a new market quote.
+BASE/extra BASE/legacy exits and Signal-model rules are unchanged.
+
+Inherited v47 ordinary BASE exception:
 Trade-only exception: a valid Signal with fewer than four unexpired target legs
 allows two additional ordinary BASE credits when normal position/funding capacity
 blocks admission. Do not wait for a Signal fill or use the confirmed-follow path.
@@ -43,7 +60,7 @@ Historical dual v32 allowed rotation at any ordinary group count; dual v33 intro
 | --- | --- | --- |
 | 成交额过滤 | 前20个3m格子的 quote volume 均值 ≤ 历史 NEW touch pool 的 q08 | 同指标 ≤ 历史 BASE touch pool 的 q20 |
 | 买入偏移 | 基准价下方2.5% | 基准价下方3% |
-| 退出 | 入场bar不止盈；后续4%止盈、6%跟踪，最长6根3m | 入场后的下一根3m开始退出 |
+| 退出 | 入场bar不止盈；后续4%止盈、6%跟踪，最长6根3m；后续有效完成bar Signal未持有同币同腿同入场bar则退出 | 入场后的下一根3m开始退出 |
 | 硬止损 | 相对实际入场价25%，入场bar立即有效 | 同左 |
 
 双方都要求过去20格 `(open-low)/open` 均值 ≤1.5%。缺少单币格子按0处理；缺少整个市场的格子会拦截新开仓，并每5秒以内重读一次有界历史进行修复。

@@ -1,6 +1,17 @@
 # v9711 WS-DIRECT v2：dual_final 双挂单
 
-2026-12-11 额外两腿BASE普通交易（当前运行标识 `20261211-dual-two-extra-ordinary-base-v47`）：
+2026-12-11 NEW实际持仓与完成bar Signal核对（当前运行标识 `20261211-dual-new-signal-absence-exit-v48`）：
+后续bar的有效、就绪Signal已确认处理完原入场bar，若没有同币、NEW、同入场bar的模型持仓，
+Trade按真实持仓量发起原有MARKET平仓，原因 `new_signal_absent`；不用等最长6根bar。
+入场bar未确认、Signal未就绪/读取失效、目标缺失或与portfolio不一致，均不据此误平。
+部分成交先撤未成交余量，迟到成交照实记账；UNKNOWN、缺成交价和部分平仓保留精确CID核对。
+仅确认全部平仓后释放普通持仓名额，此原因不额外锁到下一根bar；其他止损/止盈锁照旧。
+触发Signal的bar、session、revision持久化保存在持仓及平仓历史中。
+复用现有持仓退出循环、Signal发布级缓存，不新建线程或每行情全币扫描，无报价时维护循环仍执行。
+不改变BASE、额外两腿BASE或旧LEGACY仓位。只需交易机更新并重启Trade，不需重启Signal/行情机。
+验证边界和结果见[验证记录](VALIDATION_NEW_SIGNAL_EXIT_20261211.md)。本地未部署或操作账户。
+
+2026-12-11 额外两腿BASE普通交易（历史运行标识 `20261211-dual-two-extra-ordinary-base-v47`，规则继续保留）：
 Signal有效且未满4条未到期目标腿时，Trade普通4腿或普通3倍资金限制挡住新单，
 可直接按当bar行情挂额外BASE，不等Signal确认成交，不走独立3张补挂，不带NEW。
 额外单按原第2腿金额：年轻仓位30%权益、最年轻普通腿已满4个bar时50%；

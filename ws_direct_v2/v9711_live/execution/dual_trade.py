@@ -23,6 +23,7 @@ from .dual_book import DualBook, MAX_PENDING_GROUPS, MAX_FOLLOW_ORDERS, MAX_ROTA
 from .dual_follow import DualFollowMixin
 from .dual_expiry import DualExpiryCancelMixin
 from .base_extra import BaseExtraTradeMixin, BASE_EXTRA_CAP
+from .new_signal_exit import NewSignalExitMixin, NEW_SIGNAL_ABSENT
 from .dual_fill_evidence import DualFillEvidenceMixin
 from .dual_rotation import DualRotationMixin, POLICY as DUAL_GAP_POLICY, MIN_ROTATION_GROUPS
 from .dual_unsent_retry import DualUnsentRetryMixin, LOCAL_RETRY_REASONS, PLAN_FIELDS
@@ -42,7 +43,7 @@ LOG = logging.getLogger('v9711.dual.trade')
 TERMINAL = {'FILLED', 'CANCELED', 'CANCELLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED'}
 
 
-class DualTrade(BaseExtraTradeMixin, DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
+class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
     def __init__(self, **kwargs):
         self._init_unsent_retries()
         self._dual_active = False
@@ -91,7 +92,7 @@ class DualTrade(BaseExtraTradeMixin, DualUnsentRetryMixin, DualRotationMixin, Du
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261211-dual-two-extra-ordinary-base-v47'
+        self._runtime_source['build'] = '20261211-dual-new-signal-absence-exit-v48'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -173,6 +174,7 @@ class DualTrade(BaseExtraTradeMixin, DualUnsentRetryMixin, DualRotationMixin, Du
             LOG.info('dual Signal reader retention ended status=%s',status)
         self._io_signal = payload, status
         self._refresh_base_extra_signal(payload, status, now)
+        self._refresh_new_signal_exit(payload, status)
         follow_status = 'valid' if self._dual_retention_only else status
         publication = self._dual_follow_publication
         revision = self._desired_reader.revision
@@ -795,9 +797,11 @@ class DualTrade(BaseExtraTradeMixin, DualUnsentRetryMixin, DualRotationMixin, Du
             self.ledger.state['dual_close_history'][cid] = dict(symbol=symbol, strategy_leg=pos['strategy_leg'],
                 entry_client_order_id=key, quantity=qty, average_price=avg,
                 reason=pos.get('exit_reason'), terminal_status=status, terminal_epoch=time.time())
+            if pos.get('new_signal_exit_evidence'):
+                self.ledger.state['dual_close_history'][cid]['new_signal_exit_evidence'] = pos['new_signal_exit_evidence']
             self.ledger.forget(symbol=symbol, client_order_id=cid, order_id=pos.get('close_order_id'))
             if pos['quantity'] <= 1e-10:
-                if pos.get('exit_reason') not in ('base_next_bar', 'new_max_6_bars'):
+                if pos.get('exit_reason') not in ('base_next_bar', 'new_max_6_bars', NEW_SIGNAL_ABSENT):
                     until = (int(time.time()*1000)//cfg.BAR_MS+1)*cfg.BAR_MS/1000
                     lock_section = 'dual_base_extra_locks' if pos.get('base_extra') else 'dual_slot_locks'
                     self.ledger.state.setdefault(lock_section, {})[key] = until
@@ -819,7 +823,13 @@ class DualTrade(BaseExtraTradeMixin, DualUnsentRetryMixin, DualRotationMixin, Du
         pos.setdefault('exit_reason', reason)
         if key in self.tracked:
             self._cancel_entry(key, 'close_partial_entry_first')
-            return
+            if pos['exit_reason'] != NEW_SIGNAL_ABSENT or key in self.tracked:
+                return
+            # An exact synchronous terminal reply may include a racing fill.
+            # Close its final accounted quantity, not the pre-cancel amount.
+            pos = self.positions.get(key)
+            if pos is None:
+                return
         if pos.get('close_client_order_id') or time.time() < float(pos.get('close_retry_after') or 0):
             return
         sequence = int(self.ledger.state.get('dual_close_sequence') or 0)+1
@@ -1102,6 +1112,8 @@ class DualTrade(BaseExtraTradeMixin, DualUnsentRetryMixin, DualRotationMixin, Du
             elif (price is not None and now*1000 >= entry_bar+cfg.BAR_MS
                   and pos.get('target', 0) > 0 and price >= pos['target']):
                 reason = reason or 'new_take_profit_4'
+            if not reason:
+                reason = self._new_signal_exit_reason(key, pos, now)
             if reason:
                 self._request_exit(key, reason)
 
