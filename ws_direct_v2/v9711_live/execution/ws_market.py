@@ -1166,7 +1166,8 @@ class DualMarket(DirectMarket):
         return any(self._quote(feed, symbol, clock=clock) is not None
                    for symbol in self.symbols for feed in self.quote_feeds)
 
-    def _book_evidence(self, symbol, clock, *, mode='owner', event=None, watermarks=None):
+    def _book_evidence(self, symbol, clock, *, mode='owner', event=None, watermarks=None,
+                       received_after_epoch_ms=0.):
         """Select the newest valid book across independently fenced sources.
 
         A lower, older relay bid cannot override a newer bookTicker rebound.
@@ -1188,6 +1189,9 @@ class DualMarket(DirectMarket):
                     price = self._locked_quote_price(feed, tick, clock)
                     if tick is not None and mode == 'owner' and tick.receive_seq <= cutoffs.get(feed.source, 0):
                         price = None
+            if (price is not None and received_after_epoch_ms
+                    and tick.received_epoch_ms < received_after_epoch_ms):
+                continue
             if price is not None and (best_tick is None or
                     (tick.exchange_ms, tick.received_ns) > (best_tick.exchange_ms, best_tick.received_ns)):
                 best_price, best_tick = price, tick
@@ -1404,16 +1408,21 @@ class DualMarket(DirectMarket):
         bid, _, _ = self._book_evidence(symbol, clock, mode='admission', event=event)
         return bid if tick is None else tick if bid is None else min(tick, bid)
 
-    def admission_quote(self, symbol, *, clock=None, event=None):
+    def admission_quote(self, symbol, *, clock=None, event=None, received_after_epoch_ms=0.):
         """Capture the price and its evidence together, before selecting a new ordinary order."""
         if clock is None:
             clock = self._quote_clock()
         touch = self.touch_quote(symbol, event, clock=clock)
-        if touch is not None:
+        if touch is not None and (not received_after_epoch_ms or
+                touch['timing']['received_epoch_ms'] >= received_after_epoch_ms):
             return touch
         cutoffs = self._entry_reject_cutoffs.get(symbol, {})
         tick_price, trade, trade_expired = self._admission_evidence(self, symbol, cutoffs.get('tick', 0), clock, event)
-        bid_price, bid, bid_expired = self._book_evidence(symbol, clock, mode='admission', event=event)
+        if (tick_price is not None and received_after_epoch_ms
+                and trade.received_epoch_ms < received_after_epoch_ms):
+            tick_price = None
+        bid_price, bid, bid_expired = self._book_evidence(symbol, clock, mode='admission', event=event,
+            received_after_epoch_ms=received_after_epoch_ms)
         if bid_price is not None and (tick_price is None or bid_price < tick_price
                 or bid_price == tick_price and bid.received_ns >= trade.received_ns):
             selected, source, tick = bid_price, 'bid0', bid

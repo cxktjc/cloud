@@ -3,7 +3,7 @@ import logging
 
 from .. import config as cfg
 from ..entry_policy import GapPolicy, at_most
-from .dual_book import pending_group_key, MAX_PENDING_GROUPS
+from .dual_book import pending_group_key, MAX_PENDING_GROUPS, MAX_ROTATION_RETIRING_GROUPS
 
 LOG = logging.getLogger('v9711.dual.trade')
 TERMINAL = {'FILLED','CANCELED','CANCELLED','EXPIRED','EXPIRED_IN_MATCH','REJECTED'}
@@ -72,7 +72,9 @@ class DualRotationMixin:
         pending_cids = {victim['client_order_id'] for victim in pending['victims']}
         older_backlog = {pending_group_key(row) for cid,row in self.tracked.items()
                          if row.get('rotation_retiring') and cid not in pending_cids}
-        if older_backlog:
+        unmarked_victims = [self.tracked[cid] for cid in pending_cids
+                            if cid in self.tracked and not self.tracked[cid].get('rotation_retiring')]
+        if len(older_backlog) >= MAX_ROTATION_RETIRING_GROUPS and unmarked_victims:
             reason = 'retiring_backlog'
         terminal = []
         for victim in pending['victims']:
@@ -149,11 +151,11 @@ class DualRotationMixin:
                 return None
             return ceiling
         retiring = self.dual_book.rotation_backlog_groups()
-        if retiring:
+        if len(retiring) >= MAX_ROTATION_RETIRING_GROUPS:
             self._rotation_note('retiring_backlog',challenger=symbol,
                 retiring_groups=len(retiring),challenger_gap=gap)
             # Keep ordinary first-entry admission available in a real vacancy,
-            # while preventing another victim group from joining the backlog.
+            # while preventing retirement credits from growing without bound.
             return ordinary_gap if len(active_groups) < MAX_PENDING_GROUPS and at_most(gap,ordinary_gap) else None
         policy = POLICY
         if not at_most(gap,policy.cancel_gap):
@@ -282,7 +284,9 @@ class DualRotationMixin:
             cancel_terminal_before_slot_reuse=False,max_groups=MAX_PENDING_GROUPS,
             retiring_groups=len(self.dual_book.rotation_retiring_groups()),
             rotation_backlog_groups=len(backlog),
-            rotation_blocked_by_backlog=bool(backlog),
+            max_retiring_groups=MAX_ROTATION_RETIRING_GROUPS,
+            rotation_blocked_by_backlog=len(backlog) >= MAX_ROTATION_RETIRING_GROUPS,
+            max_physical_groups=MAX_PENDING_GROUPS+MAX_ROTATION_RETIRING_GROUPS,
             physical_groups=len(self.dual_book.physical_pending_groups()))
 
     def _restore_dual_rotation(self, rejected):

@@ -19,7 +19,7 @@ from ..contracts import atomic_write_json
 from ..dual_model import update_floor, MAX_LEGS, GROSS_CAP, STOP, TP
 from ..dual_signal import EXECUTION_MODE
 from ..local_poll import CachedJsonFile
-from .dual_book import DualBook, MAX_PENDING_GROUPS, MAX_FOLLOW_ORDERS
+from .dual_book import DualBook, MAX_PENDING_GROUPS, MAX_FOLLOW_ORDERS, MAX_ROTATION_RETIRING_GROUPS
 from .dual_follow import DualFollowMixin
 from .dual_fill_evidence import DualFillEvidenceMixin
 from .dual_rotation import DualRotationMixin, POLICY as DUAL_GAP_POLICY, MIN_ROTATION_GROUPS
@@ -89,7 +89,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261211-dual-opportunity-owner-fairness-v42'
+        self._runtime_source['build'] = '20261211-dual-bounded-rotation-reentry-v43'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -361,10 +361,13 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             return super()._refresh_entry_cancel_plan()
         if self._network_io is not None:
             prices = self._dual_prices() if prices is None else prices
+            now_ms = time.time()*1000
             # Physical dual CIDs are unique across submissions and restarts.
             self._network_io.update_entry_cancels({('cancel',row['symbol'],cid): dict(
                 price=prices.get(row['symbol']), limit_price=row['submitted_limit_price'],
-                rotation_retiring=bool(row.get('rotation_retiring')))
+                rotation_retiring=bool(row.get('rotation_retiring')),
+                expired_ordinary_slot=not row.get('rotation_retiring') and not row.get('signal_follow')
+                    and now_ms >= row['order_bar_open_ms']+cfg.BAR_MS)
                 for cid,row in self.tracked.items() if row.get('cancel_requested')})
 
     def _drain_network(self):
@@ -486,11 +489,36 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             self.session_entries.timings.mark(cid, 'terminal')
             self.tracked.pop(cid)
             following = bool(row.get('signal_follow'))
+            terminal_epoch = time.time()
+            rotation_retry = (not following and status in ('CANCELED', 'CANCELLED') and qty == 0
+                and accounted == 0 and not row.get('confirmed_filled_qty')
+                and row.get('rotation_retiring') and row.get('cancel_reason') == 'replaced_by_closer'
+                and not row.get('cancel_urgent_reason') and cid not in self.positions
+                and row['order_bar_open_ms'] <= terminal_epoch*1000 < row['order_bar_open_ms']+cfg.BAR_MS
+                and terminal_epoch < row['exit_due_epoch'])
+            entry_session = None
+            if rotation_retry:
+                entry_session = row.get('entry_signal_session_id',
+                    self.session_entries.timings.order(cid).get('signal_session_id'))
+                rotation_retry = entry_session is not None
             self.ledger.state['dual_entry_outcomes'][row['plan_key']] = dict(cid=cid, status=status,
                 executed_qty=qty,signal_follow=following,
-                retry=following and qty <= 0 and status in ('CANCELED','CANCELLED','EXPIRED','EXPIRED_IN_MATCH'),
-                retry_after=time.time()+5.)
-            if not self.ledger.state['dual_entry_outcomes'][row['plan_key']]['retry']:
+                retry=bool(rotation_retry or following and qty <= 0
+                    and status in ('CANCELED','CANCELLED','EXPIRED','EXPIRED_IN_MATCH')),
+                retry_after=terminal_epoch if rotation_retry else terminal_epoch+5.)
+            if rotation_retry:
+                # Re-evaluate a new quote under ordinary distance/risk rules;
+                # never restore this victim's obsolete replacement permission.
+                outcome = self.ledger.state['dual_entry_outcomes'][row['plan_key']]
+                outcome.update(rotation_zero_fill_retry=True, retry_quote_after_epoch_ms=terminal_epoch*1000,
+                    retry_session=entry_session,
+                    retry_plan={k: row[k] for k in (*PLAN_FIELDS, 'exit_due_epoch')})
+                self._dual_touch_events.pop(row['symbol'], None)
+                self.market.entry_opportunities.rearm_plan(row['plan_key'])
+                LOG.info('dual rotation victim rearmed symbol=%s leg=%s bar=%s cid=%s '
+                         'reason=confirmed_zero_fill_cancel waiting=new_quote',
+                         row['symbol'], row['strategy_leg'], row['order_bar_open_ms'], cid)
+            elif not self.ledger.state['dual_entry_outcomes'][row['plan_key']]['retry']:
                 self.market.entry_opportunities.settle_plan(row['plan_key'])
             LOG.info('dual entry terminal symbol=%s leg=%s bar=%s cid=%s status=%s '
                      'executed_qty=%s avg_price=%s limit=%s follow=%s cancel_reason=%s order_id=%s',
@@ -1092,9 +1120,34 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
         if owned_row is not None:
             self._dual_owned_admission[symbol] = self._dual_templates.get(symbol), owned_row, owned_row['plan_key']
             return False
-        quote = opportunity if opportunity is not None else self.market.admission_quote(symbol, event=tick)
-        live_quote = self.market.admission_quote(symbol) if opportunity is not None else quote
-        if opportunity is not None and live_quote.get('selected') is None:
+        reentries = [(r, past) for r in plans.values()
+                     if (past := self.ledger.state['dual_entry_outcomes'].get(r['plan_key']))
+                     and past.get('rotation_zero_fill_retry')]
+        quote_fence = 0.
+        if reentries:
+            if any(past.get('retry_session') != payload.get('signal_session_id', '')
+                    or past.get('retry_plan') != {k: r[k] for k in (*PLAN_FIELDS, 'exit_due_epoch')}
+                    for r, past in reentries):
+                for row, _ in reentries:
+                    self.market.entry_opportunities.settle_plan(row['plan_key'])
+                return False
+            # Persist wall-clock visibility across restart; the mailbox also
+            # uses a new monotonic cutoff/token within this process.
+            quote_fence = max(past['retry_quote_after_epoch_ms'] for _, past in reentries)
+            if remembered is not None and remembered.received_epoch_ms < quote_fence:
+                touches.pop(symbol, None)
+            if tick is not None and tick.received_epoch_ms < quote_fence:
+                tick = None
+        if quote_fence:
+            quote = opportunity if opportunity is not None else self.market.admission_quote(
+                symbol, event=tick, received_after_epoch_ms=quote_fence)
+            live_quote = self.market.admission_quote(symbol, received_after_epoch_ms=quote_fence)
+        else:
+            quote = opportunity if opportunity is not None else self.market.admission_quote(symbol, event=tick)
+            live_quote = self.market.admission_quote(symbol) if opportunity is not None else quote
+        if quote_fence and float(quote.get('timing', {}).get('received_epoch_ms') or 0) < quote_fence:
+            return False
+        if (opportunity is not None or quote_fence) and live_quote.get('selected') is None:
             return False
         price = quote.get('selected')
         plan_bar = next(iter(plans.values()))['order_bar_open_ms']
@@ -1125,8 +1178,8 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             self._advance_dual_rotation(now)
         active_groups = (None if self.ledger.state.get('dual_pending_rotation') else self.dual_book.pending_groups())
         vacancy = active_groups is not None and len(active_groups) < MAX_PENDING_GROUPS
-        rotation_backlog = bool(active_groups is not None
-                                and self.dual_book.rotation_backlog_groups())
+        rotation_backlog = bool(active_groups is not None and
+            len(self.dual_book.rotation_backlog_groups()) >= MAX_ROTATION_RETIRING_GROUPS)
         if (not vacancy and active_groups is not None
                 and not self.ledger.state.get('dual_pending_rotation')
                 and rotation_backlog):
@@ -1216,7 +1269,8 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
                 # own distance ceiling for the asynchronous send-time check.
                 leg_ceiling = (anchor['limit_price']*(1+ceiling)-row['limit_price'])/row['limit_price']
                 row.update(qualify_quote(quote, row['limit_price'], leg_ceiling),
-                    entry_quote_policy='tiered_admission', entry_admission_mode=admission_mode)
+                    entry_quote_policy='tiered_admission', entry_admission_mode=admission_mode,
+                    entry_signal_session_id=payload.get('signal_session_id', ''))
                 context = dict(quote.get('timing') or {})
                 if opportunity is not None:
                     # Rotation uses live pricing, but its scheduling evidence
@@ -1571,9 +1625,9 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             return 0
         if (not self.ledger.state.get('dual_pending_rotation')
                 and len(self.dual_book.pending_groups()) >= MAX_PENDING_GROUPS
-                and self.dual_book.rotation_backlog_groups()):
-            # No candidate can enter while all ordinary slots AND the one
-            # permitted retirement backlog are occupied. Retain every proof,
+                and len(self.dual_book.rotation_backlog_groups()) >= MAX_ROTATION_RETIRING_GROUPS):
+            # No candidate can enter while all ordinary slots AND all bounded
+            # retirement credits are occupied. Retain every proof,
             # but don't perform N full admissions every 250ms. Exact terminal,
             # slot/owner changes or a new publication clear this global pause.
             mailbox.pause(float('inf'))

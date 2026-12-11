@@ -32,6 +32,7 @@ def revision_modules(revision):
         folder = Path(temp).resolve()
         assert folder.is_relative_to(parent.resolve())
         leaves = ('entry_opportunities', 'ws_market', 'ws_direct', 'dual_trade',
+                  'dual_book', 'dual_rotation', 'dual_diagnostics',
                   'entry_timing', 'cancel_pacing', 'terminal')
         for leaf in leaves:
             result = subprocess.run(['git', '-c', 'safe.directory='+str(ROOT.parent).replace('\\', '/'),
@@ -48,14 +49,17 @@ def revision_modules(revision):
 def run(symbols, rounds):
     from tests import test_dual_trade as fixture
     from v9711_live import config as cfg
+    from v9711_live.execution import dual_book
     from v9711_live.execution.ws_market import DualMarket
     h = fixture.DualTradeTests('test_same_symbol_pair_is_one_batch_with_two_recoverable_identities')
     h.setUp()
     try:
         names = tuple(f'N{i}USDT' for i in range(symbols))
         cfg.SYMBOLS_FILE.write_text('\n'.join(names))
-        cfg.EXCHANGE_INFO_CACHE_FILE.write_text(json.dumps({'symbols': {
-            s: dict(tick='.001', step='1', min_qty='1', min_notional='5') for s in names}}))
+        metadata = {'symbols': {
+            s: dict(tick='.001', step='1', min_qty='1', min_notional='5') for s in names}}
+        cfg.EXCHANGE_INFO_CACHE_FILE.write_text(json.dumps(metadata))
+        h.trade.client.publish_metadata_snapshot(metadata, 'offline-opportunity-cost')
         market = h.trade.market = DualMarket(names, h.case.root/'unused-prices.json',
             book_source='relay', relay_options=dict(host='127.0.0.1', port=0,
                 secret=b'offline-opportunity-cpu-no-orders!!', shards=2))
@@ -71,12 +75,17 @@ def run(symbols, rounds):
         h.trade._load_dual_signal(h.case.now)
         for i in range(8):
             h.event(f'N{i}USDT', 1.018)
-        h.event('N8USDT', 1.01)
-        assert h.trade.dual_book.rotation_backlog_groups()
+        retiring_limit = getattr(dual_book, 'MAX_ROTATION_RETIRING_GROUPS', 1)
+        first_waiter = 8+retiring_limit
+        if symbols <= first_waiter:
+            raise ValueError(f'at least {first_waiter+1} symbols required for this revision')
+        for i in range(8, first_waiter):
+            h.event(f'N{i}USDT', 1.01)
+        assert len(h.trade.dual_book.rotation_backlog_groups()) == retiring_limit
         assert len(h.trade.dual_book.pending_groups()) == 8
         box = market.entry_opportunities
         stamp = int(h.case.now*1000)
-        for symbol in names[9:]:
+        for symbol in names[first_waiter:]:
             market.update(symbol, '.99', stamp)
             market.update_book(symbol, '.99', '2', stamp, 1)
             market.update_direct_book(symbol, '.99', '2', stamp, 1)
@@ -90,11 +99,12 @@ def run(symbols, rounds):
                 turns += 1
                 assert turns <= symbols+1, 'ready timer spun without consuming work'
             h.case.now += .26
-        blocked = dict(symbols=symbols, waiting_symbols=pending, simulated_seconds=round(rounds*.26, 3),
+        blocked = dict(symbols=symbols, waiting_symbols=pending, retiring_group_limit=retiring_limit,
+            physical_groups=len(h.trade.dual_book.physical_pending_groups()), simulated_seconds=round(rounds*.26, 3),
             cpu_ms=round((time.process_time()-cpu)*1000, 3),
             elapsed_ms=round((time.perf_counter()-began)*1000, 3), claims=box.claimed-before,
             retained=box.pending_hint)
-        assert box.pending_hint == pending and len(h.batches) == 9
+        assert box.pending_hint == pending and len(h.batches) == first_waiter
         # Compare proof selection work with the SAME twelve stages/three frames.
         box.pause(0.)
         claim = box.claim(h.case.now)

@@ -9,6 +9,7 @@ from .. import config as cfg
 from ..dual_model import MAX_LEGS, GROSS_CAP, entry_weight
 
 MAX_PENDING_GROUPS = 8
+MAX_ROTATION_RETIRING_GROUPS = 8
 MAX_FOLLOW_ORDERS = 3
 
 
@@ -108,7 +109,7 @@ class DualBook:
 
     def rotation_backlog_groups(self):
         # A partly marked pair is not yet credited out of the active limit,
-        # but it still belongs to the one-at-a-time rotation backlog.
+        # but it still consumes one bounded retirement-group credit.
         return {pending_group_key(row) for row in self.orders.values()
                 if not row.get('signal_follow') and row.get('rotation_retiring')}
 

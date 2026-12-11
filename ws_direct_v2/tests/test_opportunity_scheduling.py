@@ -83,7 +83,9 @@ class OpportunitySchedulingTests(unittest.TestCase):
         self.backlog()
         self.put('AUSDT', .99)
         self.put('BUSDT', .99)
-        with patch.object(self.trade, '_admit_symbol', wraps=self.trade._admit_symbol) as admit:
+        full = {(f'OLD{i}', self.h.case.bar) for i in range(8)}
+        with patch.object(self.trade.dual_book, 'rotation_backlog_groups', return_value=full), \
+             patch.object(self.trade, '_admit_symbol', wraps=self.trade._admit_symbol) as admit:
             for _ in range(8):
                 self.service()
                 self.h.case.now += .26

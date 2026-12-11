@@ -5,7 +5,7 @@ carry a version so an owner acknowledgement cannot erase a newer touch.
 No ledger, disk I/O or trading decisions run on reception threads.
 """
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import heapq
 import itertools
 import threading
@@ -164,6 +164,23 @@ class EntryOpportunities:
                 self._terminal_keys.add(key)
                 self._refresh_settled()
                 self._drop(symbol)
+
+    def rearm_plan(self, key):
+        """A proven zero-fill rotation cancel needs NEW evidence, not old hits.
+
+        Owner-only call; changing the token also invalidates any in-flight
+        claim. Other filled/terminal siblings must remain settled.
+        """
+        with self._lock:
+            symbol = self._plan_symbols.get(key)
+            if symbol is None:
+                return
+            policy = self.policies[symbol]
+            self.policies[symbol] = replace(policy, token=next(self._sequence),
+                                            cutoff_ns=time.monotonic_ns())
+            self._terminal_keys.discard(key)
+            self._refresh_settled()
+            self._drop(symbol)
 
     def offer(self, tick, source_epoch):
         policy = self.policies.get(tick.symbol)

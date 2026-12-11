@@ -99,11 +99,16 @@ class EntryCancelPacing:
         return float('inf')
 
     def _entry_cancel_key(self, job) -> tuple:
-        # A far retired victim otherwise loses to every nearer ordinary cancel,
-        # holding the one-rotation-backlog gate shut. Finish that exact group
-        # first WITHIN the paced lane; never bypass min age/1.5s/urgent gates.
-        retiring = bool((self._entry_cancel_orders or {}).get(job.key, {}).get('rotation_retiring'))
-        return (not retiring, self._entry_cancel_distance(job), str(job.key[1]), str(job.key[2]))
+        row = (self._entry_cancel_orders or {}).get(job.key, {})
+        if row.get('expired_ordinary_slot'):
+            # Free a real ordinary slot at the new bar before draining up to
+            # eight retired groups. Keep a symbol's pair adjacent: cancelling
+            # only one leg from every group would release no group capacity.
+            return (0, 0., str(job.key[1]), str(job.key[2]))
+        # Then drain retirement credits before other ordinary cancellations.
+        # All three ranks stay WITHIN the same paced lane and its 1.5s gate.
+        return (1 if row.get('rotation_retiring') else 2,
+                self._entry_cancel_distance(job), str(job.key[1]), str(job.key[2]))
 
     def _next_entry_cancel(self):
         if self._entry_cancel_hold:
@@ -142,7 +147,7 @@ class EntryCancelPacing:
                         key=lambda job: (max(0., job.cancel_not_before - now), self._entry_cancel_key(job)))
         return {
             'interval_seconds': self._entry_cancel_interval,
-            'policy': 'rotation_retiring_first_then_absolute_relative_distance; serial; interval_after_response',
+            'policy': 'expired_ordinary_group_first_then_rotation_retiring_then_distance; serial; interval_after_response',
             'active': [str(j.key[1]) for j in self._jobs.values()
                        if j.entry_cancel and j.state in {'running', 'done'}],
             'queued': [dict(symbol=str(j.key[1]), client_order_id=str(j.key[2]),
