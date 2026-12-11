@@ -6,9 +6,7 @@ import time
 import math
 import copy
 from collections import OrderedDict, deque
-
-_ERROR_FIELDS = ('symbol', 'strategy_leg', 'client_order_id', 'signal_follow', 'submit_error_category',
-                 'submit_error_reason', 'submit_error_code', 'submit_error', 'submit_error_epoch_ms')
+from .entry_evidence import EntryEvidence, export_kind, ERROR_FIELDS as _ERROR_FIELDS
 
 
 class EntryTimings:
@@ -24,6 +22,8 @@ class EntryTimings:
         self.revision = 0
         self._order_revision = 0  # Skipped candidate reasons do not change send-time percentiles.
         self._skip_plan_versions = OrderedDict()
+        self._evidence = EntryEvidence()
+        self._evidence_sequence = 0
 
     def diagnostic_revision(self, entries):
         """Unrelated candidates cannot invalidate old unfilled-entry details."""
@@ -56,17 +56,19 @@ class EntryTimings:
         with self._lock:
             if cid in self._rows:
                 return
+            self._evidence_sequence += 1
             self._rows[cid] = dict(context, symbol=symbol, client_order_id=cid,
                 **({'strategy_leg': row['strategy_leg']} if row.get('strategy_leg') else {}),
                 signal_session_id=str(session_id or ''), position_id=str(row.get('position_id') or ''),
-                order_bar_open_ms=int(row.get('order_bar_open_ms') or 0))
+                order_bar_open_ms=int(row.get('order_bar_open_ms') or 0),
+                _evidence_sequence=self._evidence_sequence)
             key = (symbol, int(row.get('order_bar_open_ms') or 0), str(session_id or ''))
             self._plans.setdefault(key, deque()).append(cid)
             self._recent.append(cid)
             # The 512-sample panel is not the eviction queue for the 2048-row index.
             if len(self._rows) > 2048:
                 _, evicted = self._rows.popitem(last=False)
-                self._errors.pop(evicted['client_order_id'],None)
+                self._retire_rows([evicted])
                 plan = (evicted['symbol'], evicted['order_bar_open_ms'], evicted['signal_session_id'])
                 bucket = self._plans[plan]
                 bucket.popleft()  # global oldest is also the oldest of this plan
@@ -115,6 +117,9 @@ class EntryTimings:
                 self._errors.move_to_end(cid)
                 if len(self._errors) > 64:
                     self._errors.popitem(last=False)
+            if cid in self._errors:
+                self._errors[cid].update(current_status=row.get('status'),
+                                         executed_qty=row.get('executed_qty'))
             self.revision += 1
             self._order_revision += 1
 
@@ -180,10 +185,8 @@ class EntryTimings:
     def first_for(self, entry):
         with self._lock:
             matches = self._matches(entry)
-            sent = [row for row in matches if '_send_ns' in row]
-            if sent:
-                return self._public(min(sent, key=lambda row: row['_send_ns']))
-            return self._public(matches[0]) if matches else {}
+            _, summary = self._evidence.combined(entry, matches)
+            return copy.deepcopy(self._public(summary['_first'])) if summary else {}
 
     def _matches(self, entry):
         key = (entry['symbol'], entry['entry_bar_open_ms'], entry['signal_session_id'])
@@ -196,40 +199,18 @@ class EntryTimings:
         with self._lock:
             matches = self._matches(entry)
             key = entry['symbol'], entry['entry_bar_open_ms'], entry['signal_session_id']
-            latest_error = max((row for row in matches if row.get('submit_error_category')),
-                               key=lambda row: row.get('submit_error_epoch_ms', 0), default=None)
+            kinds, summary = self._evidence.combined(entry, matches)
             skip_keys = ((*key,entry['position_id'],entry.get('strategy_leg')),
                          (*key,'',entry.get('strategy_leg')),(*key,entry['position_id']),(*key,''))
             skip_key = next((k for k in skip_keys if k in self._skips),None)
             skip = self._skips.get(skip_key)
             evidence = self._skip_evidence.get(skip_key,{})
-            def by_kind(follow):
-                rows = [row for row in matches if row['signal_follow'] == follow]
-                sent = [row for row in rows if '_send_ns' in row]
-                first_sent = min(sent, key=lambda row: row['_send_ns'], default={})
-                error = max((row for row in rows if row.get('submit_error_category')),
-                            key=lambda row: row.get('submit_error_epoch_ms', 0), default={})
-                latest = rows[-1] if rows else {}
-                return dict(registered=len(rows), sent=len(sent),
-                            first_registration_ms=rows[0].get('registered_epoch_ms') if rows else None,
-                            first_send_ms=first_sent.get('send_epoch_ms'),
-                            latest_status=latest.get('status'), latest_id=latest.get('client_order_id'),
-                            latest_end_reason=latest.get('cancel_override_reason') or
-                                latest.get('cancel_reason') or latest.get('retired_reason'),
-                            latest_executed_qty=latest.get('executed_qty'),
-                            recent_attempts=[{key: row[key] for key in (
-                                'client_order_id','send_epoch_ms','cancel_requested_epoch_ms',
-                                'cancel_send_epoch_ms','terminal_epoch_ms','status','cancel_reason',
-                                'cancel_override_reason','order_limit_price') if key in row}
-                                for row in rows[-6:]],
-                            last_error={k: error[k] for k in _ERROR_FIELDS if k in error})
-            return dict(registered=len(matches), sent=sum('_send_ns' in row for row in matches),
-                        last_skip=skip,last_skip_detail=copy.deepcopy(evidence.get(skip)),
-                        reservation_rejections=copy.deepcopy(list(evidence.values())),
-                        latest=self._public(matches[-1]) if matches else {},
-                        last_error={k: latest_error[k] for k in _ERROR_FIELDS if k in latest_error}
-                        if latest_error else {},
-                        ordinary=by_kind(False), follow=by_kind(True))
+            return copy.deepcopy(dict(registered=summary.get('registered', 0), sent=summary.get('sent', 0),
+                        last_skip=skip,last_skip_detail=evidence.get(skip),
+                        reservation_rejections=list(evidence.values()),
+                        latest=self._public(summary['latest']) if summary else {},
+                        last_error=summary.get('last_error', {}),
+                        ordinary=export_kind(kinds[False]), follow=export_kind(kinds[True])))
 
     def recent_errors(self, limit=6):
         if limit <= 0:
@@ -238,18 +219,26 @@ class EntryTimings:
             errors = []
             for cid in reversed(self._errors):
                 error = self._errors[cid]
-                row = self._rows[cid]
+                row = self._rows.get(cid)
                 errors.append(dict(error, current_status=row.get('status'),
-                                   executed_qty=row.get('executed_qty')))
+                                   executed_qty=row.get('executed_qty')) if row is not None else dict(error))
                 if len(errors) >= limit:
                     break
             return errors
 
-    def prune_before_bar(self, bar_ms, *, keep_cids=()):
+    def _retire_rows(self, rows):
+        self._evidence.archive(rows)
+        for row in rows:
+            error = self._errors.get(row['client_order_id'])
+            if error is not None:
+                error.update(current_status=row.get('status'), executed_qty=row.get('executed_qty'))
+
+    def prune_before_bar(self, bar_ms, *, keep_cids=(), keep_plans=()):
         """Drop old diagnostic rows after a 3m bar rolls.
 
-        Timing and skip evidence are process-local diagnostics. Active or
-        unknown CIDs are retained so reconciliation can still explain them.
+        Retire compact exact-plan order evidence BEFORE removing timing rows.
+        Active/unknown CIDs stay live; active Signal misses also retain their
+        skip evidence until SessionEntryStats can freeze the final detail.
         """
         try:
             cutoff = int(bar_ms)
@@ -258,13 +247,14 @@ class EntryTimings:
         if cutoff <= 0:
             return 0
         keep = {str(cid) for cid in keep_cids if cid}
+        keep_plans = set(keep_plans)
         removed = 0
         with self._lock:
-            for cid, row in list(self._rows.items()):
-                if cid in keep or int(row.get('order_bar_open_ms') or 0) >= cutoff:
-                    continue
-                self._rows.pop(cid, None)
-                self._errors.pop(cid, None)
+            retiring = [row for cid, row in self._rows.items()
+                        if cid not in keep and int(row.get('order_bar_open_ms') or 0) < cutoff]
+            self._retire_rows(retiring)
+            for row in retiring:
+                self._rows.pop(row['client_order_id'], None)
                 removed += 1
             for key, bucket in list(self._plans.items()):
                 kept = deque(cid for cid in bucket if cid in self._rows)
@@ -274,12 +264,12 @@ class EntryTimings:
                     self._plans.pop(key, None)
             self._recent = deque((cid for cid in self._recent if cid in self._rows), maxlen=512)
             for key in list(self._skips):
-                if int(key[1] or 0) < cutoff:
+                if int(key[1] or 0) < cutoff and key[:3] not in keep_plans:
                     self._skips.pop(key, None)
                     self._skip_evidence.pop(key, None)
                     self._skip_plan_versions.pop(key[:3], None)
             for key in list(self._skip_plan_versions):
-                if int(key[1] or 0) < cutoff:
+                if int(key[1] or 0) < cutoff and key not in keep_plans:
                     self._skip_plan_versions.pop(key, None)
             if removed:
                 self.revision += 1

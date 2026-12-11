@@ -459,6 +459,16 @@ class SessionEntryStats:
                                     or current['entry_timing']))
         return result
 
+    def active_evidence_plans(self):
+        """Only a few active model legs need old pre-registration skip details.
+
+        Called once on a new bar, not on market messages. Completed misses
+        already have their frozen detail and require no live timing history.
+        """
+        return {(entry['symbol'], entry['entry_bar_open_ms'], entry['signal_session_id'])
+                for key in self._active_keys for entry in (self._entries[key],)
+                if not self._has_fill(entry)}
+
     def prune_before_bar(self, bar_ms: int, *, keep_active: bool = True) -> int:
         """Compact old rows while retaining bounded dedupe and miss evidence."""
         try:

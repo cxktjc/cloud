@@ -302,7 +302,7 @@ class DisplayTimingTests(unittest.TestCase):
             stats.observe_signal(snapshot,status='valid',now=542.)
             self.assertEqual(parse.call_count,2)
 
-    def test_old_error_is_removed_when_its_order_row_is_evicted(self):
+    def test_old_error_survives_detail_eviction_in_bounded_error_ring(self):
         timings=EntryTimings()
         row=dict(order_bar_open_ms=180000)
         timings.register('XUSDT','old',row,session_id='session')
@@ -311,7 +311,9 @@ class DisplayTimingTests(unittest.TestCase):
         for i in range(2050):
             timings.register('XUSDT',f'next_{i}',row,session_id='session')
         self.assertEqual(len(timings._rows),2048)
-        self.assertEqual(timings.recent_errors(),[])
+        self.assertEqual(timings.recent_errors()[0]['client_order_id'],'old')
+        self.assertEqual(timings.recent_errors()[0]['submit_error'],'test')
+        self.assertEqual(timings.recent_errors()[0]['current_status'],'SUBMIT_REJECTED')
         self.assertEqual(timings.summary()['samples'],0)
 
     def test_unrelated_skip_does_not_rebuild_old_miss_but_matching_skip_and_fill_do(self):

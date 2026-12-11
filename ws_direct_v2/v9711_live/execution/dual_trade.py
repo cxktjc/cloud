@@ -86,7 +86,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261210-dual-entry-wakes-age-yields-v37'
+        self._runtime_source['build'] = '20261211-dual-compact-entry-evidence-v38'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -456,6 +456,11 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 executed_qty=qty,signal_follow=following,
                 retry=following and qty <= 0 and status in ('CANCELED','CANCELLED','EXPIRED','EXPIRED_IN_MATCH'),
                 retry_after=time.time()+5.)
+            LOG.info('dual entry terminal symbol=%s leg=%s bar=%s cid=%s status=%s '
+                     'executed_qty=%s avg_price=%s limit=%s follow=%s cancel_reason=%s order_id=%s',
+                row['symbol'], row['strategy_leg'], row['order_bar_open_ms'], cid, status,
+                qty, avg, row['submitted_limit_price'], following, row.get('cancel_reason') or '-',
+                row.get('order_id') or '-')
             # An entry CID remains owned while its filled leg exists.
             if cid not in self.positions:
                 self.ledger.forget(symbol=row['symbol'], client_order_id=cid, order_id=row.get('order_id'))
@@ -511,8 +516,9 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             self.ledger.forget(symbol=row['symbol'], client_order_id=cid, order_id=row.get('order_id'))
             self._restore_dual_rotation(row)
         self.ledger.save()
-        LOG.warning('dual entry leg=%s cid=%s unknown=%s error=%s',
-                    row['strategy_leg'], cid, ambiguous, diagnostic['submit_error'])
+        LOG.warning('dual entry leg=%s cid=%s unknown=%s error=%s symbol=%s bar=%s code=%s',
+                    row['strategy_leg'], cid, ambiguous, diagnostic['submit_error'],
+                    row['symbol'], row['order_bar_open_ms'], diagnostic.get('submit_error_code'))
 
     def _cancel_entry(self, cid, reason):
         row = self.tracked.get(cid)
@@ -922,7 +928,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         self._dual_owned_admission = {symbol: value for symbol, value in self._dual_owned_admission.items()
                                       if symbol in self._dual_templates}
         if hasattr(self.session_entries.timings, 'prune_before_bar'):
-            self.session_entries.timings.prune_before_bar(bar_ms, keep_cids=active_cids)
+            self.session_entries.timings.prune_before_bar(bar_ms, keep_cids=active_cids,
+                keep_plans=self.session_entries.active_evidence_plans())
         self._plan_evidence_indexes.clear()
         if changed:
             self.ledger.save()

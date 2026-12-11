@@ -57,7 +57,9 @@ class EntryLatencyTests(unittest.TestCase):
         self.assertEqual(list(timing._recent), list(map(str, range(3588, 4100))))
         self.assertEqual(len(timing._plans), 1025)
         entry = dict(symbol='X', entry_bar_open_ms=1, signal_session_id='s', position_id='')
-        self.assertEqual(timing.first_for(entry)['client_order_id'], '2053')
+        # Detailed rows remain bounded, while the first exact plan evidence
+        # survives their eviction. A late ACK cannot resurrect a live row.
+        self.assertEqual(timing.first_for(entry)['client_order_id'], '1')
 
     def setUp(self):
         self.bar = 1800000
