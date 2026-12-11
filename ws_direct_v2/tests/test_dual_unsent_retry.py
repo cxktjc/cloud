@@ -276,7 +276,9 @@ class KnownUnsentRetryTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.trade._retry_dual_unsent(self.h.case.now)
         self.assertEqual(len(self.trade._dual_unsent_pending), 1)
-        self.assertGreater(self.trade._next_exit_wake_delay(now=self.h.case.now), 0)
+        # A separate ingress opportunity may already be due; this failed
+        # local-retry ticket itself must still have a future deadline.
+        self.assertGreater(self.trade._next_unsent_retry_epoch(), self.h.case.now)
 
     def test_real_local_io_queue_pressure_recovers_without_next_price_message(self):
         release = threading.Event()

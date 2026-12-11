@@ -200,6 +200,13 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
         if limit <= 0:
             raise ConfirmedSubmitRejection('signal limit missing before send')
         gap = admission_gap(detail, limit)
+        opportunity = detail.get('entry_opportunity_evidence')
+        if opportunity:
+            if not self.market.opportunity_evidence_valid(opportunity):
+                raise EntryQuoteUnavailable('saved ingress opportunity lost source or plan authority', retry_gate='source')
+            live = self.market.send_quote(symbol)
+            if not any(self._finite(live.get(key)) > 0 for key in ('tick', 'bid0')):
+                raise EntryQuoteUnavailable('saved ingress opportunity has no valid live source', retry_gate='source')
         following = cid in gate.get('follow_entries', {}) or detail['entry_qualified_by'] == 'signal_follow'
         touch = detail.get('entry_touch_evidence')
         if touch and not following:

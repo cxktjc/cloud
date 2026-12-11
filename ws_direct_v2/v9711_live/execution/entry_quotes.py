@@ -30,6 +30,8 @@ def qualify_quote(quote, limit, ceiling, *, following=False):
         result['entry_bid_origin'] = quote['bid_origin']
     if quote.get('touch_evidence') and label != 'none':
         result['entry_touch_evidence'] = dict(quote['touch_evidence'])
+    if quote.get('opportunity_evidence') and label != 'none':
+        result['entry_opportunity_evidence'] = dict(quote['opportunity_evidence'])
     if quote.get('relay_evidence') and ((depth and not tick) or following and quote.get('tick') is None):
         result['entry_relay_evidence'] = dict(quote['relay_evidence'])
     return result
@@ -38,4 +40,4 @@ def qualify_quote(quote, limit, ceiling, *, following=False):
 QUOTE_FIELDS = ('entry_qualified_by', 'entry_quote_source', 'entry_tick', 'entry_bid0',
                 'entry_tick_gap', 'entry_depth_gap', 'entry_gap_ceiling', 'entry_quote_policy',
                 'entry_recheck_gap', 'entry_recheck_threshold', 'entry_send_check', 'entry_relay_evidence',
-                'entry_bid_origin', 'entry_touch_evidence', 'entry_admission_mode')
+                'entry_bid_origin', 'entry_touch_evidence', 'entry_admission_mode', 'entry_opportunity_evidence')

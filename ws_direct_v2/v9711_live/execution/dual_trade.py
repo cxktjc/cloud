@@ -22,7 +22,7 @@ from ..local_poll import CachedJsonFile
 from .dual_book import DualBook, MAX_PENDING_GROUPS, MAX_FOLLOW_ORDERS
 from .dual_follow import DualFollowMixin
 from .dual_fill_evidence import DualFillEvidenceMixin
-from .dual_rotation import DualRotationMixin, POLICY as DUAL_GAP_POLICY
+from .dual_rotation import DualRotationMixin, POLICY as DUAL_GAP_POLICY, MIN_ROTATION_GROUPS
 from .dual_unsent_retry import DualUnsentRetryMixin, LOCAL_RETRY_REASONS, PLAN_FIELDS
 from .dual_diagnostics import pair_diagnostics
 from .reservation_log import ReservationLog
@@ -88,7 +88,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261211-dual-known-unsent-retry-v40'
+        self._runtime_source['build'] = '20261211-dual-ingress-opportunity-mailbox-v41'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -116,6 +116,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             return super()._next_exit_wake_delay(now=now)
         times = []
         times.append(self._next_unsent_retry_epoch())
+        times.append(self.market.entry_opportunities.next_due())
         times.extend(max(float(row.get('cancel_not_before_epoch') or 0),
                          float(row.get('cancel_retry_after') or 0),
                          now+max(0.,self._dual_sync_cancel_after-time.monotonic())
@@ -259,12 +260,25 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             self.market.set_signal_subscriptions(
                 self._dual_queue_templates.keys() | self._dual_policy_watched)
         self._restore_unsent_retries(payload, status)
+        self.market.entry_opportunities.publish(self._dual_templates,
+            payload.get('signal_session_id', ''), status == 'valid' and bool(payload.get('signal_ready')),
+            self.ledger.state['dual_entry_outcomes'])
         return payload, status
 
     def _dual_prices(self):
         symbols = {r['symbol'] for r in (*self.tracked.values(), *self.positions.values())}
         price_view = getattr(self.market, 'risk_prices', self.market.entry_prices)
-        return price_view(symbols)
+        prices = price_view(symbols)
+        if self.market.entry_opportunities.enabled:
+            # A local queue epoch may revoke owner mirrors while the same
+            # socket's newest ingress remains valid. Only fill missing marks
+            # for the bounded physical book; never use historical hit prices.
+            prices.update(self._dual_live_prices(symbols-prices.keys()))
+        return prices
+
+    def _dual_live_prices(self, symbols):
+        return {s: q['selected'] for s in symbols
+                for q in (self.market.send_quote(s),) if q.get('selected') is not None}
 
     def _risk_prices(self):
         return {symbol: quote['selected'] for symbol in {p['symbol'] for p in self.positions.values()}
@@ -323,9 +337,18 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
         gate['dual_close_allowed'] = frozenset(p['close_client_order_id'] for p in self.positions.values()
             if p.get('close_client_order_id') and p['symbol'] not in self.ledger.state['dual_external_flat_seen'])
         self.client.entry_gate = gate
+        self._sync_opportunity_owners()
         if self._network_io is not None:
             self._network_io.set_entry_gate(gate)
             self._refresh_entry_cancel_plan(prices=prices)
+
+    def _sync_opportunity_owners(self):
+        rows = self.tracked
+        owners = {r['plan_key']: ('settled' if r.get('entry_ack_observed') or r.get('fate_unknown')
+                  or float(r.get('confirmed_filled_qty') or 0) > 0 else 'pending')
+                  for r in rows.values() if r.get('plan_key')}
+        owners.update({r['plan_key']: 'settled' for r in self.positions.values() if r.get('plan_key')})
+        self.market.entry_opportunities.sync_owners(owners)
 
     def _refresh_entry_cancel_plan(self, *, prices=None):
         if not self._dual_active:
@@ -460,6 +483,8 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
                 executed_qty=qty,signal_follow=following,
                 retry=following and qty <= 0 and status in ('CANCELED','CANCELLED','EXPIRED','EXPIRED_IN_MATCH'),
                 retry_after=time.time()+5.)
+            if not self.ledger.state['dual_entry_outcomes'][row['plan_key']]['retry']:
+                self.market.entry_opportunities.settle_plan(row['plan_key'])
             LOG.info('dual entry terminal symbol=%s leg=%s bar=%s cid=%s status=%s '
                      'executed_qty=%s avg_price=%s limit=%s follow=%s cancel_reason=%s order_id=%s',
                 row['symbol'], row['strategy_leg'], row['order_bar_open_ms'], cid, status,
@@ -521,6 +546,8 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
                 cid=cid, status='REJECTED', retry=retry,
                 retry_after=0. if quote_retry else retry_after, error=str(error),
                 signal_follow=bool(row.get('signal_follow')))
+            if not retry:
+                self.market.entry_opportunities.settle_plan(row['plan_key'])
             if local_retry:
                 session = timing.get('signal_session_id', '')
                 self.ledger.state['dual_entry_outcomes'][row['plan_key']].update(
@@ -530,6 +557,9 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             self.ledger.forget(symbol=row['symbol'], client_order_id=cid, order_id=row.get('order_id'))
             self._restore_dual_rotation(row)
         self.ledger.save()
+        self._sync_opportunity_owners()
+        if not ambiguous and local_retry:
+            self.market.entry_opportunities.defer_symbol(row['symbol'], retry_after)
         LOG.warning('dual entry leg=%s cid=%s unknown=%s error=%s symbol=%s bar=%s code=%s',
                     row['strategy_leg'], cid, ambiguous, diagnostic['submit_error'],
                     row['symbol'], row['order_bar_open_ms'], diagnostic.get('submit_error_code'))
@@ -1014,14 +1044,14 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
                 if known and result:
                     self._close_result(key, result)
 
-    def _admit_symbol(self, symbol, tick, now):
+    def _admit_symbol(self, symbol, tick, now, *, opportunity=None):
         payload, status = self._io_signal
         if status != 'valid' or not payload.get('signal_ready') or not self._dual_templates.get(symbol):
             return False
         touches = self._dual_touch_events
-        if self.market.touch_quote(symbol,tick) is not None:
+        if opportunity is None and self.market.touch_quote(symbol,tick) is not None:
             touches[symbol] = tick
-        remembered = touches.get(symbol)
+        remembered = touches.get(symbol) if opportunity is None else None
         if remembered is not None:
             if self.market.touch_quote(symbol,remembered) is not None:
                 tick = remembered
@@ -1055,7 +1085,10 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
         if owned_row is not None:
             self._dual_owned_admission[symbol] = self._dual_templates.get(symbol), owned_row, owned_row['plan_key']
             return False
-        quote = self.market.admission_quote(symbol, event=tick)
+        quote = opportunity if opportunity is not None else self.market.admission_quote(symbol, event=tick)
+        live_quote = self.market.admission_quote(symbol) if opportunity is not None else quote
+        if opportunity is not None and live_quote.get('selected') is None:
+            return False
         price = quote.get('selected')
         plan_bar = next(iter(plans.values()))['order_bar_open_ms']
         if any(t['symbol'] == symbol and t['entry_bar_open_ms'] != plan_bar
@@ -1094,15 +1127,30 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
             return False
         position_symbols = {row['symbol'] for row in self.positions.values()}
-        prices = (self.market.risk_prices(position_symbols) if position_symbols else {})
+        prices = ((self._dual_live_prices(position_symbols) if opportunity is not None else
+                   self.market.risk_prices(position_symbols)) if position_symbols else {})
         if active_groups and not rotation_backlog:
             incumbent_symbols = {key[0] for key in active_groups}
-            prices.update(self.market.entry_prices(incumbent_symbols))
-        prices[symbol] = price
+            if opportunity is None:
+                prices.update(self.market.entry_prices(incumbent_symbols))
+            else:
+                prices.update(self._dual_live_prices(incumbent_symbols))
+        prices[symbol] = live_quote['selected'] if opportunity is not None else price
         if any(row['symbol'] not in prices for row in self.positions.values()):
             self._record_dual_admission_failure(symbol,'dual_position_valuation_unavailable',quote)
             return False  # No new risk while an existing leg cannot be valued.
-        ceiling = self._dual_admission_ceiling(symbol,plans,quote,prices,now,active_groups=active_groups)
+        ceiling = self._dual_admission_ceiling(symbol,plans,live_quote,prices,now,active_groups=active_groups)
+        if opportunity is not None:
+            pending = self.ledger.state.get('dual_pending_rotation')
+            rotating = bool(pending and pending['challenger'] == symbol and pending['order_bar_open_ms'] == plan_bar)
+            if rotating:
+                # Historical near/touch evidence never authorizes a distance
+                # replacement or overwrites current risk valuation.
+                quote, price = live_quote, live_quote['selected']
+            else:
+                count = len(self.dual_book.pending_groups()) if active_groups is None else len(active_groups)
+                ordinary = self._dual_first_admission_gap(plans, count)
+                ceiling = ordinary if count < MAX_PENDING_GROUPS and price <= anchor['limit_price']*(1+ordinary+1e-12) else ceiling
         if ceiling is None:
             self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
             return False
@@ -1463,6 +1511,73 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             self._owner_work.finish('maintenance',started,self._maintenance_segments)
             self._maintenance_mark = None
 
+    def _service_entry_opportunities(self, *, limit=8, budget_seconds=.001):
+        mailbox = self.market.entry_opportunities
+        now = time.time()
+        if not self._dual_active or mailbox.next_due() > now:
+            return 0
+        self._drain_network()
+        payload, status = self._load_dual_signal(now)
+        guard = getattr(self.client, 'entry_signal_guard', None)
+        if status != 'valid' or not payload.get('signal_ready') or callable(guard) and not guard():
+            mailbox.pause(now+.25)
+            return 0
+        mailbox.pause(0.)
+        cooldown = self.client._broker_rate_limit_until_mono-time.monotonic()
+        if cooldown > 0:
+            mailbox.pause(now+cooldown)
+            return 0
+        if len(self.positions) >= MAX_LEGS:
+            # Keep claims, but do not re-evaluate every candidate while the
+            # account-wide filled-leg cap alone already forbids new entries.
+            mailbox.pause(now+.25)
+            return 0
+        started, count = time.perf_counter(), 0
+        while count < limit and time.perf_counter()-started < budget_seconds:
+            claim = mailbox.claim(now)
+            if claim is None:
+                break
+            count += 1
+            symbol, policy, _, _ = claim
+            retry_at = None
+            try:
+                quote, event = self.market.opportunity_quote(claim)
+                if quote is not None:
+                    # Rotation-only range is not ordinary admission evidence.
+                    # Below the rotation floor it cannot authorize an entry;
+                    # do not duplicate an ordinary queue's rejected calculation.
+                    if (quote['selected'] > policy.ordinary
+                            and not self.ledger.state.get('dual_pending_rotation')
+                            and len(self.dual_book.pending_groups()) < MIN_ROTATION_GROUPS):
+                        continue
+                    candidates = tuple(self._dual_templates.get(symbol, {}).values())
+                    if candidates:
+                        self._count_dual_opportunity(candidates[0], 'owner_events')
+                    admitted = self._admit_symbol(symbol, event, now, opportunity=quote)
+                    if admitted:
+                        for candidate in candidates:
+                            self._count_dual_opportunity(candidate, 'registered')
+                    outcomes = [self.ledger.state['dual_entry_outcomes'].get(k) or {} for k in policy.keys]
+                    permanent = any(r.get('status') == 'REJECTED' and not r.get('retry') for r in outcomes)
+                    owned = [r for r in (*self.tracked.values(), *self.positions.values())
+                             if r.get('plan_key') in policy.keys]
+                    if not permanent and not owned:
+                        retry_at = max(now+.25, *(float(r.get('retry_after') or 0) for r in outcomes))
+            except Exception:
+                retry_at = now+.25
+                raise
+            finally:
+                mailbox.finish(claim, retry_at=retry_at)
+        return count
+
+    def _service_pending_quotes(self, *, limit=32, budget_seconds=.002):
+        started = time.perf_counter()
+        count = self._service_entry_opportunities(limit=min(8, limit), budget_seconds=budget_seconds/2)
+        remaining = budget_seconds-(time.perf_counter()-started)
+        if count < limit and remaining > 0:
+            count += super()._service_pending_quotes(limit=limit-count, budget_seconds=remaining)
+        return count
+
     def _dual_step(self, *, now=None):
         now = time.time() if now is None else now
         with self.ledger.batch_saves():
@@ -1484,6 +1599,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             self._update_risk()
             self._enforce_position_cap()
             self._maintenance_checkpoint('risk_capacity')
+            self._service_entry_opportunities()
             with self.entry_cancel_plan():
                 self._maintain_dual_follows(now)
                 self._maintenance_checkpoint('follow_orders')

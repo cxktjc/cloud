@@ -15,7 +15,7 @@ import queue
 from .quote_queue import QuoteQueue
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from pathlib import Path
 from .. import config as cfg
@@ -182,6 +182,8 @@ class DirectMarket:
         self.events.refresh_quotes[source] = self.quote_tick
         self._lock = threading.RLock()
         self.generation = {index:0 for index in range(1, len(self.groups)+1)}
+        self.source_epochs = dict(self.generation)  # Socket authority, not owner-queue epochs.
+        self.entry_opportunities = None
         self.receipts = {}
         self.errors = {}
         self.error_history = []
@@ -233,6 +235,9 @@ class DirectMarket:
 
     def group_connected(self, index):
         with self._lock:
+            self.source_epochs[index] = self.source_epochs.get(index, 0)+1
+            if self.entry_opportunities is not None:
+                self.entry_opportunities.invalidate(self.source, index)
             self.generation[index] += 1
             self._overflow_groups.discard(index)
             self.receipts.pop(index, None)
@@ -249,6 +254,9 @@ class DirectMarket:
             context = dict(context['windows']['10'], inflight=context['inflight'], queue=self.events.qsize())
             LOG.warning('WS failure context source=%s group=%s prior10s=%s', self.source, index, context)
         with self._lock:
+            self.source_epochs[index] = self.source_epochs.get(index, 0)+1
+            if self.entry_opportunities is not None:
+                self.entry_opportunities.invalidate(self.source, index)
             self._record_failure_locked(index, message, socket_failure, context)
         self._wake()
 
@@ -398,8 +406,10 @@ class DirectMarket:
                         self._recovered_since.setdefault(group, receipt_time)
                     self.receipts[group] = (receipt_time, now)
                     self.errors.pop(group, None)
-                    self.counts['unchanged'] += 1
-                    return True
+                    if not self._capture_entry_opportunity(tick):
+                        self.counts['unchanged'] += 1
+                        return True
+                    retry_wake = True
                 tick = Tick(symbol, normalized_price, stamp, received_ns, group, generation, self.source, valid, quantity,
                             received_epoch_ms, self.counts['received'], event_stamp,
                             None if trade_qty is None else str(trade_qty),
@@ -410,11 +420,13 @@ class DirectMarket:
                     # Preserve the observed crossing without changing any live
                     # cache, receipt, generation, valuation or unchanged-price run.
                     self.counts['touch_observations'] = self.counts.get('touch_observations', 0)+1
+                    self._capture_entry_opportunity(tick)
                 else:
                     if not unchanged:
                         self._price_run_start[symbol] = tick.receive_seq
                     self.latest_ingress[symbol] = tick
-                    if group in self._overflow_groups and touch is None:
+                    protected = self.entry_opportunities is not None and self.entry_opportunities.enabled
+                    if group in self._overflow_groups and touch is None and not protected:
                         # Keep draining this socket after explicit queue pressure.
                         watermark = min(256, self.events.maxsize//4) if self.events.maxsize else 256
                         if self.events.depth_hint() > watermark:
@@ -434,6 +446,14 @@ class DirectMarket:
                         self._recovered_since.setdefault(group, receipt_time)
                     self.receipts[group] = (receipt_time, now)
                     self.errors.pop(group, None)
+                    self._capture_entry_opportunity(tick)
+                    if protected and group in self._overflow_groups:
+                        watermark = min(256, self.events.maxsize//4) if self.events.maxsize else 256
+                        if self.events.depth_hint() > watermark:
+                            self.counts['overload_discarded'] += 1
+                            return True  # Evidence and newest live ingress are already retained.
+                        self._overflow_groups.discard(group)
+                        old, unchanged = None, False
                     if (self.dedupe_unchanged and not self.overloaded and old and unchanged
                             and not retry_wake and touch is None):
                         self.counts['unchanged'] += 1
@@ -459,6 +479,19 @@ class DirectMarket:
         try:
             enqueued = self.events.put_quote(tick, (lambda _: False) if observation_only else self._complete_far, price=value)
         except queue.Full:
+            if self.entry_opportunities is not None and self.entry_opportunities.enabled:
+                with self._lock:
+                    self.counts['overflow'] += 1
+                    self.counts['overload_discarded'] += 1
+                    if group not in self._overflow_groups:
+                        self.generation[group] += 1  # Reject old owner prices, not socket evidence.
+                        for member in self.groups[group-1]:
+                            latest = self.latest_ingress.get(member)
+                            if latest is not None and latest.generation == tick.generation:
+                                self.latest_ingress[member] = replace(latest, generation=self.generation[group])
+                    self._overflow_groups.add(group)
+                self._wake()
+                return True
             if observation_only:
                 self.counts['touch_overflow'] = self.counts.get('touch_overflow', 0)+1
                 raise BufferError('touch event queue full; observation not delivered')
@@ -480,6 +513,11 @@ class DirectMarket:
             return True
         self.counts['enqueued'] += 1
         return True
+
+    def _capture_entry_opportunity(self, tick):
+        mailbox = self.entry_opportunities
+        return bool(mailbox is not None and mailbox.enabled
+                    and mailbox.offer(tick, self.source_epochs[tick.group]))
 
     def _record_ingress_stall(self, symbol, received_ns, stage, **segments):
         self._ingress_stalls.append(dict(source=self.source, symbol=symbol, stage=stage,
@@ -734,6 +772,8 @@ class DirectMarket:
                 removed = (set(feed.symbols) if previous is None else previous) - symbols
                 feed._subscription_symbols = symbols
                 for symbol in removed:
+                    if feed.entry_opportunities is not None:
+                        feed.entry_opportunities.forget_source_symbol(feed.source, symbol)
                     # Fence old queued events even after remove -> resubscribe.
                     feed._subscription_cutoffs[symbol] = feed.counts['received']
                     for cache in (feed.latest_ingress, feed.processed, feed.committed,
@@ -946,6 +986,10 @@ class DualMarket(DirectMarket):
             self.direct_book.update_book = self.update_direct_book
         self.book_feeds = (self.book,) if self.direct_book is None else (self.book, self.direct_book)
         self.quote_feeds = (self, *self.book_feeds)
+        from .entry_opportunities import EntryOpportunities
+        self.entry_opportunities = EntryOpportunities()
+        for feed in self.book_feeds:
+            feed.entry_opportunities = self.entry_opportunities
         self._direct_book_ids = {}
         self.depth_backlog_resets = 0
         self.depth_backlog_discarded = 0
@@ -1060,7 +1104,10 @@ class DualMarket(DirectMarket):
                 or not math.isfinite(bid_value)):
             return False
         group = feed.group_for[symbol]
-        key = (feed.generation[group], update_id)
+        protected = feed.entry_opportunities is not None and feed.entry_opportunities.enabled
+        # Local queue epoch changes are not a new exchange book stream.
+        # Keep duplicate/update ordering intact across a pressure burst.
+        key = ((feed.source_epochs if protected else feed.generation)[group], update_id)
         old = ids.get(symbol)
         if old and key[0] == old[0] and key[1] <= old[1]:
             feed.record_quote_rejection(symbol, stamp, feed._last_wire_ns or time.monotonic_ns(),
@@ -1266,6 +1313,58 @@ class DualMarket(DirectMarket):
         return dict(prices, selected=selected, source=source, bid_quantity=quantity,
                     bid_origin=('depth5_relay' if book_tick.relay_timing else 'bookTicker') if book_tick else None,
                     observed_watermarks=watermarks)
+
+    def opportunity_evidence_valid(self, evidence):
+        """Historical observation authority is not an owner queue generation."""
+        symbol = evidence['symbol']
+        policy = self.entry_opportunities.policies.get(symbol)
+        now = time.time()*1000
+        if (not policy or policy.token != evidence['policy_token']
+                or not policy.bar <= now < policy.bar+cfg.BAR_MS+cfg.ENTRY_BAR_ADMISSION_GRACE_MS):
+            return False
+        feed = self.feed_for(evidence['source'])
+        clock = self._quote_clock()
+        with feed._lock:
+            latest = feed.latest_ingress.get(symbol)
+            cutoff = self._entry_reject_cutoffs.get(symbol, {}).get(feed.source, 0)
+            return bool(evidence['source_epoch'] == feed.source_epochs.get(evidence['group'])
+                and self._locked_quote_price(feed, latest, clock) is not None
+                and evidence['receive_seq'] > feed._subscription_cutoffs.get(symbol, 0)
+                and (evidence['kind'].startswith('touch') or evidence['receive_seq'] > cutoff))
+
+    def opportunity_quote(self, claim):
+        symbol, policy, _, proofs = claim
+        best = None
+        for tick, epoch, kind in proofs:
+            evidence = dict(symbol=symbol, policy_token=policy.token, source=tick.source,
+                source_epoch=epoch, group=tick.group, receive_seq=tick.receive_seq, kind=kind)
+            if self.opportunity_evidence_valid(evidence):
+                price = tick.price_value if tick.price_value is not None else float(tick.price)
+                priority = price, not kind.startswith('touch'), tick.received_ns
+                if best is None or priority < best[0]:
+                    best = priority, tick, evidence
+        if best is None:
+            return None, None
+        priority, tick, evidence = best
+        price = priority[0]
+        touch = self.touch_quote(symbol, tick) if evidence['kind'].startswith('touch') else None
+        if touch:
+            quote = touch
+        else:
+            key = 'tick' if tick.source == 'tick' else 'bid0'
+            quote = dict(tick=price if key == 'tick' else None, bid0=price if key == 'bid0' else None,
+                selected=price, source=key, missing_reason=None,
+                timing=dict(quote_source='tick' if key == 'tick' else 'depth', quote_origin='ingress_opportunity',
+                    exchange_time_ms=tick.exchange_ms, event_time_ms=tick.event_ms,
+                    received_epoch_ms=tick.received_epoch_ms, _received_ns=tick.received_ns))
+        quote['opportunity_evidence'] = evidence
+        if tick.source != 'tick':
+            quote['bid_origin'] = 'depth5_relay' if tick.relay_timing else 'bookTicker'
+        if tick.relay_timing:
+            quote['timing'].update(relay_origin_received_ms=tick.relay_timing[0],
+                relay_sent_ms=tick.relay_timing[1], relay_received_ms=tick.relay_timing[2],
+                relay_source_age_ms=tick.relay_timing[3]/1000)
+        return quote, tick
 
     def _admission_evidence(self, feed, symbol, cutoff, clock, event):
         with feed._lock:
