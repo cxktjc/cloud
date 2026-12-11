@@ -213,6 +213,9 @@ def entry_timing_lines(timing):
     if check_lines and check != 'follow_skipped' and timing.get('entry_check_signal_limit'):
         check_lines[0] += (f'；检查基准=信号限价 {number(timing["entry_check_signal_limit"])}'
                            f'，首次准入距信号价={number(timing.get("entry_recheck_gap"), percent=True)}')
+    if check_lines and timing.get('entry_recheck_tolerance'):
+        check_lines[0] += (f'；复核原门槛={number(timing.get("entry_recheck_original_ceiling"), percent=True)}'
+                           f'，容差=+{number(timing["entry_recheck_tolerance"], percent=True)}')
     prepare = ' '.join(f'{label}={delays[key]:.3f}ms' for key, label in (
         ('durable_to_socket', '续发→socket协程'), ('socket_wait', 'socket等待/连接'),
         ('send_guard', '发送检查'), ('sign_encode', '签名编码'), ('encoded_to_send', '编码后→发送')) if key in delays)

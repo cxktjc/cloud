@@ -1,6 +1,32 @@
 # dual_final 迁移说明
 
-Current build: dual v49, `20261211-dual-capacity-hotpath-v49`.
+Current build: dual v50, `20261211-dual-reentry-recheck-feedback-v50`.
+Post-cancel distance reentry freezes the live quote used for its rotation
+comparison, not a different queued event. Missing/unqualified admission evidence
+at the pre-transport check is a recoverable known-unsent gate, not a permanent
+ordinary/follow rejection. Wrong symbol identities remain hard failures; unknown
+or accepted submissions are never blindly retried. Existing bar/session/risk,
+durability and quote-fence checks remain mandatory. No historical errors are
+automatically replayed without a new valid admission.
+
+Only final dual distance-rotation price rechecks allow an additional absolute
+0.001 gap (0.1 percentage point, e.g. 2.10% -> 2.20%). Initial admission,
+Signal limits, quantities, vacancy/follow rules and legacy sends are unchanged.
+Each check starts from the original ceiling; tolerance cannot compound. The
+panel reports the original ceiling and tolerance, with no per-frame logging.
+
+Repeated uncompetitive rotation quotes skip incumbent identity/retention scans
+only if even the highest available incumbent gap cannot beat the smallest
+policy margin. This is a necessary-condition bound using fresh inputs, never a
+cached decision; ordinary vacancies and exact rotation safety are preserved.
+Presentation scans yield every 32 symbols and connection summaries every eight
+connections, outside feed locks and before coherent order/position capture.
+Per-feed health is reused from the display-only snapshot. Maintenance phases
+separate feedback_prices / feedback_market_metrics / feedback_activity_timing.
+No new production threads, frame drops or durability shortcuts. The pre-start
+KITE 56-second sample is deliberately unchanged.
+
+Inherited v49 capacity CPU work:
 Capacity CPU work only; no trading rules, extra credits or quote eligibility changed.
 With no registered/pending/unknown entry, do not rebuild the entry gate for cap
 cancellation on every quote; exact callbacks and dispatch still publish gates,

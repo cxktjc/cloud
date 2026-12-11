@@ -23,7 +23,7 @@ from collectors.binance_account_stream import AccountStore
 from tests import test_dual_trade as fixture
 from tests.benchmark_ws_diagnostics import baseline_module
 from v9711_live import config as cfg
-from v9711_live.execution import dual_follow, dual_trade, stream, ws_market
+from v9711_live.execution import dual_follow, dual_rotation, dual_trade, stream, ws_market
 
 
 @contextmanager
@@ -217,6 +217,7 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
             counters=counters,pending_legs=expected_pending,position_legs=len(case.trade.positions),
             groups=len(case.trade.dual_book.pending_groups()),target_rate=rate,
             receive_to_owner_finished_p99_ms=round(delays[int((len(delays)-1)*.99)],3) if delays else None,
+            receive_to_owner_finished_max_ms=round(delays[-1],3) if delays else None,
             queue_peak=market.events.peak)
     finally:
         case.doCleanups()
@@ -273,9 +274,11 @@ def main():
     if args.profile_dir:
         args.profile_dir.mkdir(parents=True,exist_ok=True)
     old_follow=baseline_module('v9711_live.execution._baseline_dual_hot_follow','v9711_live/execution/dual_follow.py',args.baseline)
+    old_rotation=baseline_module('v9711_live.execution._baseline_dual_hot_rotation','v9711_live/execution/dual_rotation.py',args.baseline)
     # The trade class binds its mixin at import. Keep baseline normalization
     # work at the requested revision instead of inheriting today's mixin.
-    with patch.object(dual_follow,'DualFollowMixin',old_follow.DualFollowMixin):
+    with patch.object(dual_follow,'DualFollowMixin',old_follow.DualFollowMixin), \
+         patch.object(dual_rotation,'DualRotationMixin',old_rotation.DualRotationMixin):
         old_trade=baseline_module('v9711_live.execution._baseline_dual_hot_trade','v9711_live/execution/dual_trade.py',args.baseline)
     old_market=baseline_module('v9711_live.execution._baseline_dual_hot_market','v9711_live/execution/ws_market.py',args.baseline)
     old_stream=baseline_module('v9711_live.execution._baseline_dual_hot_stream','v9711_live/execution/stream.py',args.baseline)

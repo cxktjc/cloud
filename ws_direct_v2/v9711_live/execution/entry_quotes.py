@@ -3,6 +3,9 @@ import math
 from ..entry_policy import at_most
 
 SEND_RECHECK_GAP = .015
+# Absolute gap allowance at the final dual rotation check only (0.1pp).
+# Never feed this back into initial admission or the frozen Signal limit.
+SEND_RECHECK_TOLERANCE = .001
 
 
 def admission_gap(detail, limit):
@@ -40,4 +43,5 @@ def qualify_quote(quote, limit, ceiling, *, following=False):
 QUOTE_FIELDS = ('entry_qualified_by', 'entry_quote_source', 'entry_tick', 'entry_bid0',
                 'entry_tick_gap', 'entry_depth_gap', 'entry_gap_ceiling', 'entry_quote_policy',
                 'entry_recheck_gap', 'entry_recheck_threshold', 'entry_send_check', 'entry_relay_evidence',
-                'entry_bid_origin', 'entry_touch_evidence', 'entry_admission_mode', 'entry_opportunity_evidence')
+                'entry_bid_origin', 'entry_touch_evidence', 'entry_admission_mode', 'entry_opportunity_evidence',
+                'entry_recheck_original_ceiling', 'entry_recheck_tolerance')

@@ -92,7 +92,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261211-dual-capacity-hotpath-v49'
+        self._runtime_source['build'] = '20261211-dual-reentry-recheck-feedback-v50'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -1284,7 +1284,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                 prices.update(self.market.entry_prices(incumbent_symbols))
             else:
                 prices.update(self._dual_live_prices(incumbent_symbols))
-        prices[symbol] = live_quote['selected'] if opportunity is not None else price
+        prices[symbol] = live_quote['selected'] if opportunity is not None or quote_fence else price
         if any(row['symbol'] not in prices for row in self.positions.values()):
             self._record_dual_admission_failure(symbol,'dual_position_valuation_unavailable',quote)
             return False  # No new risk while an existing leg cannot be valued.
@@ -1298,14 +1298,16 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                 return False
         else:
             ceiling = self._dual_admission_ceiling(symbol,plans,live_quote,prices,now,active_groups=active_groups)
-        if opportunity is not None:
+        if opportunity is not None or quote_fence:
             pending = self.ledger.state.get('dual_pending_rotation')
             rotating = bool(not base_extra and pending and pending['challenger'] == symbol and pending['order_bar_open_ms'] == plan_bar)
-            if rotating:
-                # Historical near/touch evidence never authorizes a distance
-                # replacement or overwrites current risk valuation.
+            if rotating or quote_fence and opportunity is None:
+                # Freeze the same live view that authorized a replacement,
+                # including post-cancel reentry with no mailbox opportunity.
+                # Never label a qualified live comparison with an older,
+                # wider-gap event (or mix its evidence with live valuation).
                 quote, price = live_quote, live_quote['selected']
-            else:
+            elif opportunity is not None:
                 count = len(self.dual_book.pending_groups()) if active_groups is None else len(active_groups)
                 ordinary = self._dual_first_admission_gap(plans, count)
                 ceiling = ordinary if count < MAX_PENDING_GROUPS and price <= anchor['limit_price']*(1+ordinary+1e-12) else ceiling
@@ -1877,10 +1879,12 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
             self._maintenance_admission_turn()
             # Full-pool presentation diagnostics match the 15s trade display cadence.
             # Order, risk, cancellation and quote maintenance above remain per-loop.
-            presentation = self.market.presentation_prices()
+            presentation = self.market.presentation_prices(checkpoint=self._maintenance_admission_turn)
             presentation_views = presentation.views
+            self._maintenance_checkpoint('feedback_prices')
             self._maintenance_admission_turn()
-            ws = self.market.metrics(presentation=presentation)
+            ws = self.market.metrics(presentation=presentation, checkpoint=self._maintenance_admission_turn)
+            self._maintenance_checkpoint('feedback_market_metrics')
             self._maintenance_admission_turn()
             ws.update(runtime=self._runtime_source,entry_latency=self.session_entries.timings.summary(),
                 owner_work=self._owner_work.snapshot(),
@@ -1893,7 +1897,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                 ws['feedback_writer'] = self._feedback_writer.health()
             if self._account_reader is not None:
                 ws['account_reader'] = self._account_reader.diagnostics()
-            self._maintenance_checkpoint('feedback_market_metrics')
+            self._maintenance_checkpoint('feedback_activity_timing')
             # All full-pool display work above may be slow. Give queued
             # transitions a turn before capturing any order/position fields;
             # never interleave mutations inside the coherent feedback tree.

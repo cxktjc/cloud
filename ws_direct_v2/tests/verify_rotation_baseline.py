@@ -38,7 +38,8 @@ def main():
     import v9711_live.exchange as exchange
     modules = ('dual_book', 'dual_trade', 'dual_rotation', 'dual_diagnostics',
                'entry_opportunities', 'ws_market', 'cancel_pacing', 'dual_gate',
-               'dual_unsent_retry', 'batch_entry', 'client', 'terminal', 'nonblocking_io', 'submit_errors')
+               'dual_unsent_retry', 'batch_entry', 'client', 'terminal', 'nonblocking_io', 'submit_errors',
+               'ws_direct', 'entry_quotes', 'entry_timing')
     hashes = {}
     baseline_xml = args.output.with_suffix('.xml')
     with tempfile.TemporaryDirectory(prefix='rotation_baseline_', dir=parent) as temp:

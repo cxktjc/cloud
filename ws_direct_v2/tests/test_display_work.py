@@ -112,6 +112,40 @@ class DisplayPriceTests(unittest.TestCase):
         self.assertEqual(market.presentation_prices().views,market.price_maps())
         self.assertIsNone(market.presentation_prices().direct_book_fresh)
 
+    def test_chunk_yield_keeps_a_frozen_snapshot_and_receiver_locks_free(self):
+        self.market.symbols = ['XUSDT', 'YUSDT']+[f'UNPRICED{i}' for i in range(62)]
+        turns = []
+        def checkpoint():
+            for feed in self.market.quote_feeds:
+                self.assertTrue(feed._lock.acquire(blocking=False))
+                feed._lock.release()
+            turns.append(True)
+            if len(turns) == 1:
+                # Real queued owner work is permitted here, but never feeds
+                # back into the already frozen diagnostic price generation.
+                self.market.update('XUSDT', '4', self.stamp+1)
+                self.drain()
+        snapshot = self.market.presentation_prices(checkpoint=checkpoint)
+        self.assertEqual(len(turns), 2)
+        self.assertEqual(snapshot.views[0]['XUSDT'], 3)
+        self.assertEqual(self.market.prices()['XUSDT'], 4)
+        with patch.object(self.market.book,'healthy',side_effect=AssertionError('duplicate health scan')), \
+             patch.object(self.market.direct_book,'healthy',side_effect=AssertionError('duplicate health scan')):
+            self.market.metrics(presentation=snapshot, checkpoint=checkpoint)
+
+    def test_per_feed_health_snapshot_does_not_turn_a_disconnected_book_healthy(self):
+        self.market.book.group_failed(1, 'offline test')
+        snapshot = self.market.presentation_prices()
+        metrics = self.market.metrics(presentation=snapshot)
+        self.assertEqual(snapshot.feed_healthy, (True, False, True))
+        self.assertTrue(metrics['healthy'])
+        # Per-book health is consumed by metrics, not a new public schema.
+        with patch.object(self.market.book, 'metrics', wraps=self.market.book.metrics) as relay, \
+             patch.object(self.market.direct_book, 'metrics', wraps=self.market.direct_book.metrics) as direct:
+            self.market.metrics(presentation=snapshot)
+        self.assertFalse(relay.call_args.kwargs['stream_healthy'])
+        self.assertTrue(direct.call_args.kwargs['stream_healthy'])
+
 
 class DisplayTimingTests(unittest.TestCase):
     def test_quote_history_compacts_only_pre_order_view_and_ticks_keep_copy_semantics(self):

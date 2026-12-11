@@ -16,8 +16,8 @@ from .metadata_sync import MetadataSync
 from .position_identity import CAPITAL_MODE
 from .sizing import CountSizingMixin
 from .signal_follow import SignalFollowMixin
-from .entry_quotes import qualify_quote, QUOTE_FIELDS, admission_gap, SEND_RECHECK_GAP
-from .submit_errors import ConfirmedSubmitRejection, EntryQuoteUnavailable
+from .entry_quotes import qualify_quote, QUOTE_FIELDS, admission_gap, SEND_RECHECK_GAP, SEND_RECHECK_TOLERANCE
+from .submit_errors import ConfirmedSubmitRejection, EntryQuoteUnavailable, EntrySendGateRejection
 from .owner_work import OwnerWork
 from .feedback_writer import FeedbackWriter
 from .background_account import BackgroundAccountView
@@ -191,9 +191,13 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
     def _entry_quote_send_snapshot(self, symbol, cid, limit):
         gate = self.client.entry_gate  # Immutable owner evidence, no worker ledger access.
         detail = gate.get('admitted_entry_quotes', {}).get(cid)
-        if (not detail or detail.get('symbol') != symbol
-                or detail.get('entry_qualified_by') not in {'tick', 'depth', 'all', 'signal_follow'}):
-            raise ConfirmedSubmitRejection('exact entry admission missing before send')
+        if detail and detail.get('symbol') != symbol:
+            raise ConfirmedSubmitRejection('exact entry admission identity mismatch before send')
+        if not detail or detail.get('entry_qualified_by') not in {'tick', 'depth', 'all', 'signal_follow'}:
+            # This callback precedes transport. A publication race/invalid
+            # frozen qualification must not permanently poison this bar or
+            # its later confirmed follow. Retry through all original gates.
+            raise EntrySendGateRejection('entry_admission_evidence_unavailable')
         # Both the 1.5% tier and its OR ceiling use the same frozen signal
         # limit as admission, even when the broker rounds the wire price.
         limit = self._finite(detail.get('signal_limit_price'))
@@ -261,11 +265,15 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
                               entry_send_check='follow_skipped' if following else 'near_skipped')
         else:
             # Distance rotations (even initially near) and legacy far entries
-            # retain the saved ceiling, after durability and socket readiness.
+            # recheck after durability and socket readiness. Dual rotations
+            # alone may exceed the original ceiling by at most 0.1pp.
             live_quote = self.market.send_quote(symbol)
-            result = qualify_quote(live_quote, limit,
-                                   gate.get('entry_gap_limits', {}).get(cid, detail.get('entry_gap_ceiling')))
+            ceiling = gate.get('entry_gap_limits', {}).get(cid, detail.get('entry_gap_ceiling'))
+            tolerance = (SEND_RECHECK_TOLERANCE if gate.get('dual_contract')
+                and detail.get('entry_admission_mode') == 'distance_rotation' else 0.)
+            result = qualify_quote(live_quote, limit, ceiling+tolerance if ceiling is not None else None)
             result.update(entry_quote_policy='distance_rechecked',
+                entry_recheck_original_ceiling=ceiling, entry_recheck_tolerance=tolerance,
                 entry_send_check='far_passed' if result['entry_qualified_by'] != 'none' else 'far_rejected')
             if result['entry_qualified_by'] == 'none':
                 result['entry_recheck_watermarks'] = live_quote.get('observed_watermarks')

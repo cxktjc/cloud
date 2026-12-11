@@ -348,8 +348,8 @@ class MaintenancePhaseTests(TradeCase):
         presentation = self.market.presentation_prices
         metrics = self.market.metrics
         opportunity = self.trade._dual_opportunity_snapshot
-        def stage_one():
-            result = presentation()
+        def stage_one(**kwargs):
+            result = presentation(**kwargs)
             self.put('1.0195')
             return result
         def stage_two(**kwargs):
@@ -372,8 +372,8 @@ class MaintenancePhaseTests(TradeCase):
     def test_qualifying_quote_during_presentation_sends_pair_before_later_feedback_stage(self):
         presentation = self.market.presentation_prices
         metrics = self.market.metrics
-        def first_stage():
-            result = presentation()
+        def first_stage(**kwargs):
+            result = presentation(**kwargs)
             self.put('1.01')
             return result
         def next_stage(**kwargs):

@@ -68,6 +68,7 @@ class PresentationPrices:
     direct_book_fresh: int | None
     healthy: bool
     captured_epoch: float
+    feed_healthy: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -705,7 +706,7 @@ class DirectMarket:
                 rows[self._volume_bar] = self.counts['received']-self._volume_bar_base
             return rows
 
-    def metrics(self, *, fresh_prices=None, decision_percentiles=True, stream_healthy=None):
+    def metrics(self, *, fresh_prices=None, decision_percentiles=True, stream_healthy=None, checkpoint=None):
         with self._lock:
             now = time.monotonic()
             previous, counts = self._rate_sample
@@ -724,6 +725,11 @@ class DirectMarket:
         # evaluating the quote map. Receivers keep draining during this work.
         values = sorted(samples)
         percentile = lambda p: values[min(len(values)-1, int((len(values)-1)*p))] if values else None
+        connections = []
+        for index, row in enumerate(tuple(self._ws_connections.values()), 1):
+            connections.append(row.snapshot())
+            if checkpoint is not None and index % 8 == 0:
+                checkpoint()  # Outside the receiver lock; display work only.
         return dict(counts, ingress_stalls=ingress_stalls, queue=self.events.qsize(), queue_peak=peak,
                         receive_per_second=rates['received'], decide_per_second=rates['decided'],
                         enqueue_per_second=rates['enqueued'], unchanged_per_second=rates['unchanged'],
@@ -741,7 +747,7 @@ class DirectMarket:
                         receive_to_decision_us_p99=percentile(.99),
                         receive_to_decision_us_max=values[-1] if values else None,
                         admission_dispatch_us_samples=admissions,
-                        connections=[row.snapshot() for row in tuple(self._ws_connections.values())],
+                        connections=connections,
                         note='includes decision+durable intent+dispatch, not exchange ACK; rolling samples')
 
     async def _receive(self):
@@ -1237,7 +1243,7 @@ class DualMarket(DirectMarket):
                 entries[symbol] = selected
         return ticks, bids, entries
 
-    def presentation_prices(self):
+    def presentation_prices(self, *, checkpoint=None):
         """Copy feed references under three short locks; calculate outside them.
 
         This replaces thousands of lock acquisitions in each full feedback
@@ -1260,13 +1266,16 @@ class DualMarket(DirectMarket):
                     relay_age_reference_ms=getattr(feed,'relay_age_diagnostic_ms',cfg.WS_ENTRY_QUOTE_MAX_AGE_SECONDS*1000)))
         ticks, bids, entries = {}, {}, {}
         healthy, fresh_direct = False, 0 if self.direct_book is not None else None
-        for symbol in self.symbols:
-            cutoffs = self._entry_reject_cutoffs.get(symbol, {})
+        feed_healthy = [False]*len(feeds)
+        reject_cutoffs = {s: dict(v) for s, v in self._entry_reject_cutoffs.items()}
+        for symbol_index, symbol in enumerate(self.symbols, 1):
+            cutoffs = reject_cutoffs.get(symbol, {})
             best_tick, best_bid, entry_tick = None, None, None
             for index, feed in enumerate(feeds):
                 tick = DirectMarket.quote_tick(feed,symbol,feed.processed.get(symbol))
                 price = self._locked_quote_price(feed,tick,clock)
                 healthy = healthy or price is not None
+                feed_healthy[index] |= price is not None
                 if index == 0:
                     if price is not None:
                         ticks[symbol] = price
@@ -1284,7 +1293,9 @@ class DualMarket(DirectMarket):
             selected = best_bid if entry_tick is None else entry_tick if best_bid is None else min(entry_tick,best_bid)
             if selected is not None:
                 entries[symbol] = selected
-        return PresentationPrices((ticks,bids,entries),fresh_direct,healthy,clock[1])
+            if checkpoint is not None and symbol_index % 32 == 0:
+                checkpoint()  # Only frozen display references, no feed lock.
+        return PresentationPrices((ticks,bids,entries),fresh_direct,healthy,clock[1],tuple(feed_healthy))
 
     def entry_quote(self, symbol):
         clock = self._quote_clock()
@@ -1712,21 +1723,27 @@ class DualMarket(DirectMarket):
         if feed.request_activity is not None:
             feed.request_activity.market_pressure('depth_queue_over_100ms', age_ms=age_ms)
 
-    def metrics(self, *, price_views=None, presentation=None):
+    def metrics(self, *, price_views=None, presentation=None, checkpoint=None):
         # A feedback cycle already values the full candidate pool. Reuse that
         # presentation snapshot instead of locking and scanning every feed a
         # second time. Admission and send guards never consume this argument.
         ticks, bids, entries = (presentation.views if presentation is not None else
                                self.price_maps() if price_views is None else price_views)
         result = super().metrics(fresh_prices=ticks, decision_percentiles=False,
-            stream_healthy=presentation.healthy if presentation is not None else None)
+            stream_healthy=presentation.healthy if presentation is not None else None, checkpoint=checkpoint)
         if presentation is not None:
             result['price_snapshot_epoch'] = presentation.captured_epoch
         values = sorted(self.latencies_us + [v for feed in self.book_feeds for v in feed.latencies_us])
         for suffix, fraction in (('p50', .5), ('p95', .95), ('p99', .99)):
             result['receive_to_decision_us_'+suffix] = values[int((len(values)-1)*fraction)] if values else None
         result['receive_to_decision_us_max'] = values[-1] if values else None
-        books = [feed.metrics(fresh_prices=bids, decision_percentiles=False) for feed in self.book_feeds]
+        books = []
+        for index, feed in enumerate(self.book_feeds, 1):
+            books.append(feed.metrics(fresh_prices=bids, decision_percentiles=False,
+                stream_healthy=(presentation.feed_healthy[index] if presentation is not None
+                    and presentation.feed_healthy is not None else None), checkpoint=checkpoint))
+            if checkpoint is not None:
+                checkpoint()
         rate_windows = [result.get('rate_window_seconds', 0.)]
         for book_metrics in books:
             rate_windows.append(book_metrics.get('rate_window_seconds', 0.))

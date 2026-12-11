@@ -28,8 +28,8 @@ class FeedbackPhasePriorityTests(unittest.TestCase):
 
     def test_presentation_crossing_runs_before_connection_metrics(self):
         presentation, metrics = self.market.presentation_prices, self.market.metrics
-        def present():
-            result = presentation()
+        def present(**kwargs):
+            result = presentation(**kwargs)
             self.queue_crossing()
             return result
         def measure(**kwargs):
@@ -52,4 +52,22 @@ class FeedbackPhasePriorityTests(unittest.TestCase):
         with patch.object(self.market, 'metrics', side_effect=measure), \
              patch.object(self.trade.session_entries.timings, 'summary', side_effect=summarize):
             self.trade.step(now=self.h.case.now)
+        self.assert_coherent_feedback()
+
+    def test_crossing_is_serviced_inside_a_full_pool_scan_not_only_after_it(self):
+        self.market.symbols = list(self.market.symbols)+[f'UNPRICED{i}' for i in range(64)]
+        presentation = self.market.presentation_prices
+        turns = []
+        def present(**kwargs):
+            checkpoint = kwargs['checkpoint']
+            def turn():
+                if not turns:
+                    self.queue_crossing()
+                checkpoint()
+                self.assert_sent_pair()
+                turns.append(True)
+            return presentation(checkpoint=turn)
+        with patch.object(self.market, 'presentation_prices', side_effect=present):
+            self.trade.step(now=self.h.case.now)
+        self.assertGreaterEqual(len(turns), 2)
         self.assert_coherent_feedback()

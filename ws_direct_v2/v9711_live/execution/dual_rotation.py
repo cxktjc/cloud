@@ -186,6 +186,24 @@ class DualRotationMixin:
         for row in self.tracked.values():
             if not row.get('signal_follow') and not row.get('base_extra') and pending_group_key(row) in active_groups:
                 grouped.setdefault(pending_group_key(row),[]).append(row)
+        # Necessary, not sufficient: even an unsafe incumbent is an upper
+        # bound for possible improvement. If none can beat the smallest
+        # policy margin, skip repeated identity/retention/slot-lock scans.
+        # No memoized decision: every call uses current prices and exact rows.
+        minimum = policy.minimum_improvement(len(grouped))
+        if len(grouped) >= policy.bootstrap_orders:
+            minimum = min(minimum, policy.similar_order_improvement)
+        upper = []
+        for key, rows in grouped.items():
+            if key[0] != symbol and prices.get(key[0]) is not None:
+                old_anchor = next((r for r in rows if r['strategy_leg'] == 'NEW'), rows[0])
+                upper.append((prices[key[0]]/old_anchor['limit_price']-1, key))
+        if upper and not at_most(minimum, max(r[0] for r in upper)-gap):
+            old_gap, key = max(upper)
+            self._rotation_note('insufficient_improvement', victim=key[0], challenger=symbol,
+                victim_gap=old_gap, challenger_gap=gap, minimum_improvement=minimum,
+                improvement_upper_bound=True)
+            return ordinary_gap if len(active_groups) < MAX_PENDING_GROUPS and at_most(gap,ordinary_gap) else None
         # Unsafe identities keep their own slots, but cannot freeze healthy
         # groups. Rank only exact, acknowledged, unfilled, locally priced groups.
         ranked, blocked = [], {}
