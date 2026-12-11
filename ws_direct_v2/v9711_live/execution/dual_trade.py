@@ -82,13 +82,14 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
         self._dual_capacity_last_slots = MAX_LEGS
         self._dual_capacity_available = 0
         self._dual_admission_blocked_this_turn = False
+        self._servicing_opportunities = False
         self._dual_cleanup_bar_ms = 0
         super().__init__(**kwargs)
         # Before market.start(): never subscribe the full universe while waiting
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261211-dual-ingress-opportunity-mailbox-v41'
+        self._runtime_source['build'] = '20261211-dual-opportunity-owner-fairness-v42'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -348,7 +349,12 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
                   or float(r.get('confirmed_filled_qty') or 0) > 0 else 'pending')
                   for r in rows.values() if r.get('plan_key')}
         owners.update({r['plan_key']: 'settled' for r in self.positions.values() if r.get('plan_key')})
-        self.market.entry_opportunities.sync_owners(owners)
+        # Slot locks and cancellation/retirement transitions can change global
+        # eligibility without changing a plan's pending/settled classification.
+        state = (self.dual_book.reserved_slots(), tuple(
+            (cid, bool(r.get('cancel_requested')), bool(r.get('rotation_retiring')))
+            for cid, r in rows.items()))
+        self.market.entry_opportunities.sync_owners(owners, state=state)
 
     def _refresh_entry_cancel_plan(self, *, prices=None):
         if not self._dual_active:
@@ -357,7 +363,8 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             prices = self._dual_prices() if prices is None else prices
             # Physical dual CIDs are unique across submissions and restarts.
             self._network_io.update_entry_cancels({('cancel',row['symbol'],cid): dict(
-                price=prices.get(row['symbol']), limit_price=row['submitted_limit_price'])
+                price=prices.get(row['symbol']), limit_price=row['submitted_limit_price'],
+                rotation_retiring=bool(row.get('rotation_retiring')))
                 for cid,row in self.tracked.items() if row.get('cancel_requested')})
 
     def _drain_network(self):
@@ -1211,6 +1218,11 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
                 row.update(qualify_quote(quote, row['limit_price'], leg_ceiling),
                     entry_quote_policy='tiered_admission', entry_admission_mode=admission_mode)
                 context = dict(quote.get('timing') or {})
+                if opportunity is not None:
+                    # Rotation uses live pricing, but its scheduling evidence
+                    # still belongs to the claim that caused this owner turn.
+                    context.update({k: v for k, v in opportunity['timing'].items()
+                        if k.startswith('opportunity_') or k.startswith('_opportunity_')})
                 if source_clocks is None:
                     source_clocks = self.market.quote_diagnostics(symbol)
                 decision_ns = time.monotonic_ns()
@@ -1227,6 +1239,12 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
                     dequeued = getattr(feed, '_dequeued_context', None)
                     dequeued_ns, dequeued_ms = ((dequeued[1], dequeued[2])
                         if dequeued and dequeued[0] is tick else (decision_ns, decision_epoch_ms))
+                    if opportunity is not None:
+                        # Original evidence age remains quote/trigger -> send.
+                        # Only receive -> FIRST owner claim is queue residence;
+                        # subsequent capacity/rule/retry waiting is separate.
+                        dequeued_ns = context.get('_opportunity_attempt_ns', dequeued_ns)
+                        dequeued_ms = context.get('opportunity_attempt_epoch_ms', dequeued_ms)
                     context.update(getattr(self, '_event_stage_timing_context', {}) or {})
                     context.update(event_received_epoch_ms=tick.received_epoch_ms, _event_received_ns=tick.received_ns,
                         dequeued_epoch_ms=dequeued_ms, _dequeued_ns=dequeued_ns,
@@ -1290,6 +1308,8 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             if self.market.touch_quote(symbol,tick) is None:
                 continue
             self._dual_touch_events[symbol] = tick
+            if self.market.entry_opportunities.contains(symbol):
+                continue  # One retained opportunity, not two competing retry loops.
             plans = self._dual_templates.get(symbol) or {}
             identities = {r.get('plan_key') for r in (*self.tracked.values(),*self.positions.values())}
             if plans and any(r.get('plan_key') not in identities for r in plans.values()):
@@ -1512,10 +1532,27 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             self._maintenance_mark = None
 
     def _service_entry_opportunities(self, *, limit=8, budget_seconds=.001):
-        mailbox = self.market.entry_opportunities
-        now = time.time()
-        if not self._dual_active or mailbox.next_due() > now:
+        if (not self._dual_active or limit <= 0 or budget_seconds <= 0
+                or not self.market.entry_opportunities.pending_hint
+                or getattr(self, '_servicing_opportunities', False)):
             return 0
+        started, now = time.perf_counter(), time.time()
+        if self.market.entry_opportunities.next_due() > now:
+            return 0  # Paused/future work does not open a save batch on each quote turn.
+        previous = getattr(self, '_event_stage_timing_context', None)
+        self._servicing_opportunities = True
+        self._event_stage_timing_context = None
+        try:
+            with self.ledger.batch_saves():
+                return self._service_opportunity_turn(limit=limit, budget_seconds=budget_seconds,
+                    started=started, now=now)
+        finally:
+            self._event_stage_timing_context = previous
+            self._servicing_opportunities = False
+
+    def _service_opportunity_turn(self, *, limit, budget_seconds, started, now):
+        count = 0
+        mailbox = self.market.entry_opportunities
         self._drain_network()
         payload, status = self._load_dual_signal(now)
         guard = getattr(self.client, 'entry_signal_guard', None)
@@ -1527,13 +1564,22 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
         if cooldown > 0:
             mailbox.pause(now+cooldown)
             return 0
-        if len(self.positions) >= MAX_LEGS:
+        if self.dual_book.reserved_slots() >= MAX_LEGS:
             # Keep claims, but do not re-evaluate every candidate while the
             # account-wide filled-leg cap alone already forbids new entries.
-            mailbox.pause(now+.25)
+            mailbox.pause(float('inf'))  # Exact slot/owner changes wake it.
             return 0
-        started, count = time.perf_counter(), 0
+        if (not self.ledger.state.get('dual_pending_rotation')
+                and len(self.dual_book.pending_groups()) >= MAX_PENDING_GROUPS
+                and self.dual_book.rotation_backlog_groups()):
+            # No candidate can enter while all ordinary slots AND the one
+            # permitted retirement backlog are occupied. Retain every proof,
+            # but don't perform N full admissions every 250ms. Exact terminal,
+            # slot/owner changes or a new publication clear this global pause.
+            mailbox.pause(float('inf'))
+            return 0
         while count < limit and time.perf_counter()-started < budget_seconds:
+            now = time.time()
             claim = mailbox.claim(now)
             if claim is None:
                 break
@@ -1553,6 +1599,10 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
                     candidates = tuple(self._dual_templates.get(symbol, {}).values())
                     if candidates:
                         self._count_dual_opportunity(candidates[0], 'owner_events')
+                    self._event_stage_timing_context = dict(
+                        callbacks_done_epoch_ms=claim.attempt_epoch_ms, _callbacks_done_ns=claim.attempt_ns,
+                        signal_loaded_epoch_ms=claim.attempt_epoch_ms, _signal_loaded_ns=claim.attempt_ns,
+                        decision_epoch_ms=time.time()*1000, _decision_ns=time.monotonic_ns())
                     admitted = self._admit_symbol(symbol, event, now, opportunity=quote)
                     if admitted:
                         for candidate in candidates:
@@ -1562,20 +1612,26 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
                     owned = [r for r in (*self.tracked.values(), *self.positions.values())
                              if r.get('plan_key') in policy.keys]
                     if not permanent and not owned:
-                        retry_at = max(now+.25, *(float(r.get('retry_after') or 0) for r in outcomes))
+                        retry_at = max(time.time()+.25, *(float(r.get('retry_after') or 0) for r in outcomes))
             except Exception:
-                retry_at = now+.25
+                retry_at = time.time()+.25
                 raise
             finally:
                 mailbox.finish(claim, retry_at=retry_at)
         return count
 
     def _service_pending_quotes(self, *, limit=32, budget_seconds=.002):
+        if limit <= 0 or budget_seconds <= 0:
+            return 0
         started = time.perf_counter()
-        count = self._service_entry_opportunities(limit=min(8, limit), budget_seconds=budget_seconds/2)
+        # Reserve one ordinary dequeue whenever this is a multi-item turn.
+        # A single non-preemptible mailbox callback may exceed its soft time
+        # budget; it must not monopolize every subsequent owner turn as well.
+        count = self._service_entry_opportunities(limit=min(8, max(1, limit-1)), budget_seconds=budget_seconds/2)
         remaining = budget_seconds-(time.perf_counter()-started)
-        if count < limit and remaining > 0:
-            count += super()._service_pending_quotes(limit=limit-count, budget_seconds=remaining)
+        if count < limit and (remaining > 0 or self.market.events.depth_hint()):
+            count += super()._service_pending_quotes(limit=limit-count,
+                budget_seconds=max(0., remaining), minimum=1)
         return count
 
     def _dual_step(self, *, now=None):

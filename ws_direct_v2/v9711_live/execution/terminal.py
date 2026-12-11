@@ -148,6 +148,8 @@ def entry_timing_lines(timing):
               f'主线程确认={iso_ms(timing.get("owner_ack_epoch_ms"))}')
     extra = ' '.join(f'{label}={delays[key]:.3f}ms' for key, label in (
         ('queue_wait', '触发行情→出队'), ('dequeued_to_decision', '出队→选中'),
+        ('opportunity_retained_wait', '机会检查后保留等待'),
+        ('opportunity_attempt_to_send', '本次机会检查→发送'),
         ('trigger_to_send', '触发行情→发送'), ('quote_to_send', '依据报价→发送')) if key in delays)
     trigger = (f'触发={timing["trigger_symbol"]}/{timing.get("trigger_source")} '
                if timing.get('trigger_symbol') else '')
@@ -192,7 +194,8 @@ def entry_timing_lines(timing):
                 f'收报时源龄={evidence.get("last_message_source_age_ms",0):.3f}ms '
                 f'状态={evidence.get("reason")} 处理={evidence.get("last_message_outcome")}')
     if 'queue_wait' in delays:
-        quote_lines.append(f'      本机触发事件接收→出队={delays["queue_wait"]:.3f}ms '
+        queue_label = '接收→首次机会检查' if timing.get('opportunity_first_owner_epoch_ms') else '触发事件接收→出队'
+        quote_lines.append(f'      本机{queue_label}={delays["queue_wait"]:.3f}ms '
                            '（单调时钟，不含交易所传输）')
     save_parts = ' '.join(f'{label}={delays[key]:.3f}ms' for key, label in (
         ('journal_prepare', '准备'), ('journal_write', '写入'),
@@ -419,6 +422,11 @@ class TradeTerminalView:
                 lines.insert(-1, f'本机依据报价→发送(ms，最近最多512次登记): P50={latency.get("p50_ms")} '
                              f'P95={latency.get("p95_ms")} P99={latency.get("p99_ms")} '
                              f'最大={latency.get("max_ms")} ≤10ms={latency.get("within_10ms")}/{latency.get("samples")}')
+                service = latency.get('opportunity_service') or {}
+                if service.get('samples'):
+                    lines.insert(-1, '机会保留路径本次检查→发送(ms，不替代原报价总耗时): '
+                        f'P50={service.get("p50_ms")} P95={service.get("p95_ms")} '
+                        f'P99={service.get("p99_ms")} 最大={service.get("max_ms")}')
                 for label, stats in (('报价', latency), ('唤醒', trigger_latency)):
                     worst = stats.get('max_order') or {}
                     if not worst or stats['max_ms'] < 100:
@@ -427,6 +435,8 @@ class TradeTerminalView:
                     segments = ' '.join(f'{name}={details[key]:.3f}ms' for key, name in (
                         ('quote_to_decision', '报价→判断'), ('quote_age_at_wake', '唤醒时报价已存在'),
                         ('queue_wait', '排队'), ('trigger_to_send', '唤醒→发送'),
+                        ('opportunity_retained_wait', '检查后保留等待'),
+                        ('opportunity_attempt_to_send', '本次机会检查→发送'),
                         ('decision_to_send', '判断→发送')) if key in details)
                     kind = '补挂' if worst.get('signal_follow') else '普通'
                     wake = (f' 唤醒源={worst["trigger_symbol"]}/{worst.get("trigger_source") or "?"}'

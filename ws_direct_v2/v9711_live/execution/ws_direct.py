@@ -888,10 +888,10 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
         finally:
             self._maintenance_checkpoint('feedback_snapshot')
 
-    def _service_pending_quotes(self, *, limit=32, budget_seconds=.002):
+    def _service_pending_quotes(self, *, limit=32, budget_seconds=.002, minimum=0):
         """Give queued entry opportunities a bounded turn before maintenance."""
         started, count = time.perf_counter(), 0
-        while count < limit and time.perf_counter()-started < budget_seconds:
+        while count < limit and (count < minimum or time.perf_counter()-started < budget_seconds):
             try:
                 tick = self.market.events.get_nowait()
             except queue.Empty:

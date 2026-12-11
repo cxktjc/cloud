@@ -138,7 +138,10 @@ class EntryTimings:
         result = {k: v for k, v in row.items() if not k.startswith('_')}
         edges = (('quote_to_decision', 'received', 'decision'),
                  ('quote_age_at_wake', 'received', 'event_received'),
-                 ('queue_wait', 'event_received', 'dequeued'),
+                 ('queue_wait', 'event_received', 'opportunity_first_owner'
+                  if '_opportunity_first_owner_ns' in row else 'dequeued'),
+                 ('opportunity_retained_wait', 'opportunity_first_owner', 'opportunity_attempt'),
+                 ('opportunity_attempt_to_send', 'opportunity_attempt', 'send'),
                  ('dequeued_to_callbacks_done', 'dequeued', 'callbacks_done'),
                  ('callbacks_done_to_signal_loaded', 'callbacks_done', 'signal_loaded'),
                  ('signal_loaded_to_decision', 'signal_loaded', 'decision'),
@@ -305,6 +308,7 @@ class EntryTimings:
 
     def summary(self):
         fields = ('received', 'event_received', 'dequeued', 'decision', 'registered', 'worker',
+                  'opportunity_first_owner', 'opportunity_attempt',
                   'journal_submitted', 'write_started', 'prepared', 'written', 'synced', 'persisted', 'durable',
                   'socket_entered', 'socket_ready', 'checked', 'encoded', 'send')
         keys = tuple('_'+name+'_ns' for name in fields)
@@ -319,15 +323,18 @@ class EntryTimings:
         send = fields.index('send')
         def summarize(start, end='send', *, identify_max=False):
             first, last = fields.index(start), fields.index(end)
+            queue_end = fields.index('opportunity_first_owner') if (start, end) == ('event_received', 'dequeued') else None
+            def last_stamp(row):
+                return row[queue_end] if queue_end is not None and row[queue_end] is not None else row[last]
             if identify_max:
                 ranked = sorted((row[last]-row[first], row[-1]) for row in rows
                                 if row[send] is not None and row[first] is not None and row[last] >= row[first])
                 values = [span/1e6 for span, _ in ranked]
                 worst_cid = ranked[-1][1] if ranked else None
             else:
-                values = sorted((row[last]-row[first])/1e6 for row in rows
+                values = sorted((last_stamp(row)-row[first])/1e6 for row in rows
                                 if row[send] is not None and row[first] is not None
-                                and row[last] is not None and row[last] >= row[first])
+                                and last_stamp(row) is not None and last_stamp(row) >= row[first])
                 worst_cid = None
             metrics = dict(samples=len(values), within_10ms=sum(v <= 10 for v in values),
                 p50_ms=round(values[int((len(values)-1)*.5)], 3) if values else None,
@@ -342,8 +349,10 @@ class EntryTimings:
             return metrics
         result = summarize('received', identify_max=True)
         result['trigger'] = summarize('event_received', identify_max=True)
+        result['opportunity_service'] = summarize('opportunity_attempt')
         result['stages'] = {name: summarize(start, end) for name, start, end in (
             ('queue_wait', 'event_received', 'dequeued'),
+            ('opportunity_retained_wait', 'opportunity_first_owner', 'opportunity_attempt'),
             ('dequeued_to_decision', 'dequeued', 'decision'),
             ('decision_to_registered', 'decision', 'registered'),
             ('registered_to_worker', 'registered', 'worker'),

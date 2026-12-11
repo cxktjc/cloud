@@ -26,6 +26,22 @@ class OpportunityPolicy:
     rotation: float
 
 
+@dataclass(frozen=True, slots=True)
+class OpportunityClaim:
+    symbol: str
+    policy: OpportunityPolicy
+    version: int
+    proofs: tuple
+    first_owner: dict
+    attempt_ns: int
+    attempt_epoch_ms: float
+    attempts: int
+
+    def __iter__(self):
+        # Keep the four-field evidence/acknowledgement protocol unchanged.
+        return iter((self.symbol, self.policy, self.version, self.proofs))
+
+
 class EntryOpportunities:
     def __init__(self):
         self.enabled = False
@@ -39,6 +55,7 @@ class EntryOpportunities:
         self._urgent = OrderedDict()
         self._heap = []
         self._owners = {}
+        self._owner_state = None
         self._terminal_keys = set()
         self._settled_symbols = frozenset()
         self._paused_until = 0.
@@ -108,13 +125,14 @@ class EntryOpportunities:
             heapq.heappush(self._heap, (due, record['version'], symbol))
         self._compact()
 
-    def sync_owners(self, owners):
-        if owners == self._owners:
+    def sync_owners(self, owners, *, state=None):
+        if owners == self._owners and state == self._owner_state:
             return
         with self._lock:
             self._paused_until = 0.  # Slot/source ownership changed; do not impose an old 250ms pause.
             changed = {k for k in self._owners.keys() | owners.keys() if self._owners.get(k) != owners.get(k)}
             self._owners = owners
+            self._owner_state = state
             self._refresh_settled()
             # At most the small physical order/position set, not all candidates.
             symbols = {self._plan_symbols.get(k) for k in changed}
@@ -133,6 +151,11 @@ class EntryOpportunities:
     def _refresh_settled(self):
         keys = self._terminal_keys | {k for k, state in self._owners.items() if state == 'settled'}
         self._settled_symbols = frozenset(self._plan_symbols[k] for k in keys if k in self._plan_symbols)
+
+    def contains(self, symbol):
+        # Membership only; callers never read/mutate the receiver-owned proof
+        # dict. Publication/invalidation and the actual claim retain the lock.
+        return symbol in self._records
 
     def settle_plan(self, key):
         with self._lock:
@@ -167,7 +190,7 @@ class EntryOpportunities:
                 return False
             record = self._records.get(tick.symbol)
             if record is None:
-                record = dict(policy=policy, proofs={}, version=0, due=0.)
+                record = dict(policy=policy, proofs={}, first_owner={}, attempts=0, version=0, due=0.)
                 self._records[tick.symbol] = record
             added = False
             for stage in stages:
@@ -212,7 +235,13 @@ class EntryOpportunities:
             symbol, _ = target.popitem(last=False)
             record = self._records[symbol]
             self.claimed += 1
-            return symbol, record['policy'], record['version'], tuple(record['proofs'].values())
+            stamp_ns, epoch_ms = time.monotonic_ns(), time.time()*1000
+            for key in record['proofs']:
+                record['first_owner'].setdefault(key, (stamp_ns, epoch_ms))
+            record['attempts'] += 1
+            return OpportunityClaim(symbol, record['policy'], record['version'],
+                tuple(record['proofs'].values()), dict(record['first_owner']),
+                stamp_ns, epoch_ms, record['attempts'])
 
     def finish(self, claim, *, retry_at=None):
         symbol, policy, version, _ = claim
@@ -243,6 +272,7 @@ class EntryOpportunities:
                 keys = [k for k, p in proofs.items() if p[0].source == source and p[0].group == group]
                 for key in keys:
                     del proofs[key]
+                    record['first_owner'].pop(key, None)
                     self.invalidated += 1
                 if not proofs:
                     self._drop(symbol)
@@ -258,6 +288,7 @@ class EntryOpportunities:
             for key in tuple(record['proofs']):
                 if key[0] == source:
                     record['proofs'].pop(key)
+                    record['first_owner'].pop(key, None)
             if not record['proofs']:
                 self._drop(symbol)
             else:

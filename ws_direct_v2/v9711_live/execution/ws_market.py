@@ -1335,18 +1335,27 @@ class DualMarket(DirectMarket):
     def opportunity_quote(self, claim):
         symbol, policy, _, proofs = claim
         best = None
-        for tick, epoch, kind in proofs:
+        # Several stages can point to the SAME physical frame. Prefer touch
+        # authority, then price/time; validate each frame only once and stop at
+        # the first valid one. No repeated source locks/clocks for four stages.
+        ranked = sorted(proofs, key=lambda p: (
+            p[0].price_value if p[0].price_value is not None else float(p[0].price),
+            not p[2].startswith('touch'), p[0].received_ns))
+        seen = set()
+        for tick, epoch, kind in ranked:
+            identity = tick.source, tick.receive_seq
+            if identity in seen:
+                continue
+            seen.add(identity)
             evidence = dict(symbol=symbol, policy_token=policy.token, source=tick.source,
                 source_epoch=epoch, group=tick.group, receive_seq=tick.receive_seq, kind=kind)
             if self.opportunity_evidence_valid(evidence):
                 price = tick.price_value if tick.price_value is not None else float(tick.price)
-                priority = price, not kind.startswith('touch'), tick.received_ns
-                if best is None or priority < best[0]:
-                    best = priority, tick, evidence
+                best = price, tick, evidence
+                break
         if best is None:
             return None, None
-        priority, tick, evidence = best
-        price = priority[0]
+        price, tick, evidence = best
         touch = self.touch_quote(symbol, tick) if evidence['kind'].startswith('touch') else None
         if touch:
             quote = touch
@@ -1358,6 +1367,11 @@ class DualMarket(DirectMarket):
                     exchange_time_ms=tick.exchange_ms, event_time_ms=tick.event_ms,
                     received_epoch_ms=tick.received_epoch_ms, _received_ns=tick.received_ns))
         quote['opportunity_evidence'] = evidence
+        first_ns, first_ms = claim.first_owner[tick.source, evidence['kind']]
+        quote['timing'].update(
+            opportunity_first_owner_epoch_ms=first_ms, _opportunity_first_owner_ns=first_ns,
+            opportunity_attempt_epoch_ms=claim.attempt_epoch_ms,
+            _opportunity_attempt_ns=claim.attempt_ns, opportunity_attempts=claim.attempts)
         if tick.source != 'tick':
             quote['bid_origin'] = 'depth5_relay' if tick.relay_timing else 'bookTicker'
         if tick.relay_timing:
