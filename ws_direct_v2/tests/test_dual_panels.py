@@ -71,8 +71,8 @@ class DualPanelTests(unittest.TestCase):
         text = TradeTerminalView()._format(fields)
         for part in ('当前实际持仓','trade实际累计收益','signal模型累计收益','差异 signal-trade',
                      '持仓浮盈差异','WS 最近报错','group=6','次数=2','本次启动漏开统计',
-                     'Entry plan:','4仓/8笔普通挂单/3笔补挂/3x','N0USDT[NEW]','N0USDT[BASE]',
-                     'trade_cap=4','pending_order_cap=8','补挂单=0/3'):
+                     'Entry plan:','4普通仓+2额外BASE/8笔普通挂单/3笔补挂/普通3x','N0USDT[NEW]','N0USDT[BASE]',
+                     'trade_cap=6','pending_order_cap=8','补挂单=0/3','额外BASE普通通道'):
             self.assertIn(part,text)
         self.assertNotIn('8有效挂单/3仓限制',text)
 

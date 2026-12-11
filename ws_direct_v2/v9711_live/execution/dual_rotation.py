@@ -184,7 +184,7 @@ class DualRotationMixin:
             return ordinary_gap if at_most(gap,ordinary_gap) else None
         grouped = {}
         for row in self.tracked.values():
-            if not row.get('signal_follow') and pending_group_key(row) in active_groups:
+            if not row.get('signal_follow') and not row.get('base_extra') and pending_group_key(row) in active_groups:
                 grouped.setdefault(pending_group_key(row),[]).append(row)
         # Unsafe identities keep their own slots, but cannot freeze healthy
         # groups. Rank only exact, acknowledged, unfilled, locally priced groups.

@@ -62,12 +62,12 @@ class EntryOpportunities:
         self.pending_hint = 0
         self.captured = self.claimed = self.completed = self.invalidated = 0
 
-    def publish(self, templates, session, ready, outcomes=None):
+    def publish(self, templates, session, ready, outcomes=None, *, base_extra=False):
         publication = self._publication
-        if publication and publication[0] is templates and publication[1:] == (session, ready):
+        if publication and publication[0] is templates and publication[1:] == (session, ready, base_extra):
             return
         self.enabled = True
-        self._publication = templates, session, ready
+        self._publication = templates, session, ready, base_extra
         if not ready:
             return  # No new capture; owner may retain an original unexpired claim.
         policies, cutoff = {}, time.monotonic_ns()
@@ -76,16 +76,19 @@ class EntryOpportunities:
                                  float(r['limit_price']), float(r['exit_due_epoch'])) for r in plans.values()))
             if not rows or len({r[2] for r in rows}) != 1:
                 continue
-            signature = session, rows
+            signature = session, rows, base_extra
             old = self.policies.get(symbol)
             if old and old.signature == signature:
                 policies[symbol] = old
                 continue
             anchor = plans.get('NEW') or plans['BASE']
             gap = cfg.SIGNAL_DISCOVERY_GAP if 'NEW' in plans else cfg.DUAL_BASE_BOOTSTRAP_PLACE_GAP
+            ordinary = anchor['limit_price']*(1+gap+1e-12)
+            if base_extra and 'BASE' in plans:
+                ordinary = max(ordinary, plans['BASE']['limit_price']*(1+cfg.DUAL_BASE_BOOTSTRAP_PLACE_GAP+1e-12))
             policies[symbol] = OpportunityPolicy(next(self._sequence), signature, rows[0][2], cutoff,
                 frozenset(r[1] for r in rows), tuple((r[0], r[3]) for r in rows),
-                anchor['limit_price']*(1+gap+1e-12), anchor['limit_price']*(1+cfg.CANCEL_GAP+1e-12))
+                ordinary, anchor['limit_price']*(1+cfg.CANCEL_GAP+1e-12))
         with self._lock:
             self._paused_until = 0.  # A fresh ready publication deserves a prompt guard recheck.
             self.policies = policies

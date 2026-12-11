@@ -7,6 +7,9 @@ from ..dual_model import OFFSETS, GROSS_CAP
 
 
 RISK_LABELS = {
+    'base_extra_credits_full':'额外BASE两腿额度已被挂单、待撤、未知或持仓占用',
+    'base_extra_signal_full_or_unavailable':'Signal已满仓或未就绪，不开放额外BASE',
+    'base_extra_base_only':'额外额度仅支持当bar普通BASE，不能用于NEW或补挂',
     'position_slots_full':'4个持仓名额已被实际持仓或退出锁占满',
     'pending_groups_full':'8笔挂单名额已满（同币同bar NEW+BASE算1笔；换单待撤不占，其他待撤仍占用）',
     'rotation_slot_reserved':'换单名额已保留给更近候选，等待报价、账户或发送条件复核',
@@ -67,6 +70,11 @@ def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
             output['quote_ages'] = trade.market.quote_diagnostics(symbol)
         for leg in ('NEW','BASE'):
             plan = legs.get(leg)
+            if leg == 'BASE' and plan:
+                extra = trade._base_extra_plans(legs,now)
+                if extra:
+                    plan = anchor = extra['BASE']
+                    ordinary_gap = trade._dual_first_admission_gap(extra,ordinary_count)
             current = next((r for r in trade.tracked.values()
                             if r['symbol']==symbol and r['strategy_leg']==leg),None)
             position = next((r for r in trade.positions.values()
@@ -78,6 +86,8 @@ def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
             blocked = feature.get('blocked',{}).get(leg,[])
             if current:
                 kind = '已补挂单（独立3张名额，不占普通8笔）' if current.get('signal_follow') else '已挂单（普通）'
+                if current.get('base_extra'):
+                    kind = '额外BASE普通挂单（独立2腿额度，豁免普通3倍敞口）'
                 if current.get('rotation_retiring'):
                     kind = '换单旧组（独立待撤，不占普通8组）'
                 reason = kind+('，等待撤单确认' if current.get('cancel_requested') else '')
@@ -87,7 +97,7 @@ def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
                 if current.get('fate_unknown'):
                     reason = (kind+'，' if current.get('rotation_retiring') else '')+'委托结果未知，按原CID核对中'
             elif position:
-                reason = '已持有该腿'
+                reason = '已持有该腿'+('（额外BASE）' if position.get('base_extra') else '')
             elif status == 'signal_reader_stale':
                 reason = 'Signal读取线程暂时滞后：暂停新单；原有效期内保留已有委托'
             elif status == 'signal_source_changing':

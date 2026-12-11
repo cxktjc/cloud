@@ -22,6 +22,7 @@ from ..local_poll import CachedJsonFile
 from .dual_book import DualBook, MAX_PENDING_GROUPS, MAX_FOLLOW_ORDERS, MAX_ROTATION_RETIRING_GROUPS
 from .dual_follow import DualFollowMixin
 from .dual_expiry import DualExpiryCancelMixin
+from .base_extra import BaseExtraTradeMixin, BASE_EXTRA_CAP
 from .dual_fill_evidence import DualFillEvidenceMixin
 from .dual_rotation import DualRotationMixin, POLICY as DUAL_GAP_POLICY, MIN_ROTATION_GROUPS
 from .dual_unsent_retry import DualUnsentRetryMixin, LOCAL_RETRY_REASONS, PLAN_FIELDS
@@ -41,7 +42,7 @@ LOG = logging.getLogger('v9711.dual.trade')
 TERMINAL = {'FILLED', 'CANCELED', 'CANCELLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED'}
 
 
-class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
+class DualTrade(BaseExtraTradeMixin, DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
     def __init__(self, **kwargs):
         self._init_unsent_retries()
         self._dual_active = False
@@ -90,7 +91,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261211-dual-bar-expiry-batch-cancel-v46'
+        self._runtime_source['build'] = '20261211-dual-two-extra-ordinary-base-v47'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -100,7 +101,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
     def _activate_dual(self):
         self.dual_book = DualBook(self.ledger)
         self._dual_active = True
-        self._dual_capacity_last_slots = self.dual_book.reserved_slots()
+        self._dual_capacity_last_slots = self.dual_book.ordinary_slots()
         self.ledger.state.setdefault('dual_entry_outcomes', {})
         self.ledger.state.setdefault('dual_close_history', {})
         self.ledger.state.setdefault('dual_retired_closes', {})
@@ -171,6 +172,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
         elif previously_retained and not self._dual_retention_only:
             LOG.info('dual Signal reader retention ended status=%s',status)
         self._io_signal = payload, status
+        self._refresh_base_extra_signal(payload, status, now)
         follow_status = 'valid' if self._dual_retention_only else status
         publication = self._dual_follow_publication
         revision = self._desired_reader.revision
@@ -264,7 +266,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
         self._restore_unsent_retries(payload, status)
         self.market.entry_opportunities.publish(self._dual_templates,
             payload.get('signal_session_id', ''), status == 'valid' and bool(payload.get('signal_ready')),
-            self.ledger.state['dual_entry_outcomes'])
+            self.ledger.state['dual_entry_outcomes'], base_extra=self.dual_book.base_extra_ready(now=now))
         return payload, status
 
     def _dual_prices(self):
@@ -299,14 +301,21 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
         rows = self.tracked
         prices = self._dual_prices()
         equity = self.dual_book.equity(prices)
-        gross = self.dual_book.exposure(prices)
+        gross = self.dual_book.exposure(prices, ordinary_only=True)
         self._dual_fill_price_ready = not self._pending_fill_prices()
-        capacity_ok = (equity > 0
+        valuation_ok = (equity > 0
             and all(row['symbol'] in prices for row in self.positions.values())
-            and gross <= GROSS_CAP*equity+1e-10 and self._dual_fill_price_ready)
+            and self._dual_fill_price_ready)
+        capacity_ok = valuation_ok and gross <= GROSS_CAP*equity+1e-10
+        extra_keys = self.dual_book.base_extra_keys()
+        ordinary_slots = self.dual_book.ordinary_slots()
+        extra_ok = (valuation_ok and self.dual_book.base_extra_ready()
+                    and len(extra_keys) <= BASE_EXTRA_CAP
+                    and ordinary_slots+len(extra_keys) <= MAX_LEGS+BASE_EXTRA_CAP)
         allowed = {cid for cid, row in rows.items()
                             if not row.get('cancel_requested') and
-                            gross+self.dual_book.remaining_entry_notional(row,prices) <= GROSS_CAP*equity+1e-10 and
+                            (extra_ok if row.get('base_extra') else
+                             gross+self.dual_book.remaining_entry_notional(row,prices) <= GROSS_CAP*equity+1e-10) and
                             (self._follow_plan_retained(row) if row.get('signal_follow') else self._plan_retained(row))}
         for row in rows.values():
             members = row.get('pair_members') or []
@@ -326,11 +335,14 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
                     and self._dual_fill_price_ready,
             signal_status=status, expires=float(payload.get('expires_at_epoch') or 0),
             capacity_ok=capacity_ok,
-            reserved_legs=self.dual_book.reserved_slots(), allowed=allowed,
+            reserved_legs=ordinary_slots, allowed=allowed,
+            base_extra_ok=extra_ok, base_extra_signal=dict(getattr(self.dual_book, 'base_extra_signal', {})),
+            base_extra_keys=frozenset(extra_keys), base_extra_cap=BASE_EXTRA_CAP,
             pending_group_count=len(self.dual_book.pending_groups()),
             follow_order_count=self.dual_book.follow_count(),
             dual_entries={cid: dict(symbol=r['symbol'], bar_ms=r['order_bar_open_ms'],
                 qty=r['prepared_qty_text'], price=r['prepared_price_text'],
+                base_extra=bool(r.get('base_extra')), strategy_leg=r['strategy_leg'],
                 signal_follow=bool(r.get('signal_follow')), exit_due_epoch=r['exit_due_epoch']) for cid, r in rows.items()},
             admitted_entry_quotes={cid: dict(symbol=r['symbol'], signal_follow=bool(r.get('signal_follow')),
                 signal_limit_price=r['limit_price'], **{k: r[k] for k in QUOTE_FIELDS if k in r}) for cid, r in rows.items()},
@@ -352,7 +364,8 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
         owners.update({r['plan_key']: 'settled' for r in self.positions.values() if r.get('plan_key')})
         # Slot locks and cancellation/retirement transitions can change global
         # eligibility without changing a plan's pending/settled classification.
-        state = (self.dual_book.reserved_slots(), tuple(
+        state = (self.dual_book.ordinary_slots(), len(self.dual_book.base_extra_keys()),
+                 self.dual_book.base_extra_ready(), tuple(
             (cid, bool(r.get('cancel_requested')), bool(r.get('rotation_retiring')))
             for cid, r in rows.items()))
         self.market.entry_opportunities.sync_owners(owners, state=state)
@@ -687,22 +700,33 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
     def _enforce_position_cap(self, *, prices=None):
         # Pending orders have no actual exposure. Never revalue all resting
         # groups on every market event just to check the four filled legs.
-        slots = self.dual_book.reserved_slots()
-        if not self.positions and slots < MAX_LEGS:
+        slots = self.dual_book.ordinary_slots()
+        extra_rows = [cid for cid, row in self.tracked.items() if row.get('base_extra')]
+        if not self.positions and slots < MAX_LEGS and not extra_rows:
             return
         if prices is None:
             symbols = {p['symbol'] for p in self.positions.values()}
             prices = self.market.risk_prices(symbols) if symbols else {}
         equity = self.dual_book.equity(prices)
-        gross_full = (equity > 0 and self.dual_book.exposure(prices) >= GROSS_CAP*equity-1e-10)
-        if slots < MAX_LEGS and not gross_full:
+        gross_full = (equity > 0 and self.dual_book.exposure(prices, ordinary_only=True) >= GROSS_CAP*equity-1e-10)
+        extra_closed = not self.dual_book.base_extra_ready()
+        if slots < MAX_LEGS and not gross_full and not (extra_rows and extra_closed):
             return
         self._publish_entry_gate()
         # Actual fills/exit locks, rather than unfilled reservations, stop
         # entry work. Reconcile every racing fill normally; never discard it
         # or initiate an unsolicited liquidation.
         for cid in list(self.tracked):
-            self._cancel_entry(cid, 'actual_gross_cap_reached' if gross_full else 'position_cap_reached')
+            row = self.tracked.get(cid)
+            if row is None:
+                continue  # A synchronous exact callback may have removed it.
+            if row.get('base_extra'):
+                if time.time()*1000 >= row['order_bar_open_ms']+cfg.BAR_MS:
+                    self._cancel_entry(cid, 'order_bar_expired')
+                elif extra_closed and not self._dual_retention_only:
+                    self._cancel_entry(cid, 'base_extra_signal_full_or_unavailable')
+            elif slots >= MAX_LEGS or gross_full:
+                self._cancel_entry(cid, 'actual_gross_cap_reached' if gross_full else 'position_cap_reached')
 
     def _close_result(self, key, result):
         pos = self.positions.get(key)
@@ -775,7 +799,8 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
             if pos['quantity'] <= 1e-10:
                 if pos.get('exit_reason') not in ('base_next_bar', 'new_max_6_bars'):
                     until = (int(time.time()*1000)//cfg.BAR_MS+1)*cfg.BAR_MS/1000
-                    self.ledger.state.setdefault('dual_slot_locks', {})[key] = until
+                    lock_section = 'dual_base_extra_locks' if pos.get('base_extra') else 'dual_slot_locks'
+                    self.ledger.state.setdefault(lock_section, {})[key] = until
                     self.ledger.state.setdefault('dual_entry_block_until', {})[symbol] = until
                 self.positions.pop(key)
                 intent = self.ledger.intents.get('c:'+key) or {}
@@ -999,7 +1024,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
             if stamp and now - stamp > 3 * cfg.BAR_MS / 1000:
                 external.pop(key, None)
                 changed = True
-        for name in ('reopen_until_epoch', 'dual_entry_block_until', 'forced_close_blocks', 'dual_slot_locks'):
+        for name in ('reopen_until_epoch', 'dual_entry_block_until', 'forced_close_blocks', 'dual_slot_locks', 'dual_base_extra_locks'):
             mapping = state.get(name) or {}
             for key, value in list(mapping.items()):
                 due = value.get('until_epoch') if isinstance(value, dict) else value
@@ -1096,7 +1121,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
                 if known and result:
                     self._close_result(key, result)
 
-    def _admit_symbol(self, symbol, tick, now, *, opportunity=None):
+    def _admit_symbol(self, symbol, tick, now, *, opportunity=None, base_extra=False):
         payload, status = self._io_signal
         if status != 'valid' or not payload.get('signal_ready') or not self._dual_templates.get(symbol):
             return False
@@ -1118,13 +1143,19 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
         # The three feeds can revisit the same incumbent hundreds of times.
         # Reuse only its exact identity; a removed/replaced row immediately
         # falls through. Price and expiry decisions are not cached.
+        extra_plans = self._base_extra_plans(self._dual_templates[symbol], now, force=base_extra)
+        if base_extra and extra_plans is None:
+            return False
+        if extra_plans is not None:
+            base_extra = True
         owned = self._dual_owned_admission.get(symbol)
         if owned is not None and owned[0] is self._dual_templates.get(symbol):
             row = owned[1]
             cid = row['client_order_id']
-            if row.get('plan_key') == owned[2] and (self.tracked.get(cid) is row or self.positions.get(cid) is row):
+            if ((not base_extra or row.get('strategy_leg') == 'BASE')
+                    and row.get('plan_key') == owned[2] and (self.tracked.get(cid) is row or self.positions.get(cid) is row)):
                 return False
-        plans = self._rotation_plans(symbol,now)
+        plans = extra_plans if base_extra else self._rotation_plans(symbol,now)
         if not plans:
             self._record_dual_admission_failure(symbol, 'entry_bar_expired_before_admission')
             return False
@@ -1191,13 +1222,14 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
                 return False
         # Compare relative distance at every occupancy level. If no replacement
         # qualifies, an available slot uses the leg-specific ordinary gate.
-        if self.ledger.state.get('dual_pending_rotation'):
+        if not base_extra and self.ledger.state.get('dual_pending_rotation'):
             self._advance_dual_rotation(now)
-        active_groups = (None if self.ledger.state.get('dual_pending_rotation') else self.dual_book.pending_groups())
+        active_groups = (None if not base_extra and self.ledger.state.get('dual_pending_rotation')
+                         else self.dual_book.pending_groups())
         vacancy = active_groups is not None and len(active_groups) < MAX_PENDING_GROUPS
         rotation_backlog = bool(active_groups is not None and
             len(self.dual_book.rotation_backlog_groups()) >= MAX_ROTATION_RETIRING_GROUPS)
-        if (not vacancy and active_groups is not None
+        if (not base_extra and not vacancy and active_groups is not None
                 and not self.ledger.state.get('dual_pending_rotation')
                 and rotation_backlog):
             self._dual_admission_ceiling(symbol,plans,quote,{},now,active_groups=active_groups)
@@ -1206,7 +1238,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
         position_symbols = {row['symbol'] for row in self.positions.values()}
         prices = ((self._dual_live_prices(position_symbols) if opportunity is not None else
                    self.market.risk_prices(position_symbols)) if position_symbols else {})
-        if active_groups and not rotation_backlog:
+        if not base_extra and active_groups and not rotation_backlog:
             incumbent_symbols = {key[0] for key in active_groups}
             if opportunity is None:
                 prices.update(self.market.entry_prices(incumbent_symbols))
@@ -1216,10 +1248,19 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
         if any(row['symbol'] not in prices for row in self.positions.values()):
             self._record_dual_admission_failure(symbol,'dual_position_valuation_unavailable',quote)
             return False  # No new risk while an existing leg cannot be valued.
-        ceiling = self._dual_admission_ceiling(symbol,plans,live_quote,prices,now,active_groups=active_groups)
+        if (not base_extra and self._base_extra_plans(plans,now,force=True) is not None
+                and self.dual_book.exposure(prices,ordinary_only=True) >= GROSS_CAP*self.dual_book.equity(prices)):
+            return self._admit_symbol(symbol,tick,now,opportunity=opportunity,base_extra=True)
+        if base_extra:
+            ceiling = self._dual_first_admission_gap(plans, len(active_groups))
+            if not vacancy or price > anchor['limit_price']*(1+ceiling+1e-12):
+                self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
+                return False
+        else:
+            ceiling = self._dual_admission_ceiling(symbol,plans,live_quote,prices,now,active_groups=active_groups)
         if opportunity is not None:
             pending = self.ledger.state.get('dual_pending_rotation')
-            rotating = bool(pending and pending['challenger'] == symbol and pending['order_bar_open_ms'] == plan_bar)
+            rotating = bool(not base_extra and pending and pending['challenger'] == symbol and pending['order_bar_open_ms'] == plan_bar)
             if rotating:
                 # Historical near/touch evidence never authorizes a distance
                 # replacement or overwrites current risk valuation.
@@ -1235,7 +1276,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
         # distance rotation may start with only four of eight groups in use.
         # Persist this exact-CID permission before consuming the reservation.
         rotation = self.ledger.state.get('dual_pending_rotation')
-        authorized_rotation = bool(rotation and rotation['challenger'] == symbol
+        authorized_rotation = bool(not base_extra and rotation and rotation['challenger'] == symbol
             and rotation['order_bar_open_ms'] == plan_bar)
         admission_mode = 'distance_rotation' if authorized_rotation else 'ordinary_vacancy'
         pair_checks = None
@@ -1247,6 +1288,10 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
             blockers = [check for check in pair_checks
                         if not check['ok'] and check['reason'] != 'filled_plus_entry_gross_cap']
             if blockers or not any(check['ok'] for check in pair_checks):
+                if (self._base_extra_plans(plans, now, force=True) is not None
+                        and all(c.get('reason') in ('filled_plus_entry_gross_cap', 'position_slots_full',
+                            'position_weight_zero') for c in pair_checks if not c['ok'])):
+                    return self._admit_symbol(symbol,tick,now,opportunity=opportunity,base_extra=True)
                 self.dual_book.last_entry_check = dict((blockers or pair_checks)[0],
                     paired_blocking_leg=candidates[(blockers or pair_checks).index((blockers or pair_checks)[0])]['strategy_leg'])
                 for candidate in candidates:
@@ -1281,6 +1326,10 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
                     if any(r.get('plan_key') == candidate['plan_key']
                            for r in (*self.tracked.values(),*self.positions.values())):
                         continue
+                    if (not base_extra and self.dual_book.last_entry_check.get('reason') in
+                            ('filled_plus_entry_gross_cap', 'position_slots_full', 'position_weight_zero')
+                            and self._base_extra_plans(plans, now, force=True) is not None):
+                        return self._admit_symbol(symbol,tick,now,opportunity=opportunity,base_extra=True)
                     self._record_dual_reservation_failure(candidate, prices)
                     continue
                 # Paired BASE follows NEW's envelope; standalone BASE uses its
@@ -1328,7 +1377,15 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
                 self.session_entries.timings.mark(row['client_order_id'], 'registered')
                 entries.append(row)
                 self.ledger.save()
-            self._consume_dual_rotation(symbol,entries)
+            if not base_extra:
+                self._consume_dual_rotation(symbol,entries)
+            elif entries and rotation and rotation['challenger'] == symbol:
+                # This CID is BASE-only, not the saved NEW+BASE replacement.
+                # Do not leave a dead challenger retrying until bar expiry or
+                # attach rotation permission to an unrelated extra credit.
+                self.ledger.state['dual_pending_rotation'] = None
+                self._rotation_note('extra_base_registered',challenger=symbol)
+                self.ledger.save()
             if entries:
                 self._discard_unsent_retry(symbol)
                 # Failed single-leg reservation may just have queued this
@@ -1389,7 +1446,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
 
     def _retry_dual_capacity_waiters(self, now):
         """Retry capacity-blocked current-bar candidates only after a real slot release."""
-        slots = self.dual_book.reserved_slots()
+        slots = self.dual_book.ordinary_slots()
         previous = self._dual_capacity_last_slots
         self._dual_capacity_last_slots = slots
         if slots < previous:
@@ -1434,7 +1491,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
                 self._dual_capacity_available = max(0, self._dual_capacity_available-len(admitted_plans))
             # Rejections do not consume a released slot. Work in small batches
             # so a large full-capacity queue cannot stall the market owner.
-            if self._dual_capacity_available <= 0 or self.dual_book.reserved_slots() >= MAX_LEGS:
+            if self._dual_capacity_available <= 0 or self.dual_book.ordinary_slots() >= MAX_LEGS:
                 self._dual_capacity_retry_queue.clear()
                 break
 
@@ -1515,7 +1572,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
         self._dual_admission_blocked_this_turn = True
         reason = str(self.dual_book.last_entry_check.get('reason') or 'unknown')
         if reason == 'position_slots_full':
-            slots = self.dual_book.reserved_slots()
+            slots = self.dual_book.ordinary_slots()
             if slots > self._dual_capacity_last_slots:
                 self._dual_capacity_available = max(0, self._dual_capacity_available-(slots-self._dual_capacity_last_slots))
             self._dual_capacity_last_slots = slots
@@ -1646,7 +1703,9 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
         if cooldown > 0:
             mailbox.pause(now+cooldown)
             return 0
-        if self.dual_book.reserved_slots() >= MAX_LEGS:
+        if (self.dual_book.ordinary_slots() >= MAX_LEGS
+                and not (self.dual_book.base_extra_ready(now=now)
+                         and len(self.dual_book.base_extra_keys()) < BASE_EXTRA_CAP)):
             # Keep claims, but do not re-evaluate every candidate while the
             # account-wide filled-leg cap alone already forbids new entries.
             mailbox.pause(float('inf'))  # Exact slot/owner changes wake it.
@@ -1813,7 +1872,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
                 signal_portfolio=payload.get('portfolio') or {},target_positions=payload.get('target_positions') or [],
                 price_map=prices,realized_balance=self.ledger.state['realized_balance'],
                 equity0=self._book_initial_equity(),signal_desired_count=len(templates),priced_desired_count=priced,
-                near_place_count=near,max_pending_orders=MAX_PENDING_GROUPS,max_positions=MAX_LEGS,leg_aware=True)
+                near_place_count=near,max_pending_orders=MAX_PENDING_GROUPS,max_positions=MAX_LEGS+BASE_EXTRA_CAP,leg_aware=True)
             ordinary = [r for r in self.tracked.values() if not r.get('signal_follow')]
             cancel_groups = {g for g in groups if all(r.get('cancel_requested') for r in ordinary
                 if (r['symbol'],r['order_bar_open_ms']) == g)}
@@ -1832,6 +1891,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
                 signal_follow_cancel_order_count=sum(bool(r.get('signal_follow') and r.get('cancel_requested'))
                                                     for r in self.tracked.values()),
                 pending_cap_unit='symbol_entry_bar',total_entry_order_leg_count=len(self.tracked))
+            extra_feedback = self._base_extra_feedback(position_prices)
             self._maintenance_checkpoint('feedback_comparison')
             diagnostics = dict(desired_status=status,signal_ready=status=='valid' and bool(payload.get('signal_ready')),
                 plan_ready=status=='valid' and bool(payload.get('signal_ready')),published=len(templates),
@@ -1876,7 +1936,8 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, 
                 pending_fill_evidence=pending_fill_prices,
                 dual_rotation=self._dual_rotation_feedback(),
                 close_history=self.ledger.state['dual_close_history'],
-                reserved_legs=self.dual_book.reserved_slots(), max_position_legs=MAX_LEGS,
+                reserved_legs=self.dual_book.reserved_slots(), max_position_legs=MAX_LEGS+BASE_EXTRA_CAP,
+                base_extra=extra_feedback,
                 pending_group_count=len(self.dual_book.pending_groups()),max_pending_groups=MAX_PENDING_GROUPS,
                 physical_pending_group_count=len(self.dual_book.physical_pending_groups()),
                 rotation_retiring_group_count=len(self.dual_book.rotation_retiring_groups()),

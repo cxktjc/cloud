@@ -319,15 +319,15 @@ class TradeTerminalView:
             f'区别部分收益: signal-only浮动={parts["signal_only_unrealized_pnl"]:+.6f}  '
             f'trade-only浮动={parts["trade_only_unrealized_pnl"]:+.6f}  '
             f'匹配仓浮动差={parts["matched_unrealized_difference_signal_minus_trade"]:+.6f}',
-            (f'4仓/8笔普通挂单/3笔补挂/{f.get("gross_cap", 3):g}x限制: signal目标={capacity["signal_target_count"]} '
-             f'trade持仓腿={capacity["actual_position_count"]}/4 '
+            (f'4普通仓+2额外BASE/8笔普通挂单/3笔补挂/普通{f.get("gross_cap", 3):g}x限制: signal目标={capacity["signal_target_count"]} '
+             f'trade持仓腿={capacity["actual_position_count"]}/{f.get("max_position_legs", 4)} '
              f'普通挂单={capacity.get("pending_group_count", 0)}/8 '
              f'（物理{capacity.get("physical_pending_group_count", capacity.get("pending_group_count", 0))}组，'
              f'换单待撤{capacity.get("rotation_retiring_group_count", 0)}组，'
              f'委托{capacity.get("pending_order_leg_count", 0)}张，待撤{capacity.get("pending_cancel_leg_count", 0)}张） '
              f'补挂单={capacity.get("signal_follow_order_count", 0)}/3 '
              f'（含待撤{capacity.get("signal_follow_cancel_order_count", 0)}张） '
-             f'持仓及退出锁={f.get("reserved_legs", 0)}/4 '
+             f'持仓及退出锁={f.get("reserved_legs", 0)}/{f.get("max_position_legs", 4)} '
              f'实际持仓敞口={f.get("gross_exposure", f.get("gross_reserved", 0)):.6f} 候选={capacity["signal_desired_count"]} '
              f'有价={capacity["priced_desired_count"]} 近阈值={capacity["near_place_count"]}' if dual else
              f'8有效挂单/3仓限制: signal目标={capacity["signal_target_count"]} '
@@ -834,6 +834,13 @@ class TradeTerminalView:
                 lines.insert(-1, f'交易连接启动预热: 就绪={warmup.get("ready", 0)} '
                              f'进行中={warmup.get("pending", 0)} 失败={warmup.get("failed", 0)}')
         pacing = io.get('entry_cancel_pacing') or {}
+        if dual and f.get('base_extra'):
+            extra = f['base_extra']
+            lines.insert(-1, f'额外BASE普通通道：额度={extra["used"]}/{extra["cap"]} '
+                         f'持仓={extra["positions"]} 挂单/待撤/未知={extra["pending"]} '
+                         f'Signal有效持仓={extra["signal_positions"]}/4 开放={extra["signal_ready"]}；'
+                         '按原第2腿金额，不等Signal成交，不带NEW；额外敞口豁免普通3倍检查。'
+                         f' 普通敞口={extra["ordinary_exposure"]:.6f}U 实际总敞口={extra["total_exposure"]:.6f}U')
         if dual:
             lines.insert(-1, '入场撤单：当前dual按精确CID异步发送；接单确认后最短保留15s，'
                          '普通/补挂撤单按绝对相对价差近→远，前笔返回后间隔1.5s；'

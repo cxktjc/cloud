@@ -49,6 +49,7 @@ class EntrySendGateRejection(ConfirmedSubmitRejection):
         'entry_sizing_changed_at_send',
         'entry_broker_rate_limit_cooldown', 'entry_broker_reconnect_cooldown',
         'entry_io_queue_full',
+        'base_extra_gate_changed',
     })
 
     def __init__(self, reason, detail='', *, cancel_reason=None):

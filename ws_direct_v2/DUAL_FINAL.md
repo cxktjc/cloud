@@ -1,6 +1,24 @@
 # dual_final 迁移说明
 
-Current build: dual v46, `20261211-dual-bar-expiry-batch-cancel-v46`.
+Current build: dual v47, `20261211-dual-two-extra-ordinary-base-v47`.
+Trade-only exception: a valid Signal with fewer than four unexpired target legs
+allows two additional ordinary BASE credits when normal position/funding capacity
+blocks admission. Do not wait for a Signal fill or use the confirmed-follow path.
+NEW cannot use these credits. Pending/in-flight/unknown/cancelling/filled identities
+share two credits, including partials once; release only on exact terminal evidence
+and preserve original same-bar exit locks. Extra orders remain in the ordinary
+eight-group book and only fill a real vacancy, without borrowing rotation credits.
+Funding uses the original second BASE tier: 30% of current Trade equity while the
+youngest ordinary leg is under four bars old, otherwise 50%; same-symbol NEW's
+paired BASE remains 50%. Minimum5U/exchange filters still apply.
+Extra filled notional is exempt from the ordinary three-times-equity cap and does
+not consume the four ordinary filled-leg slots. All real exposure, fees, PnL and
+equity remain counted and shown. Normal legs retain their four-leg/3x rules.
+Signal becoming full revokes new extra sends and schedules unfilled cancellations
+under existing resting/deadline rules; filled BASE keeps its original next-bar exit.
+No Signal-model capacity or exchange leverage settings are changed.
+
+Inherited v46 cancellation rule:
 Ordinary original-bar expiry now uses exact same-symbol REST `DELETE /fapi/v1/batchOrders`,
 at most ten CIDs per request and one expiry batch in flight. Different symbols send
 serially without the ordinary 1.5-second quiet period. No cancel-all endpoint is used.

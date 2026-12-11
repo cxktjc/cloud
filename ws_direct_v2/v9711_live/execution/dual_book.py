@@ -7,6 +7,7 @@ import time
 
 from .. import config as cfg
 from ..dual_model import MAX_LEGS, GROSS_CAP, entry_weight
+from .base_extra import BaseExtraBookMixin, BASE_EXTRA_CAP
 
 MAX_PENDING_GROUPS = 8
 MAX_ROTATION_RETIRING_GROUPS = 8
@@ -20,7 +21,7 @@ def pending_group_key(row):
     return row['symbol'], row.get('client_order_id')
 
 
-class DualBook:
+class DualBook(BaseExtraBookMixin):
     def __init__(self, ledger):
         self.ledger = ledger
         state = ledger.state
@@ -70,9 +71,11 @@ class DualBook:
             rows.setdefault(key, dict(row))
         return rows
 
-    def exposure(self, prices):
+    def exposure(self, prices, *, ordinary_only=False):
         gross = []
         for row in self.positions.values():
+            if ordinary_only and row.get('base_extra'):
+                continue
             price = float(prices.get(row['symbol']) or row.get('entry_price') or row.get('limit_price') or 0.)
             # A partial entry's actual position counts once; its unfilled
             # remainder, cancellation and unknown-order records count zero.
@@ -88,11 +91,14 @@ class DualBook:
         return remaining*mark
 
     def reserved_slots(self):
-        locks = self.ledger.state.setdefault('dual_slot_locks', {})
-        for key, due in list(locks.items()):
-            if due <= time.time():
-                locks.pop(key)
-        return len(self.positions)+len(locks)
+        count = len(self.positions)
+        for section in ('dual_slot_locks', 'dual_base_extra_locks'):
+            locks = self.ledger.state.setdefault(section, {})
+            for key, due in list(locks.items()):
+                if due <= time.time():
+                    locks.pop(key)
+            count += len(locks)
+        return count
 
     def pending_groups(self):
         # An explicitly rotated-out group releases admission capacity while
@@ -131,8 +137,16 @@ class DualBook:
             return dict(ok=False,reason='reopen_cooldown')
         occupied = self.occupied()
         # Do not prune locks from this read-only check.
-        slots = len(self.positions)+sum(due > time.time() for due in state.get('dual_slot_locks', {}).values())
-        if slots >= MAX_LEGS:
+        slots = self.ordinary_slots()
+        extra = bool(candidate.get('base_extra'))
+        if extra and (leg != 'BASE' or paired or candidate.get('signal_follow')):
+            return dict(ok=False,reason='base_extra_base_only')
+        if extra and not self.base_extra_ready(bar_ms):
+            return dict(ok=False,reason='base_extra_signal_full_or_unavailable')
+        credits = len(self.base_extra_keys()) if extra else 0
+        if extra and (credits >= BASE_EXTRA_CAP or slots+credits >= MAX_LEGS+BASE_EXTRA_CAP):
+            return dict(ok=False,reason='base_extra_credits_full')
+        if not extra and slots >= MAX_LEGS:
             return dict(ok=False,reason='position_slots_full')
         if paired and slots + 2 > MAX_LEGS:
             return dict(ok=False,reason='position_slots_full',required_slots=2,available_slots=MAX_LEGS-slots)
@@ -162,7 +176,9 @@ class DualBook:
         if any(r['strategy_leg'] == leg for r in held):
             return dict(ok=False,reason='same_leg_already_occupied')
         weight = (.5 if leg == 'BASE' and (paired or any(r['strategy_leg'] == 'NEW' for r in held))
-                  else entry_weight(self.positions.values(), symbol=symbol, leg=leg, bar_ms=bar_ms))
+                  else self.base_extra_weight(bar_ms) if extra else entry_weight(
+                      (p for p in self.positions.values() if not p.get('base_extra')),
+                      symbol=symbol, leg=leg, bar_ms=bar_ms))
         equity = self.equity(prices)
         if not weight:
             return dict(ok=False,reason='position_weight_zero')
@@ -176,9 +192,9 @@ class DualBook:
         quantity, wire_price = float(prepared['qty']), float(prepared['price'])
         mark = max(wire_price, float(prices.get(symbol) or wire_price))
         reserve = quantity*mark
-        if self.exposure(prices)+reserve > GROSS_CAP*equity+1e-10:
+        if not extra and self.exposure(prices, ordinary_only=True)+reserve > GROSS_CAP*equity+1e-10:
             return dict(ok=False,reason='filled_plus_entry_gross_cap',requested=reserve,gross_cap_multiple=GROSS_CAP,
-                        available=max(0.,GROSS_CAP*equity-self.exposure(prices)),
+                        available=max(0.,GROSS_CAP*equity-self.exposure(prices, ordinary_only=True)),
                         requested_notional=equity*weight,quantity=quantity,wire_price=wire_price,
                         prepared=prepared,reserve=reserve,equity=equity,weight=weight)
         return dict(ok=True,prepared=prepared,quantity=quantity,wire_price=wire_price,
@@ -195,7 +211,7 @@ class DualBook:
                 return None
         now = time.time()
         occupied = self.occupied()
-        equity, gross = self.equity(prices), self.exposure(prices)
+        equity, gross = self.equity(prices), self.exposure(prices, ordinary_only=True)
         locks = {str(k):v for k,v in self.ledger.state.get('dual_slot_locks',{}).items() if v > now}
         rows = []
         for key,row in occupied.items():
@@ -203,6 +219,7 @@ class DualBook:
                 entry_bar_open_ms=row['entry_bar_open_ms'],client_order_id=key,
                 pending=key in self.orders,position=key in self.positions,
                 signal_follow=bool(row.get('signal_follow')),
+                base_extra=bool(row.get('base_extra')),
                 cancel_requested=bool(row.get('cancel_requested')),exit_reason=row.get('exit_reason'),
                 entry_ack_observed=bool(row.get('entry_ack_observed')),
                 fate_unknown=bool(row.get('fate_unknown')),
@@ -216,7 +233,9 @@ class DualBook:
             order_bar_open_ms=candidate['order_bar_open_ms'],plan_key=candidate['plan_key'],
             limit_price=candidate['limit_price'],reason=check['reason'],
             check_detail={k:v for k,v in check.items() if k not in ('ok','prepared')},
-            reserved_slots=len(self.positions)+len(locks),slot_cap=MAX_LEGS,
+            reserved_slots=(len(self.base_extra_keys()) if candidate.get('base_extra') else self.ordinary_slots()),
+            slot_cap=BASE_EXTRA_CAP if candidate.get('base_extra') else MAX_LEGS,
+            base_extra=bool(candidate.get('base_extra')),total_actual_exposure=number(self.exposure(prices)),
             position_legs=len(self.positions),pending_groups=len(self.pending_groups()),
             pending_group_cap=MAX_PENDING_GROUPS,
             pending_order_legs=sum(not r.get('signal_follow') for r in self.orders.values()),
