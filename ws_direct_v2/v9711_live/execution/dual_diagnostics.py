@@ -53,6 +53,7 @@ def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
     summary = Counter(code for f in features.values() for reasons in f.get('blocked',{}).values()
                       for code in reasons)
     rows = []
+    ordinary_count = len(trade.dual_book.pending_groups())
     valuation_missing = any(r['symbol'] not in prices for r in trade.positions.values())
     for symbol in sorted(symbols,key=rank)[:limit]:
         feature, legs = features.get(symbol,{}), groups.get(symbol,{})
@@ -60,6 +61,7 @@ def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
         quote = trade.market.admission_quote(symbol,event=remembered)
         price = quote.get('selected')
         anchor = legs.get('NEW') or legs.get('BASE')
+        ordinary_gap = trade._dual_first_admission_gap(legs, ordinary_count) if anchor else cfg.SIGNAL_DISCOVERY_GAP
         output = dict(symbol=symbol, qv20=feature.get('qv20'), legs={})
         if quote.get('selected') is None:
             output['quote_ages'] = trade.market.quote_diagnostics(symbol)
@@ -100,8 +102,10 @@ def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
                 reason = '入场bar已过期或尚未开始'
             elif price is None:
                 reason = 'tick/bid0均无有效准入报价：'+str(quote.get('missing_reason') or 'unknown')
-            elif anchor and (price/anchor['limit_price']-1) > cfg.SIGNAL_DISCOVERY_GAP+1e-12:
-                reason = f'{anchor["strategy_leg"]}锚点距离={price/anchor["limit_price"]-1:+.4%} > {cfg.SIGNAL_DISCOVERY_GAP:.2%}'
+            elif anchor and (price/anchor['limit_price']-1) > ordinary_gap+1e-12:
+                reason = f'{anchor["strategy_leg"]}锚点距离={price/anchor["limit_price"]-1:+.4%} > 普通首次{ordinary_gap:.2%}'
+                if ordinary_count >= 4 and price/anchor['limit_price']-1 <= cfg.CANCEL_GAP+1e-12:
+                    reason += '；仅在相对换单条件通过时可替换，见换组比较'
             else:
                 past = trade.ledger.state.get('dual_entry_outcomes',{}).get(plan['plan_key'])
                 if past and (not past.get('retry') or now < past.get('retry_after',0)):
@@ -242,6 +246,8 @@ def rotation_lines(data):
     last = data.get('last') or {}
     labels = dict(incumbent_quote_unavailable='旧组缺有效报价，暂不能比较',
         no_rotatable_incumbent='没有可安全替换的旧组（仅排除各自受阻组）',
+        rotation_slot_unavailable='换单恢复后仍无普通名额，禁止超额登记',
+        above_admission_range='报价不在当前普通空位或相对换单准入范围',
         insufficient_improvement='距离改善未达换组门槛',await_exact_group_terminal='等待旧组全部精确终态',
         challenger_rebounded='新候选反弹，当前距离不再满足原换组门槛',
         challenger_not_executable='新候选数量、仓位或风控检查未通过',

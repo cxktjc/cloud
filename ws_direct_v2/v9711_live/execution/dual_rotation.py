@@ -119,7 +119,22 @@ class DualRotationMixin:
         gap = quote['selected']/anchor['limit_price']-1
         ordinary_gap = self._dual_first_admission_gap(plans, len(active_groups))
         pending = self._advance_dual_rotation(now)
+        if pending and any((row := self.tracked.get(v['client_order_id'])) is not None
+                           and (not row.get('rotation_retiring') or not row.get('cancel_requested'))
+                           for v in pending['victims']):
+            # WS/mailbox admission can precede the maintenance recovery turn.
+            # Retire the exact reserved victim BEFORE registering replacement
+            # CIDs; a partly marked pair still owns its ordinary slot.
+            self._resume_dual_rotation_cancels(pending, now)
+            pending = self._advance_dual_rotation(now)  # A cancel reply may reveal a fill.
+            if pending is None:
+                return None  # Revalue new risk on a new owner turn, not the pre-cancel prices.
+            active_groups = self.dual_book.pending_groups()
         if pending:
+            if len(active_groups) >= MAX_PENDING_GROUPS and pending_group_key(anchor) not in active_groups:
+                self._rotation_note('rotation_slot_unavailable', challenger=symbol,
+                    challenger_gap=gap, original_group_count=len(active_groups))
+                return None
             ceiling = min(POLICY.cancel_gap,pending['victim_gap']-pending['minimum_improvement'])
             if symbol != pending['challenger']:
                 if (anchor['order_bar_open_ms'] == pending['order_bar_open_ms']
@@ -158,8 +173,11 @@ class DualRotationMixin:
             return ordinary_gap if len(active_groups) < MAX_PENDING_GROUPS and at_most(gap,ordinary_gap) else None
         policy = POLICY
         if not at_most(gap,policy.cancel_gap):
-            return (ordinary_gap if len(active_groups) < MAX_PENDING_GROUPS
-                    and at_most(gap,ordinary_gap) else None)
+            if len(active_groups) < MAX_PENDING_GROUPS and at_most(gap,ordinary_gap):
+                return ordinary_gap
+            self._rotation_note('above_admission_range',challenger=symbol,challenger_gap=gap,
+                ordinary_gap_ceiling=ordinary_gap,rotation_gap_ceiling=policy.cancel_gap)
+            return None
         if len(active_groups) < MIN_ROTATION_GROUPS:
             self._rotation_note('below_minimum_groups', challenger=symbol, challenger_gap=gap,
                 original_group_count=len(active_groups), minimum_groups=MIN_ROTATION_GROUPS)
@@ -237,33 +255,34 @@ class DualRotationMixin:
         # Its physical identity survives, but the challenger sends immediately.
         return min(policy.cancel_gap,old_gap-improvement)
 
+    def _resume_dual_rotation_cancels(self, pending, now):
+        """Recover at most two exact victims; no ACK wait or worker sleep."""
+        due = []
+        marked = False
+        for victim in pending['victims']:
+            cid = victim['client_order_id']
+            row = self.tracked.get(cid)
+            if row is not None and not row.get('rotation_retiring'):
+                row['rotation_retiring'] = True
+                marked = True
+            if row is not None and (not row.get('cancel_requested') or now >= max(
+                    float(row.get('cancel_not_before_epoch') or 0),float(row.get('cancel_retry_after') or 0))):
+                if self._network_io is None or not self._network_io.contains(('cancel',row['symbol'],cid)):
+                    due.append(cid)
+        if due:
+            # Keep the existing 15s age and response-based 1.5s pacing.
+            with self.entry_cancel_plan():
+                for cid in due:
+                    self._cancel_entry(cid,'replaced_by_closer')
+        if marked:
+            self.ledger.save()
+            self._publish_entry_gate()
+
     def _continue_dual_rotation(self, now):
         pending = self._advance_dual_rotation(now)
         payload,status = self._io_signal
         if pending:
-            # Covers a crash after durable reservation but before either cancel
-            # was marked. Reuse the original exact CIDs and ACK-based timers.
-            due = []
-            marked = False
-            for victim in pending['victims']:
-                cid = victim['client_order_id']
-                row = self.tracked.get(cid)
-                if row is not None and not row.get('rotation_retiring'):
-                    row['rotation_retiring'] = True
-                    marked = True
-                if row is not None and (not row.get('cancel_requested') or now >= max(
-                        float(row.get('cancel_not_before_epoch') or 0),float(row.get('cancel_retry_after') or 0))):
-                    if self._network_io is None or not self._network_io.contains(('cancel',row['symbol'],cid)):
-                        due.append(cid)
-            if due:
-                # Waiting 15s does not refresh scheduler metadata on every WS
-                # event; the existing owner timer wakes the actual due work.
-                with self.entry_cancel_plan():
-                    for cid in due:
-                        self._cancel_entry(cid,'replaced_by_closer')
-            if marked:
-                self.ledger.save()
-                self._publish_entry_gate()
+            self._resume_dual_rotation_cancels(pending, now)
             if status == 'valid' and payload.get('signal_ready'):
                 self._admit_symbol(pending['challenger'],None,now)
 

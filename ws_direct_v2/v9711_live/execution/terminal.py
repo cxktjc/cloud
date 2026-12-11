@@ -660,6 +660,10 @@ class TradeTerminalView:
                     state = 'signal仍持仓' if row['signal_active'] else 'signal已结束/撤回'
                     block.append(f'    {row["symbol"]}'+(f'[{row["strategy_leg"]}]' if row.get('strategy_leg') else '')+f' 入场bar={iso(row["entry_bar_open_ms"])} '
                                  f'确认={iso(row["entry_available_ms"])} [{state}]')
+                    if (dual and row['signal_active'] and row.get('exit_due_ms')
+                            and float(f.get('updated_at_epoch') or 0)*1000 >= row['exit_due_ms']):
+                        block.append(f'      已到原策略退出期限={iso(row["exit_due_ms"])}；'
+                                     'Signal模型仍列持仓不代表可继续挂单，不补挂已过期的腿。')
                     attempts = row.get('order_attempts') or {}
                     latest = attempts.get('latest') or {}
                     cause = row.get('unfilled_reason') or unfilled_diagnosis(attempts)
@@ -678,6 +682,13 @@ class TradeTerminalView:
                                      f'选用报价={detail.get("selected")} '
                                      f'普通组={detail["pending_groups"]}/{detail["pending_group_cap"]} '
                                      f'补挂={detail["follow_orders"]}/{detail["follow_order_cap"]}')
+                        if detail.get('admission_anchor_gap') is not None:
+                            block.append(f'        普通首次距离: {detail["admission_anchor_leg"]}锚点='
+                                         f'{detail["admission_anchor_limit"]:.10g} '
+                                         f'价差={detail["admission_anchor_gap"]:+.4%} '
+                                         f'上限={detail["ordinary_gap_ceiling"]:+.4%} '
+                                         f'距离条件={"通过" if detail["ordinary_distance_passed"] else "未通过"}'
+                                         '（仍需名额、换单及风控检查）')
                         rotation = detail.get('rotation') or {}
                         if rotation:
                             block.append(f'        距离判断={rotation.get("reason")} '

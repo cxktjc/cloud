@@ -89,7 +89,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261211-dual-rotation-isolation-strict-deadline-v44'
+        self._runtime_source['build'] = '20261211-dual-resume-before-admission-v45'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -1230,9 +1230,10 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
         admission_mode = 'distance_rotation' if authorized_rotation else 'ordinary_vacancy'
         pair_checks = None
         if paired:
+            # A rotation preflight may ignore capacity BEFORE its old group
+            # retires. Actual CID registration must never borrow that bypass.
             pair_checks = [self.dual_book.check_entry(row,prices=prices,
-                prepare=self.client.prepare_limit,paired=True,
-                ignore_pending_capacity=authorized_rotation) for row in candidates]
+                prepare=self.client.prepare_limit,paired=True) for row in candidates]
             blockers = [check for check in pair_checks
                         if not check['ok'] and check['reason'] != 'filled_plus_entry_gross_cap']
             if blockers or not any(check['ok'] for check in pair_checks):
@@ -1442,13 +1443,23 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             def details():
                 rotation = getattr(self,'_dual_rotation_last',{})
                 full_history = LOG.isEnabledFor(logging.DEBUG)
+                plans = self._dual_templates[symbol]
+                anchor = plans.get('NEW') or plans['BASE']
+                count = len(self.dual_book.pending_groups())
+                ordinary_gap = self._dual_first_admission_gap(plans, count)
+                gap = (quote['selected']/anchor['limit_price']-1
+                       if quote.get('selected') is not None else None)
                 return dict(stage='admission',reason=reason,symbol=symbol,
                     strategy_leg=candidate['strategy_leg'],order_bar_open_ms=candidate['order_bar_open_ms'],
                     signal_limit_price=candidate['limit_price'],
                     tick=quote.get('tick'),bid0=quote.get('bid0'),selected=quote.get('selected'),
                     quote_reason=quote.get('reason'),quote_time_ms=(quote.get('timing') or {}).get('exchange_time_ms'),
                     quote_received_ms=(quote.get('timing') or {}).get('received_epoch_ms'),
-                    pending_groups=len(self.dual_book.pending_groups()),pending_group_cap=MAX_PENDING_GROUPS,
+                    pending_groups=count,pending_group_cap=MAX_PENDING_GROUPS,
+                    admission_anchor_leg=anchor['strategy_leg'],admission_anchor_limit=anchor['limit_price'],
+                    admission_anchor_gap=gap,ordinary_gap_ceiling=ordinary_gap,
+                    ordinary_price_ceiling=anchor['limit_price']*(1+ordinary_gap),
+                    ordinary_distance_passed=gap is not None and gap <= ordinary_gap+1e-12,
                     follow_orders=self.dual_book.follow_count(),follow_order_cap=MAX_FOLLOW_ORDERS,
                     quote_history=self.market.quote_history.snapshot(symbol,
                         since_ns=time.monotonic_ns()-self.market.quote_history.window_ns, limit=96,
@@ -1783,16 +1794,17 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             template_symbols = {r['symbol'] for r in templates}
             template_prices = {s:p for s,p in presentation_views[2].items() if s in template_symbols}
             priced = sum(r['symbol'] in template_prices for r in templates)
+            groups = self.dual_book.pending_groups()
             near = sum(len(legs) for symbol,legs in self._dual_templates.items()
                        if symbol in template_prices and template_prices[symbol] <=
-                           (legs.get('NEW') or legs['BASE'])['limit_price']*1.0185+1e-12)
+                           (legs.get('NEW') or legs['BASE'])['limit_price']*(
+                               1+self._dual_first_admission_gap(legs,len(groups)))+1e-12)
             comparison = compute_comparison(actual_positions=self.positions,open_orders=self.tracked,
                 signal_portfolio=payload.get('portfolio') or {},target_positions=payload.get('target_positions') or [],
                 price_map=prices,realized_balance=self.ledger.state['realized_balance'],
                 equity0=self._book_initial_equity(),signal_desired_count=len(templates),priced_desired_count=priced,
                 near_place_count=near,max_pending_orders=MAX_PENDING_GROUPS,max_positions=MAX_LEGS,leg_aware=True)
             ordinary = [r for r in self.tracked.values() if not r.get('signal_follow')]
-            groups = self.dual_book.pending_groups()
             cancel_groups = {g for g in groups if all(r.get('cancel_requested') for r in ordinary
                 if (r['symbol'],r['order_bar_open_ms']) == g)}
             pending_counts = dict(total_pending_order_count=len(groups),
