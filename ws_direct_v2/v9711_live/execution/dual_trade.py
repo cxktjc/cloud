@@ -86,7 +86,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261211-dual-compact-entry-evidence-v38'
+        self._runtime_source['build'] = '20261211-dual-vacancy-admission-frozen-v39'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -1089,11 +1089,15 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         if ceiling is None:
             self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
             return False
+        # Capture the actual admission route, not pre-comparison occupancy:
+        # distance rotation may start with only four of eight groups in use.
+        # Persist this exact-CID permission before consuming the reservation.
+        rotation = self.ledger.state.get('dual_pending_rotation')
+        authorized_rotation = bool(rotation and rotation['challenger'] == symbol
+            and rotation['order_bar_open_ms'] == plan_bar)
+        admission_mode = 'distance_rotation' if authorized_rotation else 'ordinary_vacancy'
         pair_checks = None
         if paired:
-            rotation = self.ledger.state.get('dual_pending_rotation')
-            authorized_rotation = bool(rotation and rotation['challenger'] == symbol
-                and rotation['order_bar_open_ms'] == plan_bar)
             pair_checks = [self.dual_book.check_entry(row,prices=prices,
                 prepare=self.client.prepare_limit,paired=True,
                 ignore_pending_capacity=authorized_rotation) for row in candidates]
@@ -1139,7 +1143,8 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 # Paired BASE follows NEW's envelope; standalone BASE uses its
                 # own distance ceiling for the asynchronous send-time check.
                 leg_ceiling = (anchor['limit_price']*(1+ceiling)-row['limit_price'])/row['limit_price']
-                row.update(qualify_quote(quote, row['limit_price'], leg_ceiling), entry_quote_policy='tiered_admission')
+                row.update(qualify_quote(quote, row['limit_price'], leg_ceiling),
+                    entry_quote_policy='tiered_admission', entry_admission_mode=admission_mode)
                 context = dict(quote.get('timing') or {})
                 if source_clocks is None:
                     source_clocks = self.market.quote_diagnostics(symbol)

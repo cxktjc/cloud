@@ -216,7 +216,24 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
             # identity, capacity, plan-TTL and bar gates still apply at send.
             result = {key: detail[key] for key in QUOTE_FIELDS if key in detail}
             result.update(entry_quote_policy='same_bar_touch',entry_send_check='touch_preserved')
-        elif following or gap is not None and at_most(gap, SEND_RECHECK_GAP):
+        elif (gate.get('dual_contract') and not following
+                and detail.get('entry_admission_mode') == 'ordinary_vacancy'):
+            # Only an explicitly registered ordinary vacancy keeps its initial
+            # distance permission. Still read this symbol's live ingress for
+            # lifecycle/validity (including failover); a rebound is not a new
+            # price/quantity or a reason to revoke the durable original limit.
+            live_quote = self.market.send_quote(symbol)
+            if not any(self._finite(live_quote.get(key)) > 0 for key in ('tick', 'bid0')):
+                result = qualify_quote(live_quote, limit, detail.get('entry_gap_ceiling'))
+                result.update(entry_admission_mode='ordinary_vacancy',
+                    entry_quote_policy='vacancy_admission_frozen', entry_send_check='vacancy_source_unavailable')
+                self.session_entries.timings.quote_check(cid, result)
+                raise EntryQuoteUnavailable('ordinary vacancy has no valid live source before send',
+                    quote_watermarks=live_quote.get('observed_watermarks'))
+            result = {key: detail[key] for key in QUOTE_FIELDS if key in detail}
+            result.update(entry_quote_policy='vacancy_admission_frozen', entry_send_check='vacancy_preserved')
+        elif following or (detail.get('entry_admission_mode') != 'distance_rotation'
+                           and gap is not None and at_most(gap, SEND_RECHECK_GAP)):
             evidence = detail.get('entry_relay_evidence')
             if evidence and not self.market.relay_evidence_valid(evidence):
                 # Elapsed age does not revoke relay evidence. A generation or
@@ -236,8 +253,8 @@ class DirectTrade(SignalFollowMixin, CountSizingMixin, LiveTrade):
                 result.update(entry_quote_policy='admission_frozen',
                               entry_send_check='follow_skipped' if following else 'near_skipped')
         else:
-            # Far entries recheck latest ingress only at send, after durability
-            # and socket readiness; near entries perform no secondary WS read.
+            # Distance rotations (even initially near) and legacy far entries
+            # retain the saved ceiling, after durability and socket readiness.
             live_quote = self.market.send_quote(symbol)
             result = qualify_quote(live_quote, limit,
                                    gate.get('entry_gap_limits', {}).get(cid, detail.get('entry_gap_ceiling')))

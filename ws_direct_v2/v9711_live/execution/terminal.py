@@ -198,11 +198,13 @@ def entry_timing_lines(timing):
         ('journal_prepare', '准备'), ('journal_write', '写入'),
         ('journal_sync', '同步'), ('journal_receipt', '回执')) if key in delays)
     checks = {'touch_preserved': '本bar真实触价已记录，按原限价发单；未用旧报价覆盖当前价',
+              'vacancy_preserved': '普通补空位沿用首次准入和原限价，来源有效，不因反弹拦截',
+              'vacancy_source_unavailable': '普通补空位来源失效，暂不发送',
               'near_skipped': '准入距离≤1.5%，免二次行情检查',
               'follow_skipped': '补挂单沿用原规则',
               'paired_leg_passed': '同组另一腿通过，双腿共用准入',
-              'far_passed': '准入距离>1.5%，二次行情检查通过',
-              'far_rejected': '准入距离>1.5%，二次行情检查拒绝'}
+              'far_passed': '距离换单/远价单二次行情检查通过',
+              'far_rejected': '距离换单/远价单二次行情检查拒绝'}
     check = timing.get('entry_send_check')
     check_lines = [f'      发送检查: {checks.get(check, check)}'] if check else []
     if check_lines and check != 'follow_skipped' and timing.get('entry_check_signal_limit'):
@@ -238,7 +240,7 @@ def compact_positions(rows: Any, limit: int) -> str:
         if 'client_order_id' in row:
             sent = row.get('entry_send_quote') or {}
             stage = '发送' if sent else '登记'
-            if (sent or row).get('entry_quote_policy') in {'admission_frozen', 'tiered_admission'}:
+            if (sent or row).get('entry_quote_policy') in {'admission_frozen', 'tiered_admission', 'vacancy_admission_frozen'}:
                 stage = '准入'
             qualified = (sent or row).get('entry_qualified_by', 'unknown')
             label += f'[{stage}满足={qualified}]'

@@ -34,7 +34,11 @@ class DualQuoteRetryTests(unittest.TestCase):
                 injected = True
                 self.old_crossing = self.market.processed[symbol]
                 self.market.update(symbol, '1.03', int(self.h.case.now*1000))
-            return original(symbol)
+            # Vacant ordinary entries now retain distance admission on a
+            # rebound. Inject source loss instead; retry/fencing must still
+            # recover known-unsent orders without reusing rejected ingress.
+            view = original(symbol)
+            return dict(view, tick=None, bid0=None, selected=None, source=None)
         with patch.object(self.market, 'send_quote', side_effect=rebound):
             self.h.event(price=1.018)
         self.assertFalse(self.h.batches)

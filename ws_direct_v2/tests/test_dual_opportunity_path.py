@@ -55,7 +55,7 @@ class DualOpportunityPathTests(unittest.TestCase):
         self.assertLess(latency['dequeued_to_decision'],10.)
         self.assertIn('decision_to_registered',latency)
 
-    def test_far_screening_preserves_crossing_but_rebound_can_fail_final_send_check(self):
+    def test_far_screening_preserves_crossing_and_vacancy_admission_survives_rebound(self):
         stamp = int(self.h.case.now*1000)
         for price in ('1.04','1.017','1.04'):
             self.market.update('N0USDT',price,stamp)
@@ -70,15 +70,16 @@ class DualOpportunityPathTests(unittest.TestCase):
                     self.market.decide(tick,owner)
             finally:
                 self.market.events.task_done()
-        self.assertEqual(seen,['1.017','1.04'])
-        self.assertEqual(self.market.counts['screened_far'],1)
-        self.assertFalse(self.h.batches)
+        self.assertEqual(seen,['1.04','1.017','1.04'])
+        self.assertEqual(self.market.counts['screened_far'],0)
+        self.assertEqual(len(self.h.batches),1)
         for leg in ('NEW','BASE'):
             attempt = self.attempts(leg)
-            self.assertEqual((attempt['registered'],attempt['sent']),(1,0))
-            self.assertEqual(attempt['latest']['status'],'SUBMIT_REJECTED')
+            self.assertEqual((attempt['registered'],attempt['sent']),(1,1))
+            self.assertEqual(attempt['latest']['status'],'NEW')
             self.assertAlmostEqual(attempt['latest']['admission_price'],1.017)
-            self.assertIn('neither tick nor bid0 qualifies',attempt['last_error']['submit_error'])
+            self.assertEqual(attempt['latest']['entry_send_check'],'vacancy_preserved')
+            self.assertFalse(attempt['last_error'])
 
     def test_near_queue_event_outside_initial_admission_records_both_legs_without_ids(self):
         before = deepcopy(self.trade.ledger.state)
