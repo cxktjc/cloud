@@ -92,7 +92,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261211-dual-new-signal-absence-exit-v48'
+        self._runtime_source['build'] = '20261211-dual-capacity-hotpath-v49'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -702,6 +702,11 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
     def _enforce_position_cap(self, *, prices=None):
         # Pending orders have no actual exposure. Never revalue all resting
         # groups on every market event just to check the four filled legs.
+        if not self.tracked:
+            # No registered/queued/unknown entry can need revocation or cancel.
+            # Exact fills/close callbacks and new dispatches still publish gates;
+            # live position exits are checked separately on this same turn.
+            return
         slots = self.dual_book.ordinary_slots()
         extra_rows = [cid for cid, row in self.tracked.items() if row.get('base_extra')]
         if not self.positions and slots < MAX_LEGS and not extra_rows:
@@ -1155,18 +1160,27 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         # The three feeds can revisit the same incumbent hundreds of times.
         # Reuse only its exact identity; a removed/replaced row immediately
         # falls through. Price and expiry decisions are not cached.
+        owned = self._dual_owned_admission.get(symbol)
+        owned_row = None
+        if owned is not None and owned[0] is self._dual_templates.get(symbol):
+            row = owned[1]
+            cid = row['client_order_id']
+            if (row.get('plan_key') == owned[2]
+                    and (self.tracked.get(cid) is row or self.positions.get(cid) is row)):
+                owned_row = row
+            if owned_row is not None and (row.get('strategy_leg') == 'BASE'
+                    or 'BASE' not in self._dual_templates[symbol]
+                    or not self.dual_book.base_extra_ready(now=now)):
+                # An exact BASE already owns the only extra route; without
+                # an eligible BASE lane the original NEW also needs no scan.
+                return False
         extra_plans = self._base_extra_plans(self._dual_templates[symbol], now, force=base_extra)
         if base_extra and extra_plans is None:
             return False
         if extra_plans is not None:
             base_extra = True
-        owned = self._dual_owned_admission.get(symbol)
-        if owned is not None and owned[0] is self._dual_templates.get(symbol):
-            row = owned[1]
-            cid = row['client_order_id']
-            if ((not base_extra or row.get('strategy_leg') == 'BASE')
-                    and row.get('plan_key') == owned[2] and (self.tracked.get(cid) is row or self.positions.get(cid) is row)):
-                return False
+        if owned_row is not None and (not base_extra or owned_row.get('strategy_leg') == 'BASE'):
+            return False
         plans = extra_plans if base_extra else self._rotation_plans(symbol,now)
         if not plans:
             self._record_dual_admission_failure(symbol, 'entry_bar_expired_before_admission')
@@ -1179,6 +1193,20 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                           if row.get('plan_key') in plan_keys),None)
         if owned_row is not None:
             self._dual_owned_admission[symbol] = self._dual_templates.get(symbol), owned_row, owned_row['plan_key']
+            return False
+        if not base_extra and self.dual_book.ordinary_slots() >= MAX_LEGS:
+            if any(past and (not past.get('retry') or now < past.get('retry_after', 0))
+                   for candidate in plans.values()
+                   for past in (self.ledger.state['dual_entry_outcomes'].get(candidate['plan_key']),)):
+                return False  # Completed/non-retryable identities are not capacity waiters.
+            # Distance/price cannot create a filled-leg slot, and extra_plans
+            # above has already checked the separate BASE escape route.
+            # Retain exact capacity wait/evidence, without reading all feeds,
+            # comparing rotation victims or preparing quantities on every tick.
+            self.dual_book.last_entry_check = dict(ok=False, reason='position_slots_full',
+                required_slots=len(plans), available_slots=0)
+            for candidate in plans.values():
+                self._record_dual_reservation_failure(candidate)
             return False
         reentries = [(r, past) for r in plans.values()
                      if (past := self.ledger.state['dual_entry_outcomes'].get(r['plan_key']))
@@ -1580,7 +1608,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                 for bar, row in self._dual_opportunity_bars.items()
                 if current - 59 * cfg.BAR_MS <= bar <= current}
 
-    def _record_dual_reservation_failure(self, candidate, prices):
+    def _record_dual_reservation_failure(self, candidate, prices=None):
         self._dual_admission_blocked_this_turn = True
         reason = str(self.dual_book.last_entry_check.get('reason') or 'unknown')
         if reason == 'position_slots_full':
@@ -1593,7 +1621,8 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         evidence = self.session_entries.timings.skipped(
             candidate['symbol'],candidate,self._io_signal[0].get('signal_session_id',''),
             'dual_reservation_unavailable:'+self.dual_book.last_entry_check['reason'],
-            details_factory=lambda:self.dual_book.rejection_snapshot(candidate,prices=prices))
+            details_factory=lambda:self.dual_book.rejection_snapshot(candidate,
+                prices=self._dual_prices() if prices is None else prices))
         if evidence is not None:
             self._dual_reservation_log.record(evidence, now=time.time())
 
@@ -1715,9 +1744,11 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         if cooldown > 0:
             mailbox.pause(now+cooldown)
             return 0
-        if (self.dual_book.ordinary_slots() >= MAX_LEGS
-                and not (self.dual_book.base_extra_ready(now=now)
-                         and len(self.dual_book.base_extra_keys()) < BASE_EXTRA_CAP)):
+        slots = self.dual_book.ordinary_slots()
+        if (slots >= MAX_LEGS and not (self.dual_book.base_extra_ready(now=now)
+                and len(extra_keys := self.dual_book.base_extra_keys()) < BASE_EXTRA_CAP
+                and slots+len(extra_keys) < MAX_LEGS+BASE_EXTRA_CAP
+                and len(self.dual_book.pending_groups()) < MAX_PENDING_GROUPS)):
             # Keep claims, but do not re-evaluate every candidate while the
             # account-wide filled-leg cap alone already forbids new entries.
             mailbox.pause(float('inf'))  # Exact slot/owner changes wake it.

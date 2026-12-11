@@ -1,6 +1,20 @@
 # dual_final 迁移说明
 
-Current build: dual v48, `20261211-dual-new-signal-absence-exit-v48`.
+Current build: dual v49, `20261211-dual-capacity-hotpath-v49`.
+Capacity CPU work only; no trading rules, extra credits or quote eligibility changed.
+With no registered/pending/unknown entry, do not rebuild the entry gate for cap
+cancellation on every quote; exact callbacks and dispatch still publish gates,
+and existing owned-position exits remain active. A cached exact BASE identity
+can return before extra-credit scans; an owned NEW still checks its BASE route.
+If ordinary filled slots are full and the separate BASE escape route is not
+available, retain first capacity evidence/waiters without reading admission quotes,
+ranking rotation victims or preparing quantities. Expired/completed plans do not
+become capacity waiters. The mailbox pauses without dropping proofs when full
+ordinary capacity plus physical/extra limits or a lack of ordinary vacancies
+preclude all entries; exact ownership/publication changes wake it immediately.
+No new threads, per-feed discard, stale-price result cache or polling queue added.
+
+Inherited v48 NEW completed-Signal reconciliation:
 At a later bar, reconcile owned NEW legs against a fresh, ready Signal whose
 portfolio confirms the immediately preceding completed bar. Match symbol, NEW
 leg and original entry bar exactly; another leg/bar is not a match. If absent,
