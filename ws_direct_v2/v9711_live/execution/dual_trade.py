@@ -89,7 +89,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261211-dual-bounded-rotation-reentry-v43'
+        self._runtime_source['build'] = '20261211-dual-rotation-isolation-strict-deadline-v44'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -567,9 +567,13 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
         if not ambiguous:
             self.tracked.pop(cid)
             retry = isinstance(error, (EntryQuoteUnavailable, EntrySendGateRejection))
+            bar_ended = (isinstance(error, EntrySendGateRejection)
+                and error.reason == 'entry_bar_ended_at_send' and not row.get('signal_follow'))
             quote_retry = isinstance(error, EntryQuoteUnavailable) and error.retry_gate == 'quote'
             retry_after = time.time()+max(.25,
                 getattr(error, 'retry_at_mono', 0)-time.monotonic())
+            if bar_ended:
+                retry_after = 0.  # Only a subsequently confirmed follow may use this plan.
             local_retry = (isinstance(error, EntrySendGateRejection)
                 and error.reason in LOCAL_RETRY_REASONS and timing.get('send_epoch_ms') is None)
             if quote_retry:
@@ -590,7 +594,10 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
                     retry_plan={k: row[k] for k in PLAN_FIELDS})
                 self._remember_unsent_retry(row, session, retry_after)
             self.ledger.forget(symbol=row['symbol'], client_order_id=cid, order_id=row.get('order_id'))
-            self._restore_dual_rotation(row)
+            if bar_ended:
+                self.market.entry_opportunities.settle_plan(row['plan_key'])
+            else:
+                self._restore_dual_rotation(row)
         self.ledger.save()
         self._sync_opportunity_owners()
         if not ambiguous and local_retry:
@@ -1162,7 +1169,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
         paired = 'NEW' in plans and 'BASE' in plans
         if paired:
             candidates = [plans[leg] for leg in ('NEW','BASE')]
-            if any(not r['order_bar_open_ms'] <= now*1000 < r['order_bar_open_ms']+cfg.BAR_MS+cfg.ENTRY_BAR_ADMISSION_GRACE_MS
+            if any(not r['order_bar_open_ms'] <= now*1000 < r['order_bar_open_ms']+cfg.BAR_MS
                    for r in candidates):
                 return False
             if any(past and (not past.get('retry') or now < past.get('retry_after',0))
@@ -1250,7 +1257,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
                     symbol,plan_bar,','.join(reserved[0]['pair_admitted_by']),','.join(reserved[0]['pair_members']))
             for leg in ('NEW', 'BASE'):
                 candidate = plans.get(leg)
-                if not candidate or not candidate['order_bar_open_ms'] <= now*1000 < candidate['order_bar_open_ms']+cfg.BAR_MS+cfg.ENTRY_BAR_ADMISSION_GRACE_MS:
+                if not candidate or not candidate['order_bar_open_ms'] <= now*1000 < candidate['order_bar_open_ms']+cfg.BAR_MS:
                     continue
                 past = self.ledger.state['dual_entry_outcomes'].get(candidate['plan_key'])
                 if past and (not past.get('retry') or now < past.get('retry_after', 0)):

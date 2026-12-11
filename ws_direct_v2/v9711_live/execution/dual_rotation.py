@@ -22,9 +22,8 @@ class DualRotationMixin:
 
     def _rotation_plans(self, symbol, now):
         plans = self._dual_templates.get(symbol, {})
-        grace = cfg.ENTRY_BAR_ADMISSION_GRACE_MS
         return plans if plans and len({r["order_bar_open_ms"] for r in plans.values()}) == 1 and all(
-            r["order_bar_open_ms"] <= now*1000 < r["order_bar_open_ms"]+cfg.BAR_MS+grace
+            r["order_bar_open_ms"] <= now*1000 < r["order_bar_open_ms"]+cfg.BAR_MS
             for r in plans.values()) else {}
 
     def _rotation_note(self, reason, **details):
@@ -169,20 +168,23 @@ class DualRotationMixin:
         for row in self.tracked.values():
             if not row.get('signal_follow') and pending_group_key(row) in active_groups:
                 grouped.setdefault(pending_group_key(row),[]).append(row)
-        # Another ordinary cancellation/unknown outcome already owns its slot.
-        # Do not start a competing reservation against that exact identity.
-        if not grouped or any(r.get('cancel_requested') or r.get('fate_unknown') or
-                not r.get('entry_ack_observed') for rows in grouped.values() for r in rows):
-            return ordinary_gap if at_most(gap,ordinary_gap) else None
-        ranked = []
+        # Unsafe identities keep their own slots, but cannot freeze healthy
+        # groups. Rank only exact, acknowledged, unfilled, locally priced groups.
+        ranked, blocked = [], {}
         for key,rows in grouped.items():
+            reason = ('cancel_pending' if any(r.get('cancel_requested') for r in rows) else
+                'outcome_unknown' if any(r.get('fate_unknown') for r in rows) else
+                'ack_pending' if any(not r.get('entry_ack_observed') for r in rows) else None)
+            if reason:
+                blocked[key[0]] = reason
+                continue
             old_anchor = next((r for r in rows if r['strategy_leg']=='NEW'),rows[0])
             # Match legacy _rank_price: resting orders use available local OR
             # prices; source age never changes price eligibility.
             old_price = prices.get(key[0])
             if old_price is None:
-                self._rotation_note('incumbent_quote_unavailable',victim=key[0],challenger=symbol)
-                return ordinary_gap if at_most(gap,ordinary_gap) else None
+                blocked[key[0]] = 'quote_unavailable'
+                continue
             old_gap = old_price/old_anchor['limit_price']-1
             eligible = all(self._plan_retained(r) and r['client_order_id'] not in self.positions
                 and float(r.get('accounted_entry_qty') or 0) == 0
@@ -192,20 +194,25 @@ class DualRotationMixin:
                 or cid in self.ledger.state['dual_external_history'] for cid in members)
             # A filled sibling may already have left the ordinary order map.
             eligible = eligible and not any(pending_group_key(p)==key for p in self.positions.values())
+            if not eligible:
+                blocked[key[0]] = 'owned_or_plan_not_retained'
+                continue
             ranked.append((old_gap,key,rows,eligible))
         victims = [r for r in ranked if r[3] and r[1][0] != symbol]
         if not victims:
-            return ordinary_gap if at_most(gap,ordinary_gap) else None
+            self._rotation_note('no_rotatable_incumbent',challenger=symbol,
+                challenger_gap=gap,blocked_groups=blocked)
+            return ordinary_gap if len(active_groups) < MAX_PENDING_GROUPS and at_most(gap,ordinary_gap) else None
         old_gap,key,rows,_ = max(victims,key=lambda r:(r[0],r[1]))
         improvement,similar = policy.rotation_improvement(old_gap,len(grouped),
             [r[0] for r in ranked if r[1] != key])
         self._rotation_note('insufficient_improvement',victim=key[0],challenger=symbol,
             victim_gap=old_gap,challenger_gap=gap,minimum_improvement=improvement,
-            similar_order_rule=similar)
+            similar_order_rule=similar,blocked_groups=blocked)
         if (not policy.replacement_allowed(old_gap,gap,ceiling=policy.cancel_gap,
                 count=len(grouped),minimum_improvement=improvement)
                 or not self._rotation_preflight(plans,prices)):
-            return ordinary_gap if at_most(gap,ordinary_gap) else None
+            return ordinary_gap if len(active_groups) < MAX_PENDING_GROUPS and at_most(gap,ordinary_gap) else None
         pending = dict(victim=key[0],victim_bar_open_ms=key[1],
             victims=[dict(client_order_id=r['client_order_id'],plan_key=r['plan_key']) for r in rows],
             challenger=symbol,challenger_plan_keys=sorted(r['plan_key'] for r in plans.values()),

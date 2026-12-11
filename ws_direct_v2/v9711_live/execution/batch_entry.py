@@ -89,8 +89,9 @@ class BatchEntryMixin:
         detail = self._checked_entry_quote(symbol, cid, float(row['limit_price'])) if check_quotes else {}
         from .. import config as cfg
         dual_contract = bool(getattr(self.network_io, '_entry_gate', getattr(self, 'entry_gate', {})).get('dual_contract'))
-        if not following and not bar <= time.time() * 1000 < bar + cfg.BAR_MS + (
-                cfg.ENTRY_BAR_ADMISSION_GRACE_MS if dual_contract else 0):
+        if not following and not bar <= time.time() * 1000 < bar + cfg.BAR_MS:
+            if dual_contract:
+                raise EntrySendGateRejection('entry_bar_ended_at_send')
             raise ConfirmedSubmitRejection("entry order bar expired/not active before batch send")
         if time.monotonic() < self._broker_rate_limit_until_mono:
             raise EntrySendDeferred('entry_broker_rate_limit_cooldown',
@@ -190,18 +191,20 @@ class BatchEntryMixin:
                 # NEW's exception onto BASE would falsely report NEW's 1.85%
                 # threshold/gaps as BASE's independently checked evidence.
                 return {cid:outcome.get(cid,(None,failure)) for cid in ids}
-        if pair:
-            try:
-                for row,wire in current:
-                    self._entry_send_check(row,check_quotes=False)
-            except Exception as exc:
-                return {cid:(None,exc) for cid in ids}
         if not current:
             return outcome
         # This records quote preflight, not an exchange ACK.
         for row, _ in current:
             cid = str(row['client_order_id'])
             self._log_entry_quote(str(row['symbol']).upper(), cid, quotes[cid])
+        if pair:
+            # Logging can yield or block. Do not let it carry an otherwise
+            # eligible pair across the ordinary bar's actual send deadline.
+            try:
+                for row,wire in current:
+                    self._entry_send_check(row,check_quotes=False)
+            except Exception as exc:
+                return {cid:(None,exc) for cid in ids}
         if len(current)==1:
             row,wire=current[0]
             cid=str(row['client_order_id'])

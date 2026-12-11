@@ -272,7 +272,7 @@ class DualRotationTests(unittest.TestCase):
         self.assertIsNone(self.pending())
         self.assertAlmostEqual(self.trade._dual_rotation_last['victim_gap'],.018)
 
-    def test_missing_fresh_incumbent_quote_does_not_guess_a_victim(self):
+    def test_missing_fresh_incumbent_quote_excludes_only_that_victim(self):
         self.build()
         original = self.trade.market.entry_prices
         def missing(symbols=None):
@@ -281,8 +281,9 @@ class DualRotationTests(unittest.TestCase):
         with patch.object(self.trade.market,'entry_prices',side_effect=missing):
             self.h.event('N8USDT',price=1.010)
         self.assertIsNone(self.pending())
-        self.trade.client.cancel.assert_not_called()
-        self.assertEqual(self.trade._dual_rotation_last['reason'],'incumbent_quote_unavailable')
+        self.assertEqual(self.origin()['victim'], 'N7USDT')
+        self.assertTrue(all(not r.get('cancel_requested') for r in self.trade.tracked.values()
+                            if r['symbol'] == 'N0USDT'))
 
     def test_incumbent_ranking_uses_valid_local_prices_without_new_send_age_gate(self):
         self.build()
@@ -294,12 +295,14 @@ class DualRotationTests(unittest.TestCase):
             self.h.event('N8USDT',price=1.015)
         self.assertEqual(self.origin()['victim'],'N0USDT')
 
-    def test_unknown_incumbent_cannot_start_rotation(self):
+    def test_unknown_incumbent_cannot_be_rotated_but_others_can(self):
         self.build()
         next(iter(self.trade.tracked.values()))['fate_unknown'] = True
         self.h.event('N8USDT',price=1.010)
         self.assertIsNone(self.pending())
-        self.trade.client.cancel.assert_not_called()
+        self.assertEqual(self.origin()['victim'], 'N7USDT')
+        self.assertTrue(all(not r.get('cancel_requested') for r in self.trade.tracked.values()
+                            if r['symbol'] == 'N0USDT'))
 
     def test_partial_group_is_not_a_rotation_victim(self):
         self.build(similar=False)

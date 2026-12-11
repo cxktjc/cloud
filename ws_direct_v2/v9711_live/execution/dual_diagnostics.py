@@ -211,6 +211,15 @@ def pair_lines(data):
     return lines
 
 
+def rotation_blocker_text(data):
+    """Render the bounded decision-time snapshot, never rescan live orders."""
+    labels = dict(cancel_pending='已待撤', outcome_unknown='结果未知', ack_pending='未确认接单',
+                  quote_unavailable='无可用报价', owned_or_plan_not_retained='已成交/锁定或计划不再保留')
+    blocked = data.get('blocked_groups') or {}
+    return '，'.join(f'{symbol}:{labels.get(reason, reason)}'
+                    for symbol, reason in list(blocked.items())[:8])
+
+
 def rotation_lines(data):
     if not data:
         return []
@@ -232,6 +241,7 @@ def rotation_lines(data):
             f'旧组全部零成交终态={pending["victim_terminal"]}；遵守15秒保留及逐张撤单1.5秒间隔。')
     last = data.get('last') or {}
     labels = dict(incumbent_quote_unavailable='旧组缺有效报价，暂不能比较',
+        no_rotatable_incumbent='没有可安全替换的旧组（仅排除各自受阻组）',
         insufficient_improvement='距离改善未达换组门槛',await_exact_group_terminal='等待旧组全部精确终态',
         challenger_rebounded='新候选反弹，当前距离不再满足原换组门槛',
         challenger_not_executable='新候选数量、仓位或风控检查未通过',
@@ -248,4 +258,7 @@ def rotation_lines(data):
         if last.get('blocking_reason'):
             line += '：'+RISK_LABELS.get(last['blocking_reason'],last['blocking_reason'])
         lines.append(line)
+        blocked = rotation_blocker_text(last)
+        if blocked:
+            lines.append('    本次不参与换单的旧组: '+blocked+'；原CID及名额仍保留。')
     return lines

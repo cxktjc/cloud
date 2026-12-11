@@ -25,7 +25,7 @@ def failures(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--current', type=Path, required=True)
-    parser.add_argument('--revision', default='db68b26')
+    parser.add_argument('--revision', default='a32d446')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     nodes = failures(args.current)
@@ -36,10 +36,11 @@ def main():
     sys.path.insert(0, str(ROOT))
     import v9711_live.execution as package
     modules = ('dual_book', 'dual_trade', 'dual_rotation', 'dual_diagnostics',
-               'entry_opportunities', 'ws_market', 'cancel_pacing')
+               'entry_opportunities', 'ws_market', 'cancel_pacing', 'dual_gate',
+               'dual_unsent_retry', 'batch_entry', 'client', 'terminal')
     hashes = {}
     baseline_xml = args.output.with_suffix('.xml')
-    with tempfile.TemporaryDirectory(prefix='rotation_v43_baseline_', dir=parent) as temp:
+    with tempfile.TemporaryDirectory(prefix='rotation_baseline_', dir=parent) as temp:
         folder = Path(temp)
         for name in modules:
             source = subprocess.run(['git', '-c', 'safe.directory='+ROOT.parent.as_posix(), 'show',

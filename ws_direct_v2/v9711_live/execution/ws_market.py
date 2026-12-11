@@ -1324,7 +1324,7 @@ class DualMarket(DirectMarket):
         policy = self.entry_opportunities.policies.get(symbol)
         now = time.time()*1000
         if (not policy or policy.token != evidence['policy_token']
-                or not policy.bar <= now < policy.bar+cfg.BAR_MS+cfg.ENTRY_BAR_ADMISSION_GRACE_MS):
+                or not policy.bar <= now < policy.bar+cfg.BAR_MS):
             return False
         feed = self.feed_for(evidence['source'])
         clock = self._quote_clock()

@@ -107,7 +107,7 @@ class DualUnsentRetryMixin:
             ticket = self._dual_unsent_pending.pop(symbol)
             plans = ticket['plans'].values()
             if (payload.get('signal_session_id', '') != ticket['session']
-                    or not ticket['bar'] <= now*1000 < ticket['bar']+cfg.BAR_MS+cfg.ENTRY_BAR_ADMISSION_GRACE_MS
+                    or not ticket['bar'] <= now*1000 < ticket['bar']+cfg.BAR_MS
                     or not all(self._plan_retained(row) for row in plans)):
                 continue
             keys = {row['plan_key'] for row in self._dual_templates[symbol].values()}

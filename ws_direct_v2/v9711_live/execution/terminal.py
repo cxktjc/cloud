@@ -17,7 +17,7 @@ from typing import Any, Mapping
 
 from .. import config as cfg
 from .entry_diagnostics import LABELS, REASONS, unfilled_diagnosis
-from .dual_diagnostics import pair_lines, rotation_lines, RISK_LABELS
+from .dual_diagnostics import pair_lines, rotation_lines, rotation_blocker_text, RISK_LABELS
 
 
 def entry_error_line(row):
@@ -683,6 +683,9 @@ class TradeTerminalView:
                             block.append(f'        距离判断={rotation.get("reason")} '
                                          f'新组距离={rotation.get("challenger_gap")} '
                                          f'改善门槛={rotation.get("minimum_improvement")}')
+                            blocked = rotation_blocker_text(rotation)
+                            if blocked:
+                                block.append('        不参与换单的旧组: '+blocked)
                     if detail and detail.get('stage') != 'admission':
                         block.append(f'      该原因首次拦截快照={iso_ms(detail["checked_at_epoch"]*1000)} '
                                      f'{"持仓及退出锁" if "position_legs" in detail else "历史合并槽位"}={detail["reserved_slots"]}/{detail["slot_cap"]} '
@@ -704,6 +707,13 @@ class TradeTerminalView:
                             block.append(f'        占用: {occupied["symbol"]}[{occupied["strategy_leg"]}] '
                                          f'{state} 入场bar={iso(occupied["entry_bar_open_ms"])} '
                                          f'数量={occupied["quantity"]} CID={occupied["client_order_id"]}')
+                            if occupied['pending'] and 'entry_ack_observed' in occupied:
+                                block.append(f'          接单确认={occupied["entry_ack_observed"]} '
+                                             f'未知结果={occupied["fate_unknown"]} '
+                                             f'换单待撤={occupied["rotation_retiring"]} '
+                                             f'撤单请求={occupied["cancel_requested"]} '
+                                             f'状态={occupied.get("last_status")} '
+                                             f'撤单原因={occupied.get("cancel_reason")}')
                         if detail.get('slot_locks'):
                             block.append('        退出槽位锁: '+str(detail['slot_locks']))
                         if detail.get('reopen_until_epoch') or detail.get('entry_block_until_epoch'):
