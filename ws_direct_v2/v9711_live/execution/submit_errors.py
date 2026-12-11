@@ -47,12 +47,22 @@ class EntrySendGateRejection(ConfirmedSubmitRejection):
         'entry_signal_not_ready', 'entry_plan_bar_changed',
         'entry_plan_stale_at_send', 'entry_position_cap_at_send',
         'entry_sizing_changed_at_send',
+        'entry_broker_rate_limit_cooldown', 'entry_broker_reconnect_cooldown',
+        'entry_io_queue_full',
     })
 
     def __init__(self, reason, detail='', *, cancel_reason=None):
         super().__init__(f'pre-send entry gate: {reason}; request never sent' + (f' ({detail})' if detail else ''))
         self.reason = reason
         self.cancel_reason = cancel_reason
+
+
+class EntrySendDeferred(EntrySendGateRejection):
+    """Local transient gate BEFORE transport; a deadline, not unknown fate."""
+
+    def __init__(self, reason, *, retry_at_mono):
+        super().__init__(reason)
+        self.retry_at_mono = retry_at_mono
 
 
 _TRANSPORT = (

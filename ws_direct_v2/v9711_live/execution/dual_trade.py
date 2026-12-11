@@ -23,6 +23,7 @@ from .dual_book import DualBook, MAX_PENDING_GROUPS, MAX_FOLLOW_ORDERS
 from .dual_follow import DualFollowMixin
 from .dual_fill_evidence import DualFillEvidenceMixin
 from .dual_rotation import DualRotationMixin, POLICY as DUAL_GAP_POLICY
+from .dual_unsent_retry import DualUnsentRetryMixin, LOCAL_RETRY_REASONS, PLAN_FIELDS
 from .dual_diagnostics import pair_diagnostics
 from .reservation_log import ReservationLog
 from .cancel_pacing import ENTRY_CANCEL_MIN_AGE_SECONDS, ENTRY_CANCEL_INTERVAL_SECONDS
@@ -39,8 +40,9 @@ LOG = logging.getLogger('v9711.dual.trade')
 TERMINAL = {'FILLED', 'CANCELED', 'CANCELLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED'}
 
 
-class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
+class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
     def __init__(self, **kwargs):
+        self._init_unsent_retries()
         self._dual_active = False
         self._dual_fill_price_ready = True
         self._dual_last_feedback = 0.
@@ -86,7 +88,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261211-dual-vacancy-admission-frozen-v39'
+        self._runtime_source['build'] = '20261211-dual-known-unsent-retry-v40'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -113,6 +115,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         if not self._dual_active:
             return super()._next_exit_wake_delay(now=now)
         times = []
+        times.append(self._next_unsent_retry_epoch())
         times.extend(max(float(row.get('cancel_not_before_epoch') or 0),
                          float(row.get('cancel_retry_after') or 0),
                          now+max(0.,self._dual_sync_cancel_after-time.monotonic())
@@ -255,6 +258,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             self._dual_subscription_sources = self._dual_queue_templates, self._dual_policy_watched
             self.market.set_signal_subscriptions(
                 self._dual_queue_templates.keys() | self._dual_policy_watched)
+        self._restore_unsent_retries(payload, status)
         return payload, status
 
     def _dual_prices(self):
@@ -504,6 +508,10 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             self.tracked.pop(cid)
             retry = isinstance(error, (EntryQuoteUnavailable, EntrySendGateRejection))
             quote_retry = isinstance(error, EntryQuoteUnavailable) and error.retry_gate == 'quote'
+            retry_after = time.time()+max(.25,
+                getattr(error, 'retry_at_mono', 0)-time.monotonic())
+            local_retry = (isinstance(error, EntrySendGateRejection)
+                and error.reason in LOCAL_RETRY_REASONS and timing.get('send_epoch_ms') is None)
             if quote_retry:
                 # A confirmed unsent quote rejection invalidates only the
                 # observed ingress view. New evidence may retry immediately;
@@ -511,8 +519,14 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 self.market.reject_entry_quotes(row['symbol'], error.quote_watermarks)
             self.ledger.state['dual_entry_outcomes'][row['plan_key']] = dict(
                 cid=cid, status='REJECTED', retry=retry,
-                retry_after=0. if quote_retry else time.time()+.25, error=str(error),
+                retry_after=0. if quote_retry else retry_after, error=str(error),
                 signal_follow=bool(row.get('signal_follow')))
+            if local_retry:
+                session = timing.get('signal_session_id', '')
+                self.ledger.state['dual_entry_outcomes'][row['plan_key']].update(
+                    local_unsent_retry=True, retry_session=session,
+                    retry_plan={k: row[k] for k in PLAN_FIELDS})
+                self._remember_unsent_retry(row, session, retry_after)
             self.ledger.forget(symbol=row['symbol'], client_order_id=cid, order_id=row.get('order_id'))
             self._restore_dual_rotation(row)
         self.ledger.save()
@@ -817,6 +831,9 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
         if bar_ms <= 0 or bar_ms == self._dual_cleanup_bar_ms:
             return
         self._dual_cleanup_bar_ms = int(bar_ms)
+        for symbol, ticket in tuple(self._dual_unsent_pending.items()):
+            if ticket['bar'] < bar_ms:
+                self._discard_unsent_retry(symbol)
         self.session_entries.prune_before_bar(bar_ms)
         active_cids = set(self.tracked) | set(self.positions)
         active_cids.update(str(p.get('close_client_order_id')) for p in self.positions.values()
@@ -1175,6 +1192,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
                 self.ledger.save()
             self._consume_dual_rotation(symbol,entries)
             if entries:
+                self._discard_unsent_retry(symbol)
                 # Failed single-leg reservation may just have queued this
                 # candidate. Keep it for slot-release retry and avoid adding
                 # the same waiter again on every subsequent quote.
@@ -1485,6 +1503,7 @@ class DualTrade(DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, Direc
             self._check_exits(self._risk_prices(), now)
             self._retry_dual_capacity_waiters(now)
             self._retry_dual_touches(now)
+            self._retry_dual_unsent(now)
             self._continue_dual_rotation(now)
             self._publish_entry_gate()
             self._maintenance_checkpoint('entry_cancels_exits_gate')

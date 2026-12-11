@@ -18,7 +18,7 @@ import time
 from typing import Any, Callable
 
 from .. import config as cfg
-from .submit_errors import ConfirmedSubmitRejection, EntrySendGateRejection
+from .submit_errors import ConfirmedSubmitRejection, EntrySendGateRejection, EntrySendDeferred
 from .entry_quotes import QUOTE_FIELDS
 from .signal_follow import follow_send_allowed, FOLLOW_POSITION_CAP
 from .cancel_pacing import (EntryCancelPacing, ENTRY_CANCEL_INTERVAL_SECONDS,
@@ -116,6 +116,8 @@ class NetworkIO(EntryCancelPacing):
             used = sum(('cancel' if j.entry_cancel else 'query' if j.key[0] == 'query' else 'mutation') == lane
                        for j in self._jobs.values())
             capacity = self._max_entry_cancels if entry_cancel else self._max_jobs
+            if not self._closed and used >= capacity and key[0] in {'entry', 'entry_batch'}:
+                raise EntrySendDeferred('entry_io_queue_full', retry_at_mono=time.monotonic()+.25)
             if self._closed or used >= capacity:
                 raise ConfirmedSubmitRejection('local I/O queue unavailable; request never sent')
             identities = aliases or (key,)

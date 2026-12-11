@@ -12,7 +12,8 @@ import time
 from decimal import Decimal
 from typing import Any, Mapping
 
-from .submit_errors import ConfirmedSubmitRejection, EntryQuoteUnavailable, EntrySendGateRejection, require_submit_ack
+from .submit_errors import (ConfirmedSubmitRejection, EntryQuoteUnavailable, EntrySendGateRejection,
+                            EntrySendDeferred, require_submit_ack)
 from .signal_follow import follow_send_allowed
 from .dual_gate import check_dual_gate
 
@@ -92,7 +93,8 @@ class BatchEntryMixin:
                 cfg.ENTRY_BAR_ADMISSION_GRACE_MS if dual_contract else 0):
             raise ConfirmedSubmitRejection("entry order bar expired/not active before batch send")
         if time.monotonic() < self._broker_rate_limit_until_mono:
-            raise ConnectionError('trade broker rate limit cooldown; no batch request sent')
+            raise EntrySendDeferred('entry_broker_rate_limit_cooldown',
+                                    retry_at_mono=self._broker_rate_limit_until_mono)
         return detail
 
     def place_dual_limit_pair(self, requests: list[dict[str, Any]]) -> dict[str, tuple[Any, BaseException | None]]:

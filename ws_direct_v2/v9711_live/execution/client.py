@@ -24,7 +24,7 @@ from .. import config as cfg
 from ..contracts import atomic_write_json, read_json
 from ..local_poll import CachedJsonFile
 from .stream import AccountStreamView, StreamUnavailable
-from .submit_errors import ConfirmedSubmitRejection, EntryQuoteUnavailable, is_transport_error
+from .submit_errors import ConfirmedSubmitRejection, EntryQuoteUnavailable, EntrySendDeferred, is_transport_error
 from .nonblocking_io import NetworkPending
 from .batch_entry import BatchEntryMixin
 from .signal_follow import follow_send_allowed
@@ -393,10 +393,13 @@ class ExchangeClient(BatchEntryMixin):
             self._broker._broker.request_activity = self.request_activity
         return self._broker
 
-    def _ready_broker(self) -> Any:
+    def _ready_broker(self, *, entry=False) -> Any:
         """Reuse healthy sockets; managed brokers recover in the background, never replay."""
         now_mono = time.monotonic()
         if now_mono < self._broker_rate_limit_until_mono:
+            if entry:
+                raise EntrySendDeferred('entry_broker_rate_limit_cooldown',
+                                        retry_at_mono=self._broker_rate_limit_until_mono)
             raise ConnectionError('trade broker rate limit cooldown; no request sent')
         broker = self._require_broker()
         if broker is not self._io_broker:
@@ -411,6 +414,9 @@ class ExchangeClient(BatchEntryMixin):
             return broker
         if self._broker_reconnect_needed:
             if now_mono < self._broker_reconnect_after_mono:
+                if entry:
+                    raise EntrySendDeferred('entry_broker_reconnect_cooldown',
+                                            retry_at_mono=self._broker_reconnect_after_mono)
                 raise ConnectionError('trade WS reconnect cooldown; no request sent')
             try:
                 broker.reconnect()
@@ -479,6 +485,9 @@ class ExchangeClient(BatchEntryMixin):
                                           ws_only=ws_only, **kwargs), priority=5)
         if self.network_io is not None and self.network_io.in_worker():
             if time.monotonic() < self._broker_rate_limit_until_mono:
+                if method == 'place_order' and before_send is not None:
+                    raise EntrySendDeferred('entry_broker_rate_limit_cooldown',
+                                            retry_at_mono=self._broker_rate_limit_until_mono)
                 raise ConnectionError('trade broker rate limit cooldown; no request sent')
             lane = self._worker_transport()
             try:
@@ -487,7 +496,7 @@ class ExchangeClient(BatchEntryMixin):
             except Exception as exc:
                 self._record_rate_limit(exc)
                 raise
-        broker = self._ready_broker()
+        broker = self._ready_broker(entry=method == 'place_order' and before_send is not None)
         checked = getattr(type(broker), 'place_order_checked', None)
         checked_entry = method == 'place_order' and callable(checked)
         if before_send is not None and not checked_entry:

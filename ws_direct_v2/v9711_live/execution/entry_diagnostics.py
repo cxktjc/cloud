@@ -46,6 +46,9 @@ LABELS = {
     'confirmed_absent': '原委托结果不明，后续查询确认不存在（不等同于未发送）',
 }
 REASONS = {
+    'entry_broker_rate_limit_cooldown': '本地发单冷却，尚未发送；到期后重新检查',
+    'entry_broker_reconnect_cooldown': '本地重连冷却，尚未发送；到期后重新检查',
+    'entry_io_queue_full': '本地下单I/O队列暂满，尚未发送；稍后重新检查',
     'tradfi_agreement_required': '账户未签署 TradFi 合约协议',
     'symbol_reduce_only': '币对触发仓位风控，当前方向只允许减仓',
     'quote_gate': '发单前报价未通过检查',
