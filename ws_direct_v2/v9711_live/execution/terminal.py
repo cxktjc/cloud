@@ -839,7 +839,8 @@ class TradeTerminalView:
                          '普通/补挂撤单按绝对相对价差近→远，前笔返回后间隔1.5s；'
                          f'执行中={", ".join(pacing.get("active", ())) or "(空)"} '
                          f'排队={len(pacing.get("queued") or [])}；'
-                         '普通单3m到期立即登记、单笔串行发送；Signal腿到期及风控/平仓撤单立即优先。')
+                         '普通单3m到期同币最多10张合批、跨币连续串行，不等1.5s；'
+                         'Signal腿到期及风控/平仓撤单立即优先。')
         elif pacing:
             active = ', '.join(pacing.get('active', ())) or '(空)'
             queued = pacing.get('queued') or []

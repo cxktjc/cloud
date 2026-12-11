@@ -304,6 +304,15 @@ def _ts(ms: Any) -> str:
         return "--"
 
 
+def rest_cancel_order_batch(api_key, api_secret, symbol, client_ids, *, recv_window, request_timeout):
+    """DELETE /fapi/v1/batchOrders: one symbol, 1..10 original client IDs."""
+    if not symbol or not 1 <= len(client_ids) <= 10 or not all(client_ids) or len(set(client_ids)) != len(client_ids):
+        raise ValueError('batch cancel requires one symbol and 1..10 unique CIDs')
+    return _rest_signed_request('DELETE', '/fapi/v1/batchOrders', api_key, api_secret,
+        {'symbol': str(symbol).upper(), 'origClientOrderIdList': json.dumps(list(client_ids), separators=(',', ':'))},
+        recv_window, request_timeout=request_timeout)
+
+
 def rest_place_order_batch(
     api_key: str,
     api_secret: str,

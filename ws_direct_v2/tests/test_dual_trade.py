@@ -33,8 +33,9 @@ class DualTradeTests(unittest.TestCase):
         self.trade.view = Mock()
         self.trade.client.query_exact_order = Mock(side_effect=lambda ledger, **kw:
             (deepcopy(self.orders.get(kw['client_order_id'])), kw['client_order_id'] in self.orders))
-        self.orders, self.batches, self.closes = {}, [], []
+        self.orders, self.batches, self.closes, self.cancel_batches = {}, [], [], []
         self.trade.client._post_batch_orders = Mock(side_effect=self.batch)
+        self.trade.client._delete_batch_orders = Mock(side_effect=self.cancel_batch)
         self.trade.client.place_market_close = Mock(side_effect=self.close)
         self.trade.client.cancel = Mock(side_effect=self.cancel)
         self.addCleanup(self.trade.shutdown_io)
@@ -75,6 +76,11 @@ class DualTradeTests(unittest.TestCase):
         result = dict(self.orders[kw['client_order_id']], status='CANCELED')
         self.orders[kw['client_order_id']] = result
         return result
+
+    def cancel_batch(self, symbol, cids):
+        self.cancel_batches.append((symbol, list(cids)))
+        return [self.cancel(symbol=symbol, client_order_id=cid) if cid in self.orders else
+                dict(code=-2011, msg='Unknown order sent.') for cid in reversed(cids)]
 
     def event(self, symbol='N0USDT', price=1.001):
         self.trade.market.update(symbol, str(price), int(self.case.now*1000))

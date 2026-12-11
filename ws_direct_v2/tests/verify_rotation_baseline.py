@@ -35,25 +35,31 @@ def main():
     parent.mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(ROOT))
     import v9711_live.execution as package
+    import v9711_live.exchange as exchange
     modules = ('dual_book', 'dual_trade', 'dual_rotation', 'dual_diagnostics',
                'entry_opportunities', 'ws_market', 'cancel_pacing', 'dual_gate',
-               'dual_unsent_retry', 'batch_entry', 'client', 'terminal')
+               'dual_unsent_retry', 'batch_entry', 'client', 'terminal', 'nonblocking_io')
     hashes = {}
     baseline_xml = args.output.with_suffix('.xml')
     with tempfile.TemporaryDirectory(prefix='rotation_baseline_', dir=parent) as temp:
         folder = Path(temp)
-        for name in modules:
-            source = subprocess.run(['git', '-c', 'safe.directory='+ROOT.parent.as_posix(), 'show',
-                f'{args.revision}:ws_direct_v2/v9711_live/execution/{name}.py'],
-                cwd=ROOT, check=True, capture_output=True).stdout
-            (folder/(name+'.py')).write_bytes(source)
-            hashes[name] = hashlib.sha256(source).hexdigest()
-        package.__path__.insert(0, str(folder))
+        overlays = ((package, 'execution', modules), (exchange, 'exchange', ('binance_futures_trade_ws',)))
+        for target, directory, names in overlays:
+            destination = folder/directory
+            destination.mkdir()
+            for name in names:
+                source = subprocess.run(['git', '-c', 'safe.directory='+ROOT.parent.as_posix(), 'show',
+                    f'{args.revision}:ws_direct_v2/v9711_live/{directory}/{name}.py'],
+                    cwd=ROOT, check=True, capture_output=True).stdout
+                (destination/(name+'.py')).write_bytes(source)
+                hashes[directory+'/'+name] = hashlib.sha256(source).hexdigest()
+            target.__path__.insert(0, str(destination))
         try:
             status = pytest.main(['-q', '-p', 'no:cacheprovider', '--tb=no',
                 '--junitxml='+str(baseline_xml), *nodes])
         finally:
-            package.__path__.remove(str(folder))
+            for target, directory, _ in overlays:
+                target.__path__.remove(str(folder/directory))
     same = failures(baseline_xml) == nodes
     result = dict(revision=args.revision, nodes=nodes, failed_nodes=len(nodes),
                   all_failures_reproduced=same and status == 1, source_hashes=hashes)

@@ -44,6 +44,8 @@ class _Job:
     error: BaseException | None = None
     ready: Any = None
     cancel_not_before: float = float('-inf')
+    cancel_batch_work: Callable | None = None
+    cancel_batch_request: dict | None = None
 
 
 class NetworkIO(EntryCancelPacing):
@@ -105,8 +107,15 @@ class NetworkIO(EntryCancelPacing):
     def submit(self, key: tuple, work: Callable[[], Any], *, priority: int,
                done: Callable[[Any, BaseException | None], None] | None = None,
                aliases: tuple[tuple, ...] = (), entry_cancel: bool = False,
-               ready: Any = None, entry_cancel_delay: float = 0.) -> bool:
+               ready: Any = None, entry_cancel_delay: float = 0.,
+               cancel_batch_work: Callable | None = None, cancel_batch_request: dict | None = None) -> bool:
         self._assert_owner()
+        if ((cancel_batch_work is None) != (cancel_batch_request is None)
+                or cancel_batch_request is not None and (not entry_cancel or aliases
+                    or key[0] != 'cancel' or len(key) < 3
+                    or cancel_batch_request.get('symbol') != key[1]
+                    or cancel_batch_request.get('client_order_id') != key[2])):
+            raise ValueError('expiry batch metadata must match one exact entry cancel')
         with self._condition:
             if key in self._jobs or key in self._aliases:
                 return False
@@ -125,7 +134,9 @@ class NetworkIO(EntryCancelPacing):
             self._jobs[key] = _Job(key, work, done, priority, symbols, aliases,
                                    entry_cancel=bool(entry_cancel), ready=ready,
                                    cancel_not_before=(self._entry_cancel_clock() + entry_cancel_delay
-                                                      if entry_cancel and entry_cancel_delay > 0 else float('-inf')))
+                                                      if entry_cancel and entry_cancel_delay > 0 else float('-inf')),
+                                   cancel_batch_work=cancel_batch_work,
+                                   cancel_batch_request=dict(cancel_batch_request) if cancel_batch_request is not None else None)
             if key[0] == 'query':
                 self._valid_query_keys = None
                 self._query_keys.add(key)
@@ -318,7 +329,7 @@ class NetworkIO(EntryCancelPacing):
                 continue
             if job.entry_cancel:
                 if not cancel_checked:
-                    next_cancel = self._next_entry_cancel()
+                    next_cancel = self._next_entry_cancel(busy=busy)
                     cancel_checked = True
                 if job is not next_cancel:
                     deferred.append(ticket)
@@ -342,7 +353,7 @@ class NetworkIO(EntryCancelPacing):
         busy = set().union(*(job.symbols for job in self._jobs.values()
             if job.state == 'running' or job.state == 'done' and job.done is not None
             or job.state == 'queued' and job.ready is not None and not job.ready.done()))
-        next_cancel = self._next_entry_cancel()
+        next_cancel = self._next_entry_cancel(busy=busy)
         eligible = [job for job in queued if (job.ready is None or job.ready.done()) and not job.symbols & busy
                     and (not job.entry_cancel or job is next_cancel)]
         query_slots = max(0, self._query_workers-sum(j.key[0] == 'query' and j.state == 'running'
@@ -384,18 +395,31 @@ class NetworkIO(EntryCancelPacing):
                         self._condition.wait(timeout=self._entry_cancel_timeout())
                     if self._closed:
                         return
-                    job.state = 'running'
+                    members = self._expiry_cancel_members(job)
+                    for member in members:
+                        member.state = 'running'
                 try:
-                    value, error = job.work(), None
+                    if job.cancel_batch_request is not None:
+                        values = job.cancel_batch_work([dict(m.cancel_batch_request) for m in members])
+                        outcomes = []
+                        for member in members:
+                            outcome = values.get(member.key[2]) if isinstance(values, dict) else None
+                            if (not isinstance(outcome, (tuple, list)) or len(outcome) != 2
+                                    or outcome[1] is not None and not isinstance(outcome[1], BaseException)):
+                                outcome = (None, RuntimeError('batch cancel outcome missing/malformed'))
+                            outcomes.append(outcome)
+                    else:
+                        outcomes = [(job.work(), None)]
                 except BaseException as exc:
-                    value, error = None, exc
+                    outcomes = [(None, exc) for _ in members]
                 with self._condition:
                     self._entry_cancel_completed(job)
-                    job.value, job.error, job.state = value, error, 'done'
-                    if job.done is not None:
-                        self._completed_callbacks.set()
+                    for member, (value, error) in zip(members, outcomes):
+                        member.value, member.error, member.state = value, error, 'done'
+                        if member.done is not None:
+                            self._completed_callbacks.set()
                     self._wake_queued()
-                if job.done is not None and self._owner_wake is not None:
+                if any(m.done is not None for m in members) and self._owner_wake is not None:
                     self._owner_wake()
 
         finally:
@@ -542,7 +566,8 @@ class NetworkTradeMixin:
                      done: Callable[[Any, BaseException | None], None], *, priority: int,
                      entry_request: dict[str, Any] | None = None,
                      aliases: tuple[tuple, ...] = (), entry_cancel: bool = False,
-                     entry_cancel_delay: float = 0.) -> None:
+                     entry_cancel_delay: float = 0.,
+                     cancel_batch_work: Callable | None = None, cancel_batch_request: dict | None = None) -> None:
         if entry_request is not None and self._entry_plan_buffer is not None:
             self._entry_plan_buffer.append((key, work, done, dict(entry_request)))
             return
@@ -604,7 +629,8 @@ class NetworkTradeMixin:
         try:
             self._network_io.submit(key, work, priority=priority, done=complete,
                                     aliases=aliases, entry_cancel=entry_cancel, ready=barrier,
-                                    entry_cancel_delay=entry_cancel_delay)
+                                    entry_cancel_delay=entry_cancel_delay,
+                                    cancel_batch_work=cancel_batch_work, cancel_batch_request=cancel_batch_request)
         except ConfirmedSubmitRejection as exc:
             complete(None, exc)
 

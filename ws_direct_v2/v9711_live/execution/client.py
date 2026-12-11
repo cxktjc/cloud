@@ -28,6 +28,7 @@ from .submit_errors import (ConfirmedSubmitRejection, EntryQuoteUnavailable, Ent
                             EntrySendGateRejection, is_transport_error)
 from .nonblocking_io import NetworkPending
 from .batch_entry import BatchEntryMixin
+from .batch_cancel import BatchCancelMixin
 from .signal_follow import follow_send_allowed
 from .order_identity import matches_order_identity
 from .entry_timing import EntrySendProbe
@@ -345,7 +346,7 @@ class OwnershipLedger:
         self.save()
 
 
-class ExchangeClient(BatchEntryMixin):
+class ExchangeClient(BatchCancelMixin, BatchEntryMixin):
     """Thin adapter over the repository's synchronous Binance WS broker."""
 
     def __init__(self, *, enabled: bool = cfg.TRADE_ENABLED,

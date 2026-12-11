@@ -21,6 +21,7 @@ from ..dual_signal import EXECUTION_MODE
 from ..local_poll import CachedJsonFile
 from .dual_book import DualBook, MAX_PENDING_GROUPS, MAX_FOLLOW_ORDERS, MAX_ROTATION_RETIRING_GROUPS
 from .dual_follow import DualFollowMixin
+from .dual_expiry import DualExpiryCancelMixin
 from .dual_fill_evidence import DualFillEvidenceMixin
 from .dual_rotation import DualRotationMixin, POLICY as DUAL_GAP_POLICY, MIN_ROTATION_GROUPS
 from .dual_unsent_retry import DualUnsentRetryMixin, LOCAL_RETRY_REASONS, PLAN_FIELDS
@@ -40,7 +41,7 @@ LOG = logging.getLogger('v9711.dual.trade')
 TERMINAL = {'FILLED', 'CANCELED', 'CANCELLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED'}
 
 
-class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
+class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualExpiryCancelMixin, DualFillEvidenceMixin, DualFollowMixin, DirectTrade):
     def __init__(self, **kwargs):
         self._init_unsent_retries()
         self._dual_active = False
@@ -89,7 +90,7 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261211-dual-resume-before-admission-v45'
+        self._runtime_source['build'] = '20261211-dual-bar-expiry-batch-cancel-v46'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -640,31 +641,39 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             previous == 'order_bar_expired' and urgent_reason != previous))
         if urgent_changed:
             row.update(cancel_not_before_epoch=now, cancel_urgent_reason=urgent_reason)
+            if urgent_reason == 'order_bar_expired':
+                row.pop('cancel_retry_after', None)  # First expiry overrides a pre-bar ordinary retry timer.
             self.session_entries.timings.outcome(cid, cancel_override_reason=urgent_reason)
         if first_request:
             self.session_entries.timings.outcome(cid,cancel_reason=reason)
         paced = row.get('cancel_urgent_reason') in (None, 'order_bar_expired')
+        expiry = row.get('cancel_urgent_reason') == 'order_bar_expired' and not row.get('signal_follow')
+        request = (dict(symbol=row['symbol'],client_order_id=cid,order_id=row.get('order_id'),
+                        qty=row['qty'], rotation_retiring=bool(row.get('rotation_retiring'))) if expiry else None)
         if first_request or urgent_changed:
             self.ledger.save()
             self._publish_entry_gate()
+        if expiry and not self.ledger.owns_client(cid):
+            LOG.error('refusing expiry batch for unowned CID symbol=%s cid=%s', row['symbol'], cid)
+            return
         if self._network_io is not None and self._network_io.contains(key):
-            if urgent_changed and not paced:
+            if expiry:
+                self._network_io.promote_expiry_cancel(key, self._send_expiry_cancel_batch, request)
+            elif urgent_changed and not paced:
                 self._network_io.expedite_entry_cancel(key)
             return
         if now < max(float(row.get('cancel_not_before_epoch') or 0),
                      float(row.get('cancel_retry_after') or 0)):
             return  # Owner timer; no sleeping worker and no new registration/send permission.
-        if paced and self._network_io is None and time.monotonic() < self._dual_sync_cancel_after:
+        if paced and not expiry and self._network_io is None and time.monotonic() < self._dual_sync_cancel_after:
             return
         row['cancel_retry_after'] = now+5.
         self.ledger.save()
+        if expiry and self._network_io is None:
+            self._queue_sync_expiry_cancel(request)
+            return
         def complete(value, error):
-            if isinstance(value, dict) and value.get('_cancel_not_sent'):
-                return  # Exact entry filled/retired while this cancel was queued.
-            if error is None and isinstance(value, dict):
-                self._entry_result(cid, value)
-            elif error:
-                LOG.warning('dual exact cancel pending cid=%s error=%s', cid, error)
+            self._complete_entry_cancel(cid, value, error)
         def send():
             self.session_entries.timings.mark(cid, 'cancel_send')
             try:
@@ -672,7 +681,8 @@ class DualTrade(DualUnsentRetryMixin, DualRotationMixin, DualFillEvidenceMixin, 
             finally:
                 if paced and self._network_io is None:
                     self._dual_sync_cancel_after = time.monotonic()+ENTRY_CANCEL_INTERVAL_SECONDS
-        self._run_network(key, send, complete, priority=30 if paced else 0, entry_cancel=paced)
+        self._run_network(key, send, complete, priority=30 if paced else 0, entry_cancel=paced,
+            cancel_batch_work=self._send_expiry_cancel_batch if expiry else None, cancel_batch_request=request)
 
     def _enforce_position_cap(self, *, prices=None):
         # Pending orders have no actual exposure. Never revalue all resting

@@ -138,11 +138,14 @@ class BoundedRotationTests(unittest.TestCase):
         clock, calls = [100.], []
         io = NetworkIO(workers=3, cancel_clock=lambda: clock[0])
         self.trade._network_io = self.trade.client.network_io = io
-        original = self.h.cancel
-        def cancel(**kw):
-            calls.append((kw['symbol'], kw['client_order_id'], clock[0]))
-            return original(**kw)
-        self.trade.client.cancel.side_effect = cancel
+        release = threading.Event()
+        self.addCleanup(release.set)
+        def cancel(symbol, ids):
+            calls.append((symbol, list(ids), clock[0]))
+            if len(calls) == 2 and not release.wait(2):
+                raise TimeoutError('offline second batch not released')
+            return self.h.cancel_batch(symbol, ids)
+        self.trade.client._delete_batch_orders.side_effect = cancel
         with self.trade.entry_cancel_plan():
             for cid, row in list(self.trade.tracked.items()):
                 if row['symbol'] in ('N0USDT', 'N8USDT', 'N9USDT'):
@@ -155,19 +158,17 @@ class BoundedRotationTests(unittest.TestCase):
                     return
                 threading.Event().wait(.001)
             self.fail('offline expired-slot cancellation did not finish')
-        until(lambda: len(calls) == 1 and calls[0][1] not in self.trade.tracked)
+        until(lambda: len(calls) == 2 and all(cid not in self.trade.tracked for cid in calls[0][1]))
         self.assertEqual(calls[0][0], 'N8USDT')
-        clock[0] = 101.499
-        with io._condition:
-            self.assertIsNone(io._next_entry_cancel())
-        clock[0] = 101.5
-        with io._condition:
-            io._condition.notify_all()
-        until(lambda: len(calls) == 2 and calls[1][1] not in self.trade.tracked)
-        self.assertEqual([c[0] for c in calls], ['N8USDT', 'N8USDT'])
-        self.assertEqual([c[2] for c in calls], [100., 101.5])
+        self.assertEqual([c[0] for c in calls], ['N8USDT', 'N9USDT'])
+        self.assertEqual([c[2] for c in calls], [100., 100.])
         self.assertEqual(len(self.trade.dual_book.pending_groups()), 7)
         self.assertEqual(len(self.trade.dual_book.rotation_backlog_groups()), 8)
+        release.set()
+        until(lambda: len(calls) == 3 and all(cid not in self.trade.tracked for cid in calls[2][1]))
+        self.assertEqual(calls[2][0], 'N0USDT')
+        self.assertEqual(len(self.trade.dual_book.pending_groups()), 6)
+        self.assertEqual(len(self.trade.dual_book.rotation_backlog_groups()), 7)
 
 
 if __name__ == '__main__':

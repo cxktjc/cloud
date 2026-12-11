@@ -206,18 +206,22 @@ class DualFillEvidenceTests(unittest.TestCase):
         io=NetworkIO(workers=2,cancel_clock=time.perf_counter)
         self.trade._network_io=self.trade.client.network_io=io
         base=next(cid for cid,row in self.trade.tracked.items() if row['strategy_leg']=='BASE')
-        self.trade.client.cancel=Mock(side_effect=lambda **kw:self.result()
-            if kw['client_order_id']==self.cid else dict(self.h.orders[base],status='CANCELED'))
-        self.trade._cancel_entry(self.cid,'order_bar_expired')
-        self.trade._cancel_entry(base,'order_bar_expired')
+        self.trade.client._delete_batch_orders=Mock(side_effect=lambda symbol, ids:
+            [self.result() if cid==self.cid else dict(self.h.orders[base],status='CANCELED') for cid in ids])
+        with self.trade.entry_cancel_plan():
+            self.trade._cancel_entry(self.cid,'order_bar_expired')
+            self.trade._cancel_entry(base,'order_bar_expired')
         until=time.perf_counter()+2
         while time.perf_counter()<until:
             self.trade._drain_network()
             if not io.contains(('cancel','N0USDT',self.cid)) and base not in self.trade.tracked:break
             threading.Event().wait(.001)
         self.assertNotIn(base,self.trade.tracked)
-        self.assertEqual(self.trade.client.cancel.call_count,2)
+        self.trade.client.cancel.assert_not_called()
+        self.trade.client._delete_batch_orders.assert_called_once()
+        self.assertEqual(set(self.trade.client._delete_batch_orders.call_args.args[1]), {self.cid,base})
         self.assertIn(self.cid,self.trade.tracked)
+        self.assertEqual(self.trade.tracked[self.cid]['entry_fill_pending']['quantity'],10.)
 
     def test_close_fill_without_average_retains_close_identity_without_resubmission(self):
         self.h.fill('NEW')

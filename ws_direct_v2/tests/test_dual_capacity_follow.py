@@ -180,6 +180,7 @@ class DualCapacityFollowTests(unittest.TestCase):
         self.h.event()
         cid,row = next((k,r) for k,r in self.trade.tracked.items() if r['strategy_leg']=='NEW')
         original = deepcopy(row)
+        base = next(k for k,r in self.trade.tracked.items() if r['strategy_leg']=='BASE')
         target = self.target(bar=self.h.case.bar)
         self.h.case.bar += cfg.BAR_MS
         self.h.case.now = self.h.case.bar/1000+1
@@ -191,7 +192,8 @@ class DualCapacityFollowTests(unittest.TestCase):
         self.assertEqual(len(self.singles),0)
         self.assertEqual(self.trade.dual_book.follow_count(),1)
         self.assertEqual(len(self.trade.dual_book.pending_groups()),0)
-        self.assertEqual(self.trade.client.cancel.call_count,1)  # Only expired BASE.
+        self.trade.client.cancel.assert_not_called()
+        self.assertEqual(self.h.cancel_batches, [('N0USDT', [base])])  # Follow NEW is not cancelled.
 
     def test_expired_base_future_target_and_already_filled_leg_do_not_follow(self):
         self.h.event()

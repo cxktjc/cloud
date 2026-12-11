@@ -1,8 +1,9 @@
 """Distance-ranked entry cancellations without sleeps or worker reservation.
 
 Only entry-order cancels opt in. Exit/QUEUE safety cancels, queries and entries
-keep their own network lanes. One paced cancel is in flight at a time, then a
-monotonic 1.5s quiet period starts AFTER its request returns (success or failure).
+keep their own network lanes. Ordinary cancels have one request in flight then
+1.5s quiet AFTER its response. Expired ordinary entries instead use serial
+same-symbol batches without that quiet period.
 All shared scheduler metadata is protected by NetworkIO's condition lock.
 """
 from __future__ import annotations
@@ -80,6 +81,7 @@ class EntryCancelPacing:
             if job is None or job.state != 'queued' or not job.entry_cancel:
                 return False
             job.entry_cancel = False
+            job.cancel_batch_work = job.cancel_batch_request = None
             job.priority = 0
             job.cancel_not_before = float('-inf')
             self._heap = [(0 if ticket[2] == key else ticket[0], ticket[1], ticket[2])
@@ -106,21 +108,58 @@ class EntryCancelPacing:
             # only one leg from every group would release no group capacity.
             return (0, 0., str(job.key[1]), str(job.key[2]))
         # Then drain retirement credits before other ordinary cancellations.
-        # All three ranks stay WITHIN the same paced lane and its 1.5s gate.
+        # Ordinary jobs keep the 1.5s gate; expiry batches use the same ranking.
         return (1 if row.get('rotation_retiring') else 2,
                 self._entry_cancel_distance(job), str(job.key[1]), str(job.key[2]))
 
-    def _next_entry_cancel(self):
+    @staticmethod
+    def _is_expiry_cancel(job):
+        return getattr(job, 'cancel_batch_request', None) is not None
+
+    def promote_expiry_cancel(self, key, work, request):
+        """Promote only queued work; a running exact cancel is never duplicated."""
+        self._assert_owner()
+        with self._condition:
+            job = self._jobs.get(key)
+            if job is None or job.state != 'queued' or not job.entry_cancel:
+                return False
+            job.cancel_batch_work, job.cancel_batch_request = work, dict(request)
+            job.cancel_not_before = float('-inf')
+            self._wake_queued()
+            return True
+
+    def _expiry_cancel_members(self, job):
+        if not self._is_expiry_cancel(job):
+            return [job]
+        now = self._entry_cancel_clock()
+        others = [j for j in self._jobs.values() if j is not job and j.entry_cancel
+                  and j.state == 'queued' and self._is_expiry_cancel(j) and j.key[1] == job.key[1]
+                  and j.cancel_not_before <= now and (j.ready is None or j.ready.done())]
+        return [job, *sorted(others, key=self._entry_cancel_key)[:9]]
+
+    def _next_entry_cancel(self, *, busy=frozenset()):
         if self._entry_cancel_hold:
             return None
+        now = self._entry_cancel_clock()
+        # One expiry HTTP request at a time, at most ten same-symbol members.
+        # It bypasses only the ordinary 1.5s interval, not symbol ownership or
+        # owner accounting of the previous batch. Entries/closes keep workers.
+        expiry_running = any(j.entry_cancel and self._is_expiry_cancel(j)
+                             and j.state in {'running', 'done'} for j in self._jobs.values())
+        if not expiry_running:
+            expiry = [j for j in self._jobs.values() if j.entry_cancel and j.state == 'queued'
+                      and self._is_expiry_cancel(j) and j.cancel_not_before <= now
+                      and (j.ready is None or j.ready.done()) and not j.symbols & busy]
+            if expiry:
+                return min(expiry, key=self._entry_cancel_key)
         if any(job.entry_cancel and job.state in {'running', 'done'}
                for job in self._jobs.values()):
             return None  # wait only this cancel lane, never unrelated network work
-        now = self._entry_cancel_clock()
         if now < self._entry_cancel_after:
             return None
         queued = [job for job in self._jobs.values()
-                  if job.entry_cancel and job.state == 'queued' and job.cancel_not_before <= now]
+                  if job.entry_cancel and not self._is_expiry_cancel(job)
+                  and job.state == 'queued' and job.cancel_not_before <= now]
         return min(queued, key=self._entry_cancel_key) if queued else None
 
     def _entry_cancel_timeout(self) -> float | None:
@@ -130,14 +169,15 @@ class EntryCancelPacing:
                for job in self._jobs.values()):
             return None
         earliest = min((job.cancel_not_before for job in self._jobs.values()
-                        if job.entry_cancel and job.state == 'queued'), default=None)
+                        if job.entry_cancel and not self._is_expiry_cancel(job)
+                        and job.state == 'queued'), default=None)
         if earliest is None:
             return None
         delay = max(self._entry_cancel_after, earliest) - self._entry_cancel_clock()
         return delay if delay > 0 else None
 
     def _entry_cancel_completed(self, job) -> None:
-        if job.entry_cancel:
+        if job.entry_cancel and not self._is_expiry_cancel(job):
             self._entry_cancel_after = self._entry_cancel_clock() + self._entry_cancel_interval
 
     def _entry_cancel_health(self) -> dict[str, Any]:
@@ -148,6 +188,7 @@ class EntryCancelPacing:
         return {
             'interval_seconds': self._entry_cancel_interval,
             'policy': 'expired_ordinary_group_first_then_rotation_retiring_then_distance; serial; interval_after_response',
+            'expiry_policy': 'same_symbol_max10; serial_batches; no_ordinary_interval; exact_member_outcomes',
             'active': [str(j.key[1]) for j in self._jobs.values()
                        if j.entry_cancel and j.state in {'running', 'done'}],
             'queued': [dict(symbol=str(j.key[1]), client_order_id=str(j.key[2]),
