@@ -4,7 +4,7 @@ Actionable transitions are retained. Unrelated unowned far prices can finish
 their stateless comparison on ingress. A symbol's queued/in-flight updates
 always run before its crossing. Consumers retain all final admission guards.
 """
-from collections import deque
+from collections import OrderedDict, deque
 import heapq
 import itertools
 import queue
@@ -34,6 +34,8 @@ class QuoteQueue(queue.Queue):
         self._queued_at_ns = {}
         self._screened = {}
         self._rescreen = {}
+        self._pressure_latest = OrderedDict()
+        self.pressure_replayed = self.pressure_replaced = 0
         self._force_owner_epochs = {}
         self._force_owner_pending = set()
         self._admission_gaps = {}
@@ -81,7 +83,7 @@ class QuoteQueue(queue.Queue):
             self.unfinished_tasks += 1
             self.not_empty.notify()
 
-    def put_quote(self, item, complete_far, *, price=None):
+    def put_quote(self, item, complete_far, *, price=None, defer_full=False):
         """Stateless comparison, atomic with policy and symbol ownership.
 
         Both sources share a symbol bucket. Pending/in-flight updates retain
@@ -94,7 +96,9 @@ class QuoteQueue(queue.Queue):
                 priority = max(priority, 1)
             if (self._screen_ingress and self._enabled and self._thresholds and item.valid
                     and item.symbol not in self._watched and not force_owner
-                    and not priority):
+                    and not priority and not (self._pressure_latest and any(
+                        (item.symbol, source) in self._pressure_latest
+                        for source in ('tick', 'bid0', 'bookTicker', *self.refresh_quotes)))):
                 bucket = self.queue.get(item.symbol)
                 if bucket is None and item.symbol not in self._inflight and complete_far(item):
                     key = item.symbol, item.source
@@ -115,7 +119,20 @@ class QuoteQueue(queue.Queue):
                         self._observe_bar_peak(item)
                         return False
             if self.maxsize > 0 and self._qsize() >= self.maxsize:
-                raise queue.Full
+                if not defer_full:
+                    raise queue.Full
+                # The mailbox already holds qualifying lows/touches. Also
+                # restore the last live state (including rebound/invalidation)
+                # after saturation, in arrival order across sources.
+                if not getattr(item, 'observation_only', False):
+                    key = item.symbol, item.source
+                    self._screened.pop(key, None)
+                    self._rescreen.pop(key, None)
+                    if key in self._pressure_latest:
+                        self.pressure_replaced += 1
+                        self._pressure_latest.move_to_end(key)
+                    self._pressure_latest[key] = item
+                return None
             self._put(item, priority=priority)
             if force_owner:
                 self._force_owner_pending.discard(item.symbol)
@@ -141,6 +158,9 @@ class QuoteQueue(queue.Queue):
     def discard_source(self, source, *, preserve_touch=False):
         with self.not_full:
             removed = 0
+            for key, frame in tuple(self._pressure_latest.items()):
+                if frame.source == source and not (preserve_touch and frame.touch):
+                    del self._pressure_latest[key]
             for key, bucket in tuple(self.queue.items()):
                 for _, item, _ in bucket[0]:
                     if (item is not None and item.source == source
@@ -161,6 +181,8 @@ class QuoteQueue(queue.Queue):
                 for key in self.queue:
                     self._push_head(key)
                 self._compact()
+                while self._pressure_latest and self._length < self.maxsize:
+                    self._restore_pressure_frame()
                 self.not_full.notify_all()
             return removed
 
@@ -314,6 +336,13 @@ class QuoteQueue(queue.Queue):
                 heapq.heappop(self._crossings)
         return self._urgent_key(), False
 
+    def _restore_pressure_frame(self):
+        _, frame = self._pressure_latest.popitem(last=False)
+        self._put(frame)
+        self.unfinished_tasks += 1
+        self.pressure_replayed += 1
+        self.not_empty.notify()
+
     def _get(self):
         key, crossing = self._next_priority_key()
         self._crossing_run = self._crossing_run + 1 if crossing else 0
@@ -337,6 +366,8 @@ class QuoteQueue(queue.Queue):
             self._push_head(key)
         else:
             del self.queue[key]
+        if self._pressure_latest:
+            self._restore_pressure_frame()
         self._compact()
         return item
 

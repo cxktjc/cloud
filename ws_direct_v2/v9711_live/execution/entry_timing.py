@@ -33,6 +33,10 @@ class EntryTimings:
             return (self._order_revision, tuple(self._skip_plan_versions.get(
                 (row['symbol'],row['entry_bar_open_ms'],row['signal_session_id']),0) for row in entries))
 
+    def plan_version(self, symbol, bar, session):
+        # Skip records are only changed by the owner, not network workers.
+        return self._skip_plan_versions.get((symbol, bar, session))
+
     def _skip_plan_changed(self, key):
         plan = key[:3]
         self._skip_plan_versions[plan] = self.revision+1
@@ -327,7 +331,7 @@ class EntryTimings:
                 self._order_revision += 1
                 self._summary_cache = None
         return removed
-    def skipped(self, symbol, row, session, reason, *, details_factory=None):
+    def skipped(self, symbol, row, session, reason, *, details_factory=None, readonly=False):
         try:
             bar = int(row.get('order_bar_open_ms') or 0)
         except (ValueError, TypeError, OverflowError):
@@ -352,7 +356,9 @@ class EntryTimings:
                 self._skip_evidence.pop(evicted,None)
                 self._skip_plan_changed(evicted)
             self.revision += 1
-            return copy.deepcopy(record)
+            # Internal ReservationLog only reads frozen evidence. Public
+            # consumers still receive their own copy.
+            return record if readonly else copy.deepcopy(record)
 
     def summary(self):
         fields = ('received', 'event_received', 'dequeued', 'decision', 'registered', 'worker',

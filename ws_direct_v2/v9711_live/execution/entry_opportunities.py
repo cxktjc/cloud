@@ -270,7 +270,7 @@ class EntryOpportunities:
                     self._opening[tick.symbol, tick.source] = tick, source_epoch, previous
                     return False
                 policy = self.policies.get(tick.symbol)
-        if (not self.enabled or not self._publication[2] or not policy or not tick.valid
+        if (not self.enabled or not self._publication or not self._publication[2] or not policy or not tick.valid
                 or (tick.received_ns < policy.cutoff_ns and opening_policy is not policy)
                 or not policy.bar <= tick.received_epoch_ms < policy.bar+cfg.BAR_MS
                 or tick.symbol in self._settled_symbols):

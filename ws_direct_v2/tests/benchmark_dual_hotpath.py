@@ -73,7 +73,7 @@ def feedback_case(case, market, runs, profile_path):
             pending_groups=shown['pending_group_count'], gross_exposure=shown['gross_exposure']))
 
 
-def owner_case(trade_class, market_class, frames, scenario, profile_path=None, rate=0):
+def owner_case(trade_class, market_class, frames, scenario, profile_path=None, rate=0, *, shock_symbols=0):
     with patch.object(fixture,'DualTrade',trade_class):
         case=fixture.DualTradeTests('test_same_symbol_pair_is_one_batch_with_two_recoverable_identities')
         case.setUp()
@@ -151,6 +151,7 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
         initial={key:sum(feed.counts.get(key,0) for feed in market.quote_feeds)
                  for key in ('received','decided','screened_far','rejected_backlog','overflow')}
         raws=[]
+        expected_shocks=0
         hot = scenario in ('owned_hot','held_hot')
         for i in range(frames):
             index=(i%7 if scenario=='pending_unrelated' else
@@ -158,6 +159,10 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
             value=(1.02 if scenario=='vacancy_rejected' else
                 1.01 if index<8 or scenario=='broad_near' else 1.03)+(i//(692 if scenario=='vacancy_rejected'
                     else 8 if hot else 700)%2)*.0001
+            if shock_symbols and index >= 8:
+                shock = index < 8+shock_symbols and (i//700)%2 == 1
+                value = 1.011 if shock else 1.04
+                expected_shocks += int(shock)
             raws.append(json.dumps(dict(s=symbols[index],p=str(value),b=str(value),B='2',E=stamp,T=stamp,u=i+2)))
         clock=patch.object(time,'monotonic_ns',time.perf_counter_ns)
         delays=[]
@@ -212,12 +217,14 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
             assert not counters['overflow'] and not counters['rejected_backlog']
         assert len(case.trade.tracked)==expected_pending and len(case.batches)==8
         delays.sort()
-        return dict(case=scenario,frames=frames,
+        return dict(case=scenario,frames=frames,expected_shocks=expected_shocks,
             elapsed_s=round(elapsed,4),cpu_s=round(cpu,4),frames_per_second=round(frames/elapsed),
             counters=counters,pending_legs=expected_pending,position_legs=len(case.trade.positions),
             groups=len(case.trade.dual_book.pending_groups()),target_rate=rate,
             receive_to_owner_finished_p99_ms=round(delays[int((len(delays)-1)*.99)],3) if delays else None,
             receive_to_owner_finished_max_ms=round(delays[-1],3) if delays else None,
+            pressure_replaced=getattr(market.events,'pressure_replaced',0),
+            pressure_replayed=getattr(market.events,'pressure_replayed',0),
             queue_peak=market.events.peak)
     finally:
         case.doCleanups()

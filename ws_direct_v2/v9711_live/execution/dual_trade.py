@@ -58,6 +58,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         self._dual_follow_refresh_clock = float('-inf')
         self._dual_follow_policy_templates = {}
         self._dual_owned_admission = {}
+        self._distance_repeats = {}
         self._dual_last_signal_revision = -1
         self._dual_last_valid_signal = None
         self._dual_retention_only = False
@@ -92,7 +93,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261212-dual-entry-evidence-v52'
+        self._runtime_source['build'] = '20261212-dual-bounded-rotation-v53'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -154,6 +155,18 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         if self._valid_dual_signal(payload, now):
             status = 'valid'
             self._dual_last_valid_signal = payload if payload.get('signal_ready') else None
+            # Reader and TTL checked on every turn. Only skip unchanged
+            # immutable policy work, never a follow/extra boundary or restore.
+            stable = getattr(self, '_stable_dual_policy', None)
+            if (stable and not previously_retained and stable[0] is payload
+                    and self._desired_reader.revision == self._dual_last_signal_revision
+                    and stable[1] is self.market and stable[2] <= now < stable[3]
+                    and self.market.entry_opportunities._publication is stable[5]
+                    and not self._dual_unsent_restore_pending
+                    and self.dual_book.base_extra_ready(now=now) == stable[4]
+                    and (tuple(self.tracked), tuple(self.positions)) == self._dual_policy_owned_keys):
+                self._io_signal = payload, status
+                return self._io_signal
         elif (payload is None and getattr(self._desired_reader,'last_read_status',None) in ('reader_stale','source_changing')
                 and self._valid_dual_signal(self._dual_last_valid_signal,now)):
             # Reader scheduling freshness gates NEW sends, not the lifetime
@@ -172,6 +185,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                         status,payload['expires_at_epoch'])
         elif previously_retained and not self._dual_retention_only:
             LOG.info('dual Signal reader retention ended status=%s',status)
+        self._stable_dual_policy = None
         self._io_signal = payload, status
         self._refresh_base_extra_signal(payload, status, now)
         self._refresh_new_signal_exit(payload, status)
@@ -195,6 +209,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                 if row.get('strategy_leg') not in ('NEW', 'BASE') or not row.get('symbol'):
                     continue
                 groups.setdefault(row['symbol'], {})[row['strategy_leg']] = dict(row)
+            self._distance_repeats.clear()
             self._dual_templates = groups
             self.session_entries.timings.range_evidence = self.market.entry_opportunities.evidence
             self._dual_owned_admission.clear()
@@ -269,6 +284,10 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         self.market.entry_opportunities.publish(self._dual_templates,
             payload.get('signal_session_id', ''), status == 'valid' and bool(payload.get('signal_ready')),
             self.ledger.state['dual_entry_outcomes'], base_extra=self.dual_book.base_extra_ready(now=now))
+        if status == 'valid' and ready:
+            self._stable_dual_policy = (payload, self.market, now,
+                min(self._dual_follow_refresh_after, self._base_extra_publication[3]),
+                self.dual_book.base_extra_ready(now=now), self.market.entry_opportunities._publication)
         return payload, status
 
     def _dual_prices(self):
@@ -1179,6 +1198,14 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         if not self._precision_ready:
             self._record_dual_admission_failure(symbol,'dual_metadata_not_ready')
             return False
+        # Every event is reviewed. A repeated distance failure can only
+        # short-circuit when even the best possible price cannot replace
+        # anyone. A touch, vacancy or any uncertainty takes the full route.
+        if (tick is not None and opportunity is None and not base_extra and not self.positions
+                and not self.ledger.state.get('dual_pending_rotation') and not tick.touch
+                and symbol not in touches and symbol in self._distance_repeats
+                and self._repeat_distance_block(symbol, tick, now)):
+            return False
         # The three feeds can revisit the same incumbent hundreds of times.
         # Reuse only its exact identity; a removed/replaced row immediately
         # falls through. Price and expiry decisions are not cached.
@@ -1210,9 +1237,10 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         # An accepted/unknown member already blocks a second ordinary pair.
         # Resolve that exact identity before reading three feeds or valuing
         # unrelated incumbents; the original CID still receives all updates.
-        plan_keys = {r['plan_key'] for r in plans.values()}
-        owned_row = next((row for row in (*self.tracked.values(),*self.positions.values())
-                          if row.get('plan_key') in plan_keys),None)
+        if symbol in self._dual_policy_watched or self._dual_policy_owned_keys != (tuple(self.tracked), tuple(self.positions)):
+            plan_keys = {r['plan_key'] for r in plans.values()}
+            owned_row = next((row for row in (*self.tracked.values(),*self.positions.values())
+                              if row.get('plan_key') in plan_keys),None)
         if owned_row is not None:
             self._dual_owned_admission[symbol] = self._dual_templates.get(symbol), owned_row, owned_row['plan_key']
             return False
@@ -1286,17 +1314,28 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         # qualifies, an available slot uses the leg-specific ordinary gate.
         if not base_extra and self.ledger.state.get('dual_pending_rotation'):
             self._advance_dual_rotation(now)
-        active_groups = (None if not base_extra and self.ledger.state.get('dual_pending_rotation')
-                         else self.dual_book.pending_groups())
+        if not base_extra and self.ledger.state.get('dual_pending_rotation'):
+            active_groups, rotation_backlog, anchors = None, False, ()
+        else:
+            active_groups, rotation_backlog, anchors = self._rotation_layout()
         vacancy = active_groups is not None and len(active_groups) < MAX_PENDING_GROUPS
-        rotation_backlog = bool(active_groups is not None and
-            len(self.dual_book.rotation_backlog_groups()) >= MAX_ROTATION_RETIRING_GROUPS)
         if (not base_extra and not vacancy and active_groups is not None
                 and not self.ledger.state.get('dual_pending_rotation')
                 and rotation_backlog):
             self._dual_admission_ceiling(symbol,plans,quote,{},now,active_groups=active_groups)
             self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
             return False
+        if (not vacancy and active_groups is not None and not base_extra and not self.positions
+                and not quote_fence and price > anchor['limit_price']):
+            gap = live_quote['selected']/anchor['limit_price']-1
+            above = gap > DUAL_GAP_POLICY.cancel_gap+1e-12
+            if above:
+                self._rotation_note('above_admission_range', challenger=symbol, challenger_gap=gap,
+                    ordinary_gap_ceiling=self._dual_first_admission_gap(plans, len(active_groups)),
+                    rotation_gap_ceiling=DUAL_GAP_POLICY.cancel_gap)
+            if above or self._cannot_improve(symbol, gap, anchors, opportunity is not None):
+                self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
+                return False
         position_symbols = {row['symbol'] for row in self.positions.values()}
         prices = ((self._dual_live_prices(position_symbols) if opportunity is not None else
                    self.market.risk_prices(position_symbols)) if position_symbols else {})
@@ -1513,6 +1552,8 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
 
     def _retry_dual_capacity_waiters(self, now):
         """Retry capacity-blocked current-bar candidates only after a real slot release."""
+        if not self._dual_capacity_wait and not self._dual_capacity_last_slots and not self._dual_capacity_available:
+            return
         slots = self.dual_book.ordinary_slots()
         previous = self._dual_capacity_last_slots
         self._dual_capacity_last_slots = slots
@@ -1562,6 +1603,32 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                 self._dual_capacity_retry_queue.clear()
                 break
 
+    def _repeat_distance_block(self, symbol, tick, now):
+        rows, version, bar, session = self._distance_repeats[symbol]
+        if (self._dual_templates.get(symbol) is not rows or not bar <= now*1000 < bar+cfg.BAR_MS
+                or self.session_entries.timings.plan_version(symbol, bar, session) != version
+                or not version or symbol in self._dual_policy_watched
+                or self._dual_policy_owned_keys != (tuple(self.tracked), ())
+                or self.ledger.state.get('dual_slot_locks')):
+            return False
+        groups, backlog, anchors = self._rotation_layout()
+        if backlog or len(groups) < MAX_PENDING_GROUPS:
+            return False
+        anchor = rows.get('NEW') or rows['BASE']
+        floor = self.market.admission_lower_bound(symbol, tick)
+        if floor is None or floor <= anchor['limit_price']:
+            return False
+        gap = floor / anchor['limit_price'] - 1
+        if gap > DUAL_GAP_POLICY.cancel_gap+1e-12:
+            self._rotation_note('above_admission_range', challenger=symbol,
+                challenger_gap=gap, rotation_gap_ceiling=DUAL_GAP_POLICY.cancel_gap)
+        elif not self._cannot_improve(symbol, gap, anchors, False):
+            return False
+        self._dual_admission_blocked_this_turn = True
+        self.market.entry_opportunities.blocked(symbol, self._dual_rotation_last['reason'])
+        self._count_dual_opportunity(anchor, 'blocked:dual_admission_distance_rejected', len(rows))
+        return True
+
     def _record_dual_admission_failure(self, symbol, reason, quote=None):
         """First per-plan evidence for owner decisions that precede reservation.
 
@@ -1574,12 +1641,19 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         block = (rotation.get('reason') if reason == 'dual_admission_distance_rejected'
                  and rotation.get('challenger') == symbol else None)
         self.market.entry_opportunities.blocked(symbol, block or reason)
-        owned = {r.get('plan_key') for r in (*self.tracked.values(), *self.positions.values())
-                 if r.get('symbol') == symbol}
+        owned = ()
+        if symbol in self._dual_policy_watched or self._dual_policy_owned_keys != (tuple(self.tracked), tuple(self.positions)):
+            owned = {r.get('plan_key') for r in (*self.tracked.values(), *self.positions.values())
+                     if r.get('symbol') == symbol}
+        shared = None
         for candidate in self._dual_templates.get(symbol,{}).values():
             if candidate['plan_key'] in owned:
                 continue
             def details():
+                nonlocal shared
+                if shared is not None:
+                    return dict(shared, strategy_leg=candidate['strategy_leg'],
+                                signal_limit_price=candidate['limit_price'])
                 rotation = getattr(self,'_dual_rotation_last',{})
                 full_history = LOG.isEnabledFor(logging.DEBUG)
                 plans = self._dual_templates[symbol]
@@ -1588,7 +1662,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                 ordinary_gap = self._dual_first_admission_gap(plans, count)
                 gap = (quote['selected']/anchor['limit_price']-1
                        if quote.get('selected') is not None else None)
-                return dict(stage='admission',reason=reason,symbol=symbol,
+                shared = dict(stage='admission',reason=reason,symbol=symbol,
                     strategy_leg=candidate['strategy_leg'],order_bar_open_ms=candidate['order_bar_open_ms'],
                     signal_limit_price=candidate['limit_price'],
                     tick=quote.get('tick'),bid0=quote.get('bid0'),selected=quote.get('selected'),
@@ -1606,11 +1680,20 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                     quote_history_scope='full_window' if full_history else 'latest_per_source',
                     rotation=(dict(rotation) if reason == 'dual_admission_distance_rejected'
                               and rotation.get('challenger') == symbol else {}))
+                return shared
             evidence = self.session_entries.timings.skipped(symbol,candidate,
-                self._io_signal[0].get('signal_session_id',''),reason,details_factory=details)
+                self._io_signal[0].get('signal_session_id',''),reason,details_factory=details,readonly=True)
             self._count_dual_opportunity(candidate, 'blocked:'+reason)
             if evidence is not None:
                 self._dual_reservation_log.record(evidence,now=time.time())
+
+        if reason == 'dual_admission_distance_rejected' and not owned:
+            rows = self._dual_templates.get(symbol)
+            if rows:
+                bar = next(iter(rows.values()))['order_bar_open_ms']
+                session = self._io_signal[0].get('signal_session_id','')
+                version = self.session_entries.timings.plan_version(symbol, bar, session)
+                self._distance_repeats[symbol] = rows, version, bar, session
 
     def _count_dual_opportunity(self, candidate, key, amount=1):
         """Keep bounded owner-stage counts for current Signal candidates only."""
@@ -1710,7 +1793,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                         prices = view.live
                 else:
                     self._enforce_position_cap()
-                    prices = self._risk_prices()
+                    prices = self._risk_prices() if self.positions else {}
                 self._check_exits(prices, now)
                 self._quote_checkpoint('risk_exits')
                 pending = self.ledger.state.get('dual_pending_rotation')

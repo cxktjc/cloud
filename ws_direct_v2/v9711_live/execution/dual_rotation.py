@@ -20,6 +20,56 @@ class DualRotationMixin:
                 if active_group_count < cfg.BOOTSTRAP_PENDING_ORDERS
                 else cfg.DUAL_BASE_FILL_PLACE_GAP)
 
+    def _rotation_layout(self):
+        """Only immutable grouping inputs, never order eligibility or risk."""
+        tracked = self.tracked
+        cached = getattr(self, '_rotation_layout_cache', None)
+        # Symbol, bar, leg and extra allocation are immutable for an exact CID.
+        # Promotion and retirement can change grouping without a CID change.
+        if cached and cached[0] == tuple(tracked):
+            for row, (original, limit, follow, retiring, canceled) in zip(tracked.values(), cached[1]):
+                if (row is not original or row.get('limit_price') != limit
+                        or row.get('signal_follow') != follow or row.get('rotation_retiring') != retiring
+                        or retiring and row.get('cancel_requested') != canceled):
+                    break
+            else:
+                return cached[2]
+        signature = tuple((r, r.get('limit_price'), r.get('signal_follow'),
+                           r.get('rotation_retiring'), r.get('cancel_requested')) for r in tracked.values())
+        groups = self.dual_book.pending_groups()
+        backlog = len(self.dual_book.rotation_backlog_groups()) >= MAX_ROTATION_RETIRING_GROUPS
+        anchors = {}
+        for row in self.tracked.values():
+            if row.get('signal_follow') or row.get('base_extra'):
+                continue
+            key = pending_group_key(row)
+            if key in groups and (key not in anchors or row.get('strategy_leg') == 'NEW'):
+                anchors[key] = row.get('limit_price')
+        layout = groups, backlog, tuple((key[0], limit) for key, limit in anchors.items())
+        self._rotation_layout_cache = (tuple(tracked), signature, layout)
+        return layout
+
+    def _cannot_improve(self, symbol, gap, anchors, live):
+        # The chosen price cannot exceed the maximum of ALL feed prices.
+        # Include even stale/invalid sources in this upper bound: they can
+        # only force the slower exact check. No cached price can approve.
+        if not anchors or gap <= 0:
+            return False
+        bound = self.market.incumbent_upper_gap(anchors, live=live)
+        if bound is None:
+            return False
+        minimum = POLICY.minimum_improvement(len(anchors))
+        if len(anchors) >= POLICY.bootstrap_orders:
+            minimum = min(minimum, POLICY.similar_order_improvement)
+        if at_most(minimum, bound-gap):
+            bound = self.market.incumbent_trade_bound(anchors, live=live)
+            if bound is None or at_most(minimum, bound-gap):
+                return False
+        self._rotation_note('insufficient_improvement', challenger=symbol,
+            challenger_gap=gap, minimum_improvement=minimum,
+            victim_gap=bound, maximum_possible_gap=bound, improvement_upper_bound=True)
+        return True
+
     def _rotation_plans(self, symbol, now):
         plans = self._dual_templates.get(symbol, {})
         return plans if plans and len({r["order_bar_open_ms"] for r in plans.values()}) == 1 and all(

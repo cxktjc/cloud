@@ -448,13 +448,6 @@ class DirectMarket:
                     self.receipts[group] = (receipt_time, now)
                     self.errors.pop(group, None)
                     self._capture_entry_opportunity(tick, old)
-                    if protected and group in self._overflow_groups:
-                        watermark = min(256, self.events.maxsize//4) if self.events.maxsize else 256
-                        if self.events.depth_hint() > watermark:
-                            self.counts['overload_discarded'] += 1
-                            return True  # Evidence and newest live ingress are already retained.
-                        self._overflow_groups.discard(group)
-                        old, unchanged = None, False
                     if (self.dedupe_unchanged and not self.overloaded and old and unchanged
                             and not retry_wake and touch is None):
                         self.counts['unchanged'] += 1
@@ -478,21 +471,15 @@ class DirectMarket:
                         lock_wait_ms=(lock_acquired_ns-lock_requested_ns)/1e6,
                         lock_held_ms=(cache_done_ns-lock_acquired_ns)/1e6)
         try:
-            enqueued = self.events.put_quote(tick, (lambda _: False) if observation_only else self._complete_far, price=value)
-        except queue.Full:
-            if self.entry_opportunities is not None and self.entry_opportunities.enabled:
-                with self._lock:
-                    self.counts['overflow'] += 1
-                    self.counts['overload_discarded'] += 1
-                    if group not in self._overflow_groups:
-                        self.generation[group] += 1  # Reject old owner prices, not socket evidence.
-                        for member in self.groups[group-1]:
-                            latest = self.latest_ingress.get(member)
-                            if latest is not None and latest.generation == tick.generation:
-                                self.latest_ingress[member] = replace(latest, generation=self.generation[group])
-                    self._overflow_groups.add(group)
-                self._wake()
+            enqueued = self.events.put_quote(tick, (lambda _: False) if observation_only else self._complete_far,
+                price=value, defer_full=self.entry_opportunities is not None and self.entry_opportunities.enabled)
+            if enqueued is None:
+                # Local saturation is not a socket lifecycle change. A full
+                # queue already wakes the owner. Do not revoke its backlog.
+                self.counts['overflow'] += 1
+                self.counts['overload_discarded'] += 1
                 return True
+        except queue.Full:
             if observation_only:
                 self.counts['touch_overflow'] = self.counts.get('touch_overflow', 0)+1
                 raise BufferError('touch event queue full; observation not delivered')
@@ -1575,6 +1562,74 @@ class DualMarket(DirectMarket):
                     if value is not None and (symbol not in entries or value < entries[symbol]):
                         entries[symbol] = value
         return entries
+
+    def admission_lower_bound(self, symbol, event):
+        # Include the ordered event AND all live feeds, even sources that
+        # exact admission might exclude. A lower floor never hides a trade.
+        price = event.price_value
+        if price is None or event.symbol != symbol:
+            return None
+        for feed in self.quote_feeds:
+            with feed._lock:
+                latest = feed.latest_ingress.get(symbol)
+            if latest is not None:
+                if latest.price_value is None:
+                    return None
+                if latest.price_value < price:
+                    price = latest.price_value
+        return price
+
+    def incumbent_trade_bound(self, anchors, *, live):
+        # A valid trade caps min(trade, newest book). Recheck its lifecycle
+        # and rejection watermark under the feed lock on every use.
+        clock = self._quote_clock()
+        bound = -1.
+        with self._lock:
+            for symbol, limit in anchors:
+                frame = (self.latest_ingress.get(symbol) if live else
+                         self.quote_tick(symbol, self.processed.get(symbol)))
+                if not live and (cutoffs := self._entry_reject_cutoffs.get(symbol)):
+                    if frame is None or frame.receive_seq <= cutoffs.get(self.source, 0):
+                        return None
+                value = self._locked_quote_price(self, frame, clock)
+                if value is None:
+                    return None
+                gap = value/limit - 1
+                if gap > bound:
+                    bound = gap
+        return bound
+
+    def incumbent_upper_gap(self, anchors, *, live):
+        # One bounded snapshot per view. quote_tick only substitutes equal
+        # prices. All exact checks (including generation) remain on admission.
+        cache = getattr(self, '_gap_bounds', None)
+        if cache is None:
+            cache = self._gap_bounds = {}
+        prior = cache.get(live)
+        if prior and prior[0] is anchors:
+            symbols, snapshots, bound = prior[1:]
+        else:
+            symbols = tuple(s for s, _ in anchors)
+            snapshots = bound = None
+        current = []
+        for feed in self.quote_feeds:
+            with feed._lock:
+                view = feed.latest_ingress if live else feed.processed
+                current.append(tuple(map(view.get, symbols)))
+        if snapshots == current:
+            return bound
+        bound = None
+        for frames in current:
+            for frame, (_, limit) in zip(frames, anchors):
+                if frame is None:
+                    continue
+                if not limit or frame.price_value is None:
+                    return None
+                gap = frame.price_value/limit - 1
+                if bound is None or gap > bound:
+                    bound = gap
+        cache[live] = anchors, symbols, current, bound
+        return bound
 
     def _hybrid_owner_prices(self, symbols, *, entries=False):
         """Small risk/entry view: one lock per feed, with newest-book fencing.

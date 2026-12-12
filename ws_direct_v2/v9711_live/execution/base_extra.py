@@ -10,6 +10,8 @@ BASE_EXTRA_CAP = 2
 
 class BaseExtraBookMixin:
     def ordinary_slots(self):
+        if not self.positions and not self.ledger.state.get('dual_slot_locks'):
+            return 0
         return sum(not p.get('base_extra') for p in self.positions.values()) + sum(
             due > time.time() for due in self.ledger.state.get('dual_slot_locks', {}).values())
 
