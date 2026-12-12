@@ -15,7 +15,8 @@ import queue
 from .quote_queue import QuoteQueue
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, replace, field
+from .ws_load import SocketLoad
 from types import SimpleNamespace
 from pathlib import Path
 from .. import config as cfg
@@ -50,6 +51,7 @@ class Tick:
     observation_only: bool = False  # Historical event; must never replace current/valuation prices.
     source_age_ms: float | None = None  # Exchange/event clock age at application receive.
     price_value: float | None = None  # Parsed once on ingress; price text remains exact authority.
+    probe: list | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +221,7 @@ class DirectMarket:
         self._subscription_cutoffs = {}
         self._subscription_controls = ()
         self._last_wire_ns = 0
+        self._socket_load = None
         self._ws_connections = {}
         self._last_decided_by_group = {}
         self._ws_loop_lag_ms = 0.
@@ -352,6 +355,11 @@ class DirectMarket:
                 # This lock-free membership read adds no queue lock or pool scan.
                 retry_wake = (symbol in self._entry_recheck_symbols
                               or symbol in self.events._force_owner_pending)
+                load = self._socket_load
+                if load and load.switch and load.pending and load.pending[0] == symbol:
+                    group = load.switch
+                    load.commit(symbol, group)
+                    retry_wake = True
                 generation = self.generation[group]
                 old = self.latest_ingress.get(symbol)
                 if old and stamp < old.exchange_ms:
@@ -383,8 +391,12 @@ class DirectMarket:
                     self._volume_bars = {k: v for k, v in self._volume_bars.items() if k >= bar-59*180}
                     self._volume_bar, self._volume_bar_base = bar, self.counts['received']
                 self.counts['received'] += 1
+                probe = None
+                if load and (load.parsed_ns or source_age_ms > 30):
+                    probe = load.trace(symbol, group, event_stamp, stamp, received_epoch_ms,
+                                       received_ns, load.parsed_ns, clock_ns)
                 normalized_price = price if isinstance(price, str) else str(price)
-                unchanged = (old is not None and old.generation == generation and old.valid == valid
+                unchanged = (old is not None and old.group == group and old.generation == generation and old.valid == valid
                              and (old.price_value if old.price_value is not None else float(old.price)) == value)
                 if (self.dedupe_unchanged and not self.overloaded and old and unchanged
                         and not retry_wake and group not in self._overflow_groups
@@ -416,7 +428,7 @@ class DirectMarket:
                             None if trade_qty is None else str(trade_qty),
                             None if ask is None else str(ask),
                             None if ask_quantity is None else str(ask_quantity), relay_timing, touch, observation_only,
-                            source_age_ms, value)
+                            source_age_ms, value, probe)
                 if observation_only:
                     # Preserve the observed crossing without changing any live
                     # cache, receipt, generation, valuation or unchanged-price run.
@@ -531,7 +543,7 @@ class DirectMarket:
         if latest is tick:
             return tick
         if ((self.dedupe_unchanged or self.coalesce_equal_trades) and latest and tick
-                and latest.generation == tick.generation and latest.valid == tick.valid
+                and latest.group == tick.group and latest.generation == tick.generation and latest.valid == tick.valid
                 and (latest.price_value if latest.price_value is not None else float(latest.price))
                     == (tick.price_value if tick.price_value is not None else float(tick.price))
                 and tick.receive_seq >= self._price_run_start.get(symbol, 0)):
@@ -590,6 +602,8 @@ class DirectMarket:
         dequeue_ns, dequeue_epoch = time.monotonic_ns(), time.time()
         self._dequeued_context = (tick, dequeue_ns, dequeue_epoch*1000)
         queued_ms = (dequeue_ns-tick.received_ns)/1e6
+        if self._socket_load and (tick.probe or queued_ms > 30):
+            self._socket_load.decided(tick, dequeue_ns)
         touch = self.events.touch_valid(tick, dequeue_epoch*1000)
         if tick.observation_only or (touch and tick.generation != self.generation[tick.group]):
             if not touch:
@@ -719,6 +733,8 @@ class DirectMarket:
             connections.append(row.snapshot())
             if checkpoint is not None and index % 8 == 0:
                 checkpoint()  # Outside the receiver lock; display work only.
+        if self._socket_load:
+            counts['ws_load'] = self._socket_load.snapshot()
         return dict(counts, ingress_stalls=ingress_stalls, queue=self.events.qsize(), queue_peak=peak,
                         receive_per_second=rates['received'], decide_per_second=rates['decided'],
                         enqueue_per_second=rates['enqueued'], unchanged_per_second=rates['unchanged'],
@@ -752,7 +768,7 @@ class DirectMarket:
         """Owner publishes an immutable set only when Signal/owned membership changes.
 
         Relay sockets and market-machine subscriptions are deliberately untouched.
-        Fixed WS shards keep their connections and receive incremental changes.
+        WS connections receive incremental changes, including load handoffs.
         """
         symbols = frozenset(s for s in symbols if s in self.group_for)
         feeds = [self]
@@ -783,9 +799,9 @@ class DirectMarket:
                 loop.call_soon_threadsafe(self._refresh_subscription_controls)
 
     def _refresh_subscription_controls(self):
-        for feed, group, control in self._subscription_controls:
-            symbols = feed._subscription_symbols
-            control.update(s for s in group if symbols is None or s in symbols)
+        for feed in {f for f, _, _ in self._subscription_controls}:
+            feed._socket_load.startup()
+            feed._socket_load.refresh()
 
     async def _startup_pause(self):
         deadline = time.perf_counter()+1.
@@ -816,7 +832,11 @@ class DirectMarket:
         options = {}
         if feed._subscription_symbols is not None:
             from collectors.ws_subscriptions import DynamicSubscriptions
+            if feed._socket_load is None:
+                feed._socket_load = SocketLoad(feed)
+            feed._socket_load.startup()
             control = DynamicSubscriptions(s for s in group if s in feed._subscription_symbols)
+            feed._socket_load.controls[index] = control
             self._subscription_controls += ((feed, group, control),)
             options['subscriptions'] = control
             startup_done.set()  # Signal, not a 35s handshake timer, gates dormant shards.
@@ -859,6 +879,8 @@ class DirectMarket:
         tasks = []
         if self._closing.is_set():
             self._async_stop.set()
+        for feed, *_ in feeds:
+            feed._socket_load = None
         startup = asyncio.create_task(self._launch_receivers(feeds, tasks))
         stopping = asyncio.create_task(self._async_stop.wait())
         monitor = asyncio.create_task(self._monitor_loop())
@@ -887,10 +909,15 @@ class DirectMarket:
     async def _monitor_loop(self):
         # One probe per receiver loop, ten times/second, never per market frame.
         samples = []
+        next_balance = 0.
         while not self._async_stop.is_set():
             expected = time.monotonic()+.1
             await asyncio.sleep(.1)
             lag = max(0., time.monotonic()-expected)
+            if expected >= next_balance:
+                next_balance = expected+1
+                for feed in {f for f, _, _ in self._subscription_controls}:
+                    feed._socket_load.poll(time.monotonic())
             samples.append(lag)
             del samples[:-100]
             self._ws_loop_lag_ms = max(samples)*1000
@@ -1118,6 +1145,8 @@ class DualMarket(DirectMarket):
                                     ask=ask, ask_quantity=ask_quantity, relay_timing=relay_timing,
                                     observation_only=observation_only, numeric_price=bid_value)
         if accepted:
+            if feed.group_for[symbol] != group:
+                key = ((feed.source_epochs if protected else feed.generation)[feed.group_for[symbol]], update_id)
             ids[symbol] = key
         return accepted
 
@@ -1830,6 +1859,7 @@ class DualMarket(DirectMarket):
                     key: books[1].get(key, 0.) for key in flow_keys}
         else:
             result['market_load_sources']['bookTicker'] = {key: books[0].get(key, 0.) for key in flow_keys}
+        result['ws_load'] = dict(tick=result.get('ws_load'), bookTicker=books[-1].get('ws_load'))
         result['ws_receive_max_queue'] = cfg.WS_RECEIVE_MAX_QUEUE
         result['depth_backlog_resets'] = self.depth_backlog_resets
         result['depth_backlog_discarded'] = self.depth_backlog_discarded

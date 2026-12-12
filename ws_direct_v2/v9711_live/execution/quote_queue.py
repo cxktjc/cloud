@@ -266,6 +266,10 @@ class QuoteQueue(queue.Queue):
         seq = next(self._sequence)
         if priority is None:
             priority = self._priority(item)
+        if item is not None and (probe := getattr(item, 'probe', None)) and not probe[1]:
+            probe[1] = time.monotonic_ns()
+            if probe[0]:
+                probe[2][6] = round((probe[1]-probe[0])/1e6, 3)
         bucket[0].append((seq, item, priority))
         if item is not None and item.source == 'bid0':
             self._queued_at_ns[id(item)] = time.monotonic_ns()

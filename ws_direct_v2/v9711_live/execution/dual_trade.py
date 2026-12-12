@@ -93,7 +93,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261212-dual-new-245-v54'
+        self._runtime_source['build'] = '20261212-dual-ws-load-v55'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION

@@ -77,6 +77,7 @@ class SubscriptionSession:
                 desired = self.policy.desired
                 # Reject in-flight frames from removed symbols immediately.
                 self.allowed.intersection_update(desired)
+                self.allowed.update(self.active & desired)  # Re-added during control pacing.
                 removed = self.active - desired
                 added = desired - self.active
                 if removed or added:

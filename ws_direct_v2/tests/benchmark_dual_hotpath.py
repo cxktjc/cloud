@@ -73,7 +73,8 @@ def feedback_case(case, market, runs, profile_path):
             pending_groups=shown['pending_group_count'], gross_exposure=shown['gross_exposure']))
 
 
-def owner_case(trade_class, market_class, frames, scenario, profile_path=None, rate=0, *, shock_symbols=0):
+def owner_case(trade_class, market_class, frames, scenario, profile_path=None, rate=0, *,
+               shock_symbols=0, socket_load=False, wire_clock=False):
     with patch.object(fixture,'DualTrade',trade_class):
         case=fixture.DualTradeTests('test_same_symbol_pair_is_one_batch_with_two_recoverable_identities')
         case.setUp()
@@ -166,9 +167,23 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
             raws.append(json.dumps(dict(s=symbols[index],p=str(value),b=str(value),B='2',E=stamp,T=stamp,u=i+2)))
         clock=patch.object(time,'monotonic_ns',time.perf_counter_ns)
         delays=[]
+        if socket_load:
+            from v9711_live.execution.ws_load import SocketLoad
+            for feed in (market, market.direct_book):
+                feed._socket_load = SocketLoad(feed)
         def ingest(i,raw):
+            if socket_load or wire_clock:
+                wire = time.monotonic_ns()
             row=json.loads(raw)
             source=i%3
+            if (socket_load or wire_clock) and source != 1:
+                feed = market if not source else market.direct_book
+                s = row['s']
+                feed._last_wire_ns = wire
+                if socket_load:
+                    feed._socket_load.parsed_ns = time.monotonic_ns() if i%128 == 0 else 0
+                    if not feed._socket_load.route(s, feed.group_for[s], row['u'], stamp, row['p'], ()):
+                        raise AssertionError('unexpected socket route')
             if source==0:
                 market.update(row['s'],row['p'],row['T'],event_time_ms=row['E'])
             elif source==1:

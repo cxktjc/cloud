@@ -244,6 +244,7 @@ async def consume_group(
     endpoints = endpoint_candidates(base, stream_kind, subscribe=subscribe)
     endpoint_index = 0
     allowed = set(group) if subscriptions is None else set()
+    load = getattr(state, '_socket_load', None) if subscriptions is not None else None
     traces = set()
     while not stop.is_set():
         if subscriptions is not None:
@@ -343,6 +344,7 @@ async def consume_group(
                     diagnostic.wire(wire_ns)
                     diagnostic.phase = 'PARSING'
                     message = json_loads(raw)
+                    parsed_ns = time.monotonic_ns() if load and raw_count % 128 == 0 else 0
                     if not isinstance(message, dict):
                         raise ValueError("expected JSON object from combined stream")
                     data = message.get("data", message)
@@ -388,6 +390,12 @@ async def consume_group(
                     if check_future_timestamp and time.time() - stamp / 1000 < -5:
                         reject('future_timestamp')
                         continue
+                    if load is not None:
+                        book = stream_kind == 'bookTicker'
+                        if not load.route(symbol, group_index, data.get('u' if book else 'a'),
+                                          stamp, data.get('b' if book else 'p'), subscription_session.active):
+                            continue
+                        load.parsed_ns = parsed_ns
                     if hasattr(state, '_last_wire_ns'):
                         state._last_wire_ns = wire_ns
                     try:

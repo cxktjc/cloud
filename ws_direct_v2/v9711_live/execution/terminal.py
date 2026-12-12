@@ -102,12 +102,27 @@ def market_load_lines(ws):
             f'同价跳过={row.get("unchanged_per_second",0):.0f}/s '
             f'远价短路={row.get("screened_far_per_second",0):.0f}/s '
             f'源龄仅诊断>150ms={row.get("source_age_observed_per_second",0):.0f}/s')
+    details = []
+    for source, load in (ws.get('ws_load') or {}).items():
+        if not load:
+            continue
+        stages = load['sample_ms']
+        rates = load['frames_per_s']
+        segments = ' '.join(f'{label}={stages[key]["p99"]:.2f}' if key in stages else f'{label}=-'
+                            for key, label in [('T_E','T→E'), ('E_recv','E→收报'), ('recv_parse','收报→解析'),
+                                               ('parse_enqueue','解析→入队'), ('enqueue_owner','入队→审核')])
+        details.append(f'{source} 直连抽样P99(ms) {segments} 最忙组={max(rates.values(), default=0):g}帧/s '
+                       f'已迁移={load["moves"]} 超时={load["timeouts"]} 迁移中={load["moving"] or "-"}')
+        if load['slow_ms']:
+            symbol, group, event, *times = load['slow_ms'][-1]
+            details.append(f'  最近慢报 {symbol} 组={group} E={iso_ms(event)} '
+                           f'上述五段及收报→审核(ms)={" / ".join("-" if v is None else str(v) for v in times)}')
     return [
         f'行情处理（{interval}）: '+'；'.join(flows),
         f'行情队列: 当前={ws.get("queue", 0)} 峰值={ws.get("queue_peak", 0)} '
         f'过载丢弃={ws.get("discarded_per_second", 0):.0f}/s '
         f'WS每连接接收缓冲上限={ws.get("ws_receive_max_queue", "-")}帧；价格时龄仅诊断，不作准入门槛。',
-    ]
+    ] + details
 
 def entry_timing_lines(timing):
     timing = timing or {}
