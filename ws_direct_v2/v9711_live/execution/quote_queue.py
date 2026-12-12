@@ -216,6 +216,8 @@ class QuoteQueue(queue.Queue):
             return 0
         if item is None:
             return 1  # Exact-account/network completions must reach owner.
+        if getattr(item, 'rapid', None):
+            return 2
         threshold = self._thresholds.get(item.symbol)
         if threshold is None or not item.valid:
             return 0

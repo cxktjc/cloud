@@ -283,7 +283,7 @@ class EntryOpportunityTests(unittest.TestCase):
         jobs[0][1](result, None)
         self.assertFalse(self.trade.tracked)
 
-    def test_base_only_245_range_is_captured_before_a_full_queue(self):
+    def test_base_only_230_range_is_captured_before_a_full_queue(self):
         self.h.payload['candidate_templates'] = [r for r in self.h.payload['candidate_templates']
             if r['symbol'] == 'N8USDT' and r['strategy_leg'] == 'BASE']
         atomic_write_json(cfg.DESIRED_FILE, self.h.payload)
@@ -292,7 +292,7 @@ class EntryOpportunityTests(unittest.TestCase):
         self.market.events.maxsize = 2
         self.market.events.put_nowait(None)
         self.market.events.put_nowait(None)
-        self.put(price=.995*1.0245)
+        self.put(price=.995*1.023)
         self.put(price=.995*1.08)
         sent = []
         def wire(method, symbol, side, qty, *, client_order_id, price, before_send, **kwargs):

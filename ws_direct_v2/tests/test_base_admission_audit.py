@@ -30,13 +30,13 @@ class BaseAdmissionAuditTests(unittest.TestCase):
         self.trade.client.publish_metadata_snapshot(metadata, 'base-admission-audit-precision')
         return plan
 
-    def test_seven_groups_reject_three_percent_but_accept_base_vacancy_at_237(self):
+    def test_seven_groups_reject_three_percent_but_accept_base_vacancy_at_228(self):
         self.r.build(7)
         plan = self.base_only()
         self.h.event('N8USDT', .03427)
         self.assertFalse(any(r['symbol'] == 'N8USDT' for r in self.trade.tracked.values()))
         self.assertEqual(len(self.trade.dual_book.pending_groups()), 7)
-        self.assertGreater(.03427/plan['limit_price']-1, .0245)
+        self.assertGreater(.03427/plan['limit_price']-1, .023)
         sent = []
         def wire(method, symbol, side, qty, *, client_order_id, price, before_send, **kwargs):
             before_send()
@@ -44,7 +44,7 @@ class BaseAdmissionAuditTests(unittest.TestCase):
             return dict(symbol=symbol, clientOrderId=client_order_id, orderId='77',
                         status='NEW', executedQty='0', origQty=qty)
         with patch.object(self.trade.client, '_broker_call', side_effect=wire):
-            self.h.event('N8USDT', .03405)
+            self.h.event('N8USDT', .03402)
         self.assertEqual(len(sent), 1)
         row = self.trade.tracked[sent[0]]
         self.assertEqual(row['entry_admission_mode'], 'ordinary_vacancy')
@@ -163,15 +163,15 @@ class BaseAdmissionAuditTests(unittest.TestCase):
         detail = self.trade.session_entries.timings.attempts_for(entry)['last_skip_detail']
         self.assertAlmostEqual(detail['admission_anchor_gap'], .03427/plan['limit_price']-1)
         self.assertEqual(detail['admission_anchor_leg'], 'BASE')
-        self.assertEqual(detail['ordinary_gap_ceiling'], .0245)
+        self.assertEqual(detail['ordinary_gap_ceiling'], .023)
         self.assertFalse(detail['ordinary_distance_passed'])
         self.assertEqual(detail['rotation']['reason'], 'above_admission_range')
 
-    def test_base_237_distance_is_not_presented_as_outside_the_new_185_gate(self):
+    def test_base_228_distance_is_not_presented_as_outside_the_new_185_gate(self):
         self.base_only()
         payload, status = self.trade._load_dual_signal(self.h.case.now)
-        self.r.quote('N8USDT', .03405)
-        data = pair_diagnostics(self.trade, payload, status, now=self.h.case.now, prices={'N8USDT': .03405}, limit=20)
+        self.r.quote('N8USDT', .03402)
+        data = pair_diagnostics(self.trade, payload, status, now=self.h.case.now, prices={'N8USDT': .03402}, limit=20)
         row = next(r for r in data['rows'] if r['symbol'] == 'N8USDT')
         self.assertIn('当前检查通过', row['legs']['BASE']['reason'])
         self.assertNotIn('1.85%', row['legs']['BASE']['reason'])

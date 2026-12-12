@@ -65,11 +65,11 @@ class VacancySendPolicyTests(unittest.TestCase):
             timing = self.trade.session_entries.timings.order(cid)
             self.assertIn('不因反弹拦截', '\n'.join(entry_timing_lines(timing)))
 
-    def test_base_only_245_admission_rebound_keeps_original_single_order(self):
+    def test_base_only_230_admission_rebound_keeps_original_single_order(self):
         self.h.payload['candidate_templates'] = [r for r in self.h.payload['candidate_templates']
                                                 if r['strategy_leg'] == 'BASE']
         atomic_write_json(cfg.DESIRED_FILE, self.h.payload)
-        work, _ = self.defer(price=.995*1.0245)
+        work, _ = self.defer(price=.995*1.023)
         row = next(iter(self.trade.tracked.values()))
         self.assertEqual(row['strategy_leg'], 'BASE')
         self.assertEqual(row['entry_admission_mode'], 'ordinary_vacancy')

@@ -29,7 +29,7 @@ class BaseExtraTests(unittest.TestCase):
         self.assertEqual(len(self.trade.positions), 4)
         self.assertFalse(self.trade.tracked)
 
-    def event(self, symbol='N2USDT', price=1.018):
+    def event(self, symbol='N2USDT', price=1.0178):
         self.f.event(symbol, price)
 
     def extra(self):
@@ -203,7 +203,7 @@ class BaseExtraTests(unittest.TestCase):
                             now=self.f.case.bar/1000+180)
 
     def test_original_distance_rule_is_not_bypassed(self):
-        self.event(price=1.021)  # BASE gap >2.45%, even though NEW gap is only2.1%.
+        self.event(price=1.021)  # BASE gap >2.3%, even though NEW gap is only2.1%.
         self.assertFalse(self.extra())
         self.assertFalse(self.h.singles)
 
@@ -337,10 +337,10 @@ class BaseExtraTests(unittest.TestCase):
         self.assertLessEqual(self.trade.dual_book.exposure(prices,ordinary_only=True)+projected, 3*equity)
         self.assertGreater(self.trade.dual_book.exposure(prices)+projected, 3*equity)
 
-    def test_opportunity_envelope_preserves_base_range_above_the_new_range(self):
+    def test_opportunity_envelope_preserves_base_range(self):
         mailbox = self.trade.market.entry_opportunities
-        self.assertGreaterEqual(mailbox.policies['N2USDT'].ordinary, .995*1.0245)
-        self.trade.market.update('N2USDT', '1.0187', int(self.f.case.now*1000))
+        self.assertGreaterEqual(mailbox.policies['N2USDT'].ordinary, .995*1.023)
+        self.trade.market.update('N2USDT', '1.0178', int(self.f.case.now*1000))
         self.assertTrue(mailbox.contains('N2USDT'))
         self.trade._service_entry_opportunities(limit=8, budget_seconds=.5)
         self.assertEqual(len(self.extra()), 1)

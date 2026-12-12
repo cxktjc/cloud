@@ -167,7 +167,9 @@ class DualRotationMixin:
             active_groups = self.dual_book.pending_groups()
         anchor = plans.get('NEW') or plans['BASE']
         gap = quote['selected']/anchor['limit_price']-1
-        ordinary_gap = self._dual_first_admission_gap(plans, len(active_groups))
+        rapid = quote.get('rapid_drop', False)
+        ordinary_gap = cfg.DUAL_RAPID_GAP if rapid else self._dual_first_admission_gap(plans, len(active_groups))
+        rotation_gap = cfg.DUAL_RAPID_GAP if rapid else POLICY.cancel_gap
         pending = self._advance_dual_rotation(now)
         if pending and any((row := self.tracked.get(v['client_order_id'])) is not None
                            and (not row.get('rotation_retiring') or not row.get('cancel_requested'))
@@ -185,7 +187,7 @@ class DualRotationMixin:
                 self._rotation_note('rotation_slot_unavailable', challenger=symbol,
                     challenger_gap=gap, original_group_count=len(active_groups))
                 return None
-            ceiling = min(POLICY.cancel_gap,pending['victim_gap']-pending['minimum_improvement'])
+            ceiling = min(rotation_gap,pending['victim_gap']-pending['minimum_improvement'])
             if symbol != pending['challenger']:
                 if (anchor['order_bar_open_ms'] == pending['order_bar_open_ms']
                         and gap < float(pending['challenger_gap'])
@@ -222,11 +224,13 @@ class DualRotationMixin:
             # while preventing retirement credits from growing without bound.
             return ordinary_gap if len(active_groups) < MAX_PENDING_GROUPS and at_most(gap,ordinary_gap) else None
         policy = POLICY
-        if not at_most(gap,policy.cancel_gap):
+        if rapid and len(active_groups) < MAX_PENDING_GROUPS:
+            return ordinary_gap if at_most(gap, ordinary_gap) else None
+        if not at_most(gap,rotation_gap):
             if len(active_groups) < MAX_PENDING_GROUPS and at_most(gap,ordinary_gap):
                 return ordinary_gap
             self._rotation_note('above_admission_range',challenger=symbol,challenger_gap=gap,
-                ordinary_gap_ceiling=ordinary_gap,rotation_gap_ceiling=policy.cancel_gap)
+                ordinary_gap_ceiling=ordinary_gap,rotation_gap_ceiling=rotation_gap)
             return None
         if len(active_groups) < MIN_ROTATION_GROUPS:
             self._rotation_note('below_minimum_groups', challenger=symbol, challenger_gap=gap,
@@ -302,7 +306,7 @@ class DualRotationMixin:
         self._rotation_note('insufficient_improvement',victim=key[0],challenger=symbol,
             victim_gap=old_gap,challenger_gap=gap,minimum_improvement=improvement,
             similar_order_rule=similar,blocked_groups=blocked)
-        if (not policy.replacement_allowed(old_gap,gap,ceiling=policy.cancel_gap,
+        if (not policy.replacement_allowed(old_gap,gap,ceiling=rotation_gap,
                 count=len(grouped),minimum_improvement=improvement)
                 or not self._rotation_preflight(plans,prices)):
             return ordinary_gap if len(active_groups) < MAX_PENDING_GROUPS and at_most(gap,ordinary_gap) else None
@@ -328,7 +332,7 @@ class DualRotationMixin:
                 self._cancel_entry(row['client_order_id'],'replaced_by_closer')
         # The entire marked victim group is now a separate cancel backlog.
         # Its physical identity survives, but the challenger sends immediately.
-        return min(policy.cancel_gap,old_gap-improvement)
+        return min(rotation_gap,old_gap-improvement)
 
     def _resume_dual_rotation_cancels(self, pending, now):
         """Recover at most two exact victims; no ACK wait or worker sleep."""

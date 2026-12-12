@@ -93,7 +93,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261212-dual-ws-load-v55'
+        self._runtime_source['build'] = '20261212-dual-rapid-v56'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -1202,7 +1202,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         # short-circuit when even the best possible price cannot replace
         # anyone. A touch, vacancy or any uncertainty takes the full route.
         if (tick is not None and opportunity is None and not base_extra and not self.positions
-                and not self.ledger.state.get('dual_pending_rotation') and not tick.touch
+                and not self.ledger.state.get('dual_pending_rotation') and not tick.touch and not tick.rapid
                 and symbol not in touches and symbol in self._distance_repeats
                 and self._repeat_distance_block(symbol, tick, now)):
             return False
@@ -1297,6 +1297,19 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         if price is None:
             self._record_dual_admission_failure(symbol,quote.get('reason') or 'dual_no_admission_quote',quote)
             return False
+        rapid = False
+        if tick is not None and tick.rapid and not base_extra and tick.symbol == symbol:
+            policy = self.market.entry_opportunities.policies.get(symbol)
+            rapid = bool(policy and policy.bar == plan_bar and policy.token == tick.rapid[0]
+                and plan_bar <= tick.exchange_ms < plan_bar+cfg.BAR_MS
+                and tick.generation == self.market.generation[tick.group]
+                and tick.group not in self.market.errors
+                and tick.receive_seq > self.market._entry_reject_cutoffs.get(symbol, {}).get('tick',0)
+                and 0 <= now*1000-tick.event_ms <= 250
+                and tick.received_epoch_ms >= quote_fence
+                and tick.price_value <= anchor['limit_price']*(1+cfg.DUAL_RAPID_GAP+1e-12))
+        if rapid:
+            live_quote = dict(live_quote, rapid_drop=True)
         paired = 'NEW' in plans and 'BASE' in plans
         if paired:
             candidates = [plans[leg] for leg in ('NEW','BASE')]
@@ -1328,11 +1341,12 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         if (not vacancy and active_groups is not None and not base_extra and not self.positions
                 and not quote_fence and price > anchor['limit_price']):
             gap = live_quote['selected']/anchor['limit_price']-1
-            above = gap > DUAL_GAP_POLICY.cancel_gap+1e-12
+            rotation_gap = cfg.DUAL_RAPID_GAP if rapid else DUAL_GAP_POLICY.cancel_gap
+            above = gap > rotation_gap+1e-12
             if above:
                 self._rotation_note('above_admission_range', challenger=symbol, challenger_gap=gap,
                     ordinary_gap_ceiling=self._dual_first_admission_gap(plans, len(active_groups)),
-                    rotation_gap_ceiling=DUAL_GAP_POLICY.cancel_gap)
+                    rotation_gap_ceiling=rotation_gap)
             if above or self._cannot_improve(symbol, gap, anchors, opportunity is not None):
                 self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
                 return False
@@ -1370,7 +1384,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                 quote, price = live_quote, live_quote['selected']
             elif opportunity is not None:
                 count = len(self.dual_book.pending_groups()) if active_groups is None else len(active_groups)
-                ordinary = self._dual_first_admission_gap(plans, count)
+                ordinary = cfg.DUAL_RAPID_GAP if rapid else self._dual_first_admission_gap(plans, count)
                 ceiling = ordinary if count < MAX_PENDING_GROUPS and price <= anchor['limit_price']*(1+ordinary+1e-12) else ceiling
         if ceiling is None:
             self._record_dual_admission_failure(symbol,'dual_admission_distance_rejected',quote)
@@ -1441,7 +1455,12 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                 row.update(qualify_quote(quote, row['limit_price'], leg_ceiling),
                     entry_quote_policy='tiered_admission', entry_admission_mode=admission_mode,
                     entry_signal_session_id=payload.get('signal_session_id', ''))
+                if rapid:
+                    row['rapid_drop'] = dict(zip(('token','delay_ms','average_ms','drop','prints',
+                                                  'consecutive_sells','sell_qty','total_qty'),tick.rapid))
                 context = dict(quote.get('timing') or {})
+                if rapid:
+                    context['rapid_drop'] = row['rapid_drop']
                 context.update(self.market.entry_opportunities.evidence(symbol))
                 if opportunity is not None:
                     # Rotation uses live pricing, but its scheduling evidence
@@ -1906,7 +1925,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                     # Rotation-only range is not ordinary admission evidence.
                     # Below the rotation floor it cannot authorize an entry;
                     # do not duplicate an ordinary queue's rejected calculation.
-                    if (quote['selected'] > policy.ordinary
+                    if (quote['selected'] > policy.ordinary and not event.rapid
                             and not self.ledger.state.get('dual_pending_rotation')
                             and len(self.dual_book.pending_groups()) < MIN_ROTATION_GROUPS):
                         continue
@@ -1925,7 +1944,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                     permanent = any(r.get('status') == 'REJECTED' and not r.get('retry') for r in outcomes)
                     owned = [r for r in (*self.tracked.values(), *self.positions.values())
                              if r.get('plan_key') in policy.keys]
-                    if not permanent and not owned:
+                    if not permanent and not owned and any(kind != 'rapid' for _,_,kind in claim.proofs):
                         retry_at = max(time.time()+.25, *(float(r.get('retry_after') or 0) for r in outcomes))
             except Exception:
                 retry_at = time.time()+.25

@@ -26,6 +26,7 @@ class OpportunityPolicy:
     limits: tuple
     ordinary: float
     rotation: float
+    rapid: float = 0.
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,7 +98,8 @@ class EntryOpportunities:
                 ordinary = max(ordinary, plans['BASE']['limit_price']*(1+cfg.DUAL_BASE_BOOTSTRAP_PLACE_GAP+1e-12))
             policies[symbol] = OpportunityPolicy(next(self._sequence), signature, rows[0][2], cutoff,
                 frozenset(r[1] for r in rows), tuple((r[0], r[3]) for r in rows),
-                ordinary, anchor['limit_price']*(1+cfg.CANCEL_GAP+1e-12))
+                ordinary, anchor['limit_price']*(1+cfg.CANCEL_GAP+1e-12),
+                anchor['limit_price']*(1+cfg.DUAL_RAPID_GAP+1e-12))
         plan_symbols = {key: symbol for symbol, p in policies.items() for key in p.keys}
         outcomes = outcomes or {}
         terminal = {k for k in plan_symbols if outcomes.get(k) and not outcomes[k].get('retry')}
@@ -154,7 +156,7 @@ class EntryOpportunities:
         self._ready.pop(symbol, None)
         self._urgent.pop(symbol, None)
         if due == 0:
-            target = self._urgent if any(k[1].startswith('touch') for k in record['proofs']) else self._ready
+            target = self._urgent if any(k[1] == 'rapid' or k[1].startswith('touch') for k in record['proofs']) else self._ready
             target[symbol] = None
         elif due != float('inf'):
             heapq.heappush(self._heap, (due, record['version'], symbol))
@@ -276,9 +278,11 @@ class EntryOpportunities:
                 or tick.symbol in self._settled_symbols):
             return False
         price = tick.price_value if tick.price_value is not None else float(tick.price)
-        if not 0 < price <= max(policy.ordinary, policy.rotation):
+        rapid = tick.rapid and tick.rapid[0] == policy.token and price <= policy.rapid
+        if not rapid and not 0 < price <= max(policy.ordinary, policy.rotation):
             return False
-        stages = (('rotation',) if price > policy.ordinary else
+        stages = (('rapid',) if rapid and price > policy.ordinary else
+                  ('rotation',) if price > policy.ordinary else
                   ('ordinary',) if price > policy.rotation else ('ordinary', 'rotation'))
         if policy.bar <= tick.exchange_ms < policy.bar+cfg.BAR_MS:
             for leg, limit in policy.limits:
@@ -308,7 +312,7 @@ class EntryOpportunities:
             for stage in stages:
                 key = tick.source, stage
                 old = record['proofs'].get(key)
-                if old is None:
+                if old is None or (stage == 'rapid' and tick.event_ms-old[0].event_ms > 250):
                     added = True
                 elif price >= (old[0].price_value if old[0].price_value is not None else float(old[0].price)):
                     # A pending send can reject the minimum while a later,
@@ -388,7 +392,7 @@ class EntryOpportunities:
                 return {}
             tick = trace['tick'] if trace else record['first']
             prior = trace and trace['previous']
-            result = dict(first_range_kind='ordinary' if trace else 'rotation',
+            result = dict(first_range_kind='ordinary' if trace else 'rapid' if tick.rapid else 'rotation',
                 first_range_ms=tick.received_epoch_ms, first_range_price=float(tick.price),
                 first_range_exchange_ms=tick.exchange_ms, first_range_event_ms=tick.event_ms, first_range_source=tick.source,
                 first_review_ms=trace and trace['review'], range_low=record and record['low'],

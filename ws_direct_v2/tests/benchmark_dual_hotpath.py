@@ -74,7 +74,7 @@ def feedback_case(case, market, runs, profile_path):
 
 
 def owner_case(trade_class, market_class, frames, scenario, profile_path=None, rate=0, *,
-               shock_symbols=0, socket_load=False, wire_clock=False):
+               shock_symbols=0, socket_load=False, wire_clock=False, rapid=False):
     with patch.object(fixture,'DualTrade',trade_class):
         case=fixture.DualTradeTests('test_same_symbol_pair_is_one_batch_with_two_recoverable_identities')
         case.setUp()
@@ -151,6 +151,10 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
         expected_pending=len(case.trade.tracked)
         initial={key:sum(feed.counts.get(key,0) for feed in market.quote_feeds)
                  for key in ('received','decided','screened_far','rejected_backlog','overflow')}
+        if rapid:
+            # Keep transaction times monotonic relative to the fixture seed.
+            # Only the lag E -> recv varies in this synthetic burst replay.
+            case.case.now += .030
         raws=[]
         expected_shocks=0
         hot = scenario in ('owned_hot','held_hot')
@@ -162,19 +166,38 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
                     else 8 if hot else 700)%2)*.0001
             if shock_symbols and index >= 8:
                 shock = index < 8+shock_symbols and (i//700)%2 == 1
-                value = 1.011 if shock else 1.04
+                value = (1.026 if rapid else 1.011) if shock else 1.04
                 expected_shocks += int(shock)
             raws.append(json.dumps(dict(s=symbols[index],p=str(value),b=str(value),B='2',E=stamp,T=stamp,u=i+2)))
         clock=patch.object(time,'monotonic_ns',time.perf_counter_ns)
         delays=[]
+        if rapid:
+            if not rate or not socket_load:
+                raise ValueError('rapid replay needs paced direct feeds')
+            # The fixture freezes epoch time, but ingestion subtracts real
+            # time spent parsing. Run both clocks together for this replay.
+            def replay_epoch():
+                return case.case.now + (time.perf_counter()-began)
         if socket_load:
             from v9711_live.execution.ws_load import SocketLoad
             for feed in (market, market.direct_book):
                 feed._socket_load = SocketLoad(feed)
+        last_high = {}
+        timed_sweeps = 0
         def ingest(i,raw):
+            nonlocal timed_sweeps
             if socket_load or wire_clock:
                 wire = time.monotonic_ns()
             row=json.loads(raw)
+            if rapid:
+                lag = 25 if row['p']=='1.026' else 3
+                epoch_ms = round((case.case.now + (wire/1e9-began))*1000)
+                row['T'], row['E'] = epoch_ms-30, epoch_ms-lag
+                if i%3 == 0:
+                    if row['p']=='1.04':
+                        last_high[row['s']] = row['T']
+                    elif row['p']=='1.026' and row['T']-last_high.get(row['s'],0) <= 100:
+                        timed_sweeps += 1
             source=i%3
             if (socket_load or wire_clock) and source != 1:
                 feed = market if not source else market.direct_book
@@ -184,7 +207,9 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
                     feed._socket_load.parsed_ns = time.monotonic_ns() if i%128 == 0 else 0
                     if not feed._socket_load.route(s, feed.group_for[s], row['u'], stamp, row['p'], ()):
                         raise AssertionError('unexpected socket route')
-            if source==0:
+            if source==0 and rapid:
+                market.update(row['s'],row['p'],row['T'],event_time_ms=row['E'],trade_qty='2.5',buyer_maker=True)
+            elif source==0:
                 market.update(row['s'],row['p'],row['T'],event_time_ms=row['E'])
             elif source==1:
                 market.update_book(row['s'],row['b'],row['B'],row['T'],row['u'],event_time_ms=row['E'])
@@ -192,6 +217,8 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
                 market.update_direct_book(row['s'],row['b'],row['B'],row['T'],row['u'],event_time_ms=row['E'])
         with clock,production_gil(),profile(profile_path):
             began,cpu=time.perf_counter(),time.process_time()
+            if rapid:
+                case.case.stack.enter_context(patch.object(time,'time',replay_epoch))
             if rate:
                 done,errors=threading.Event(),[]
                 def produce():
@@ -199,6 +226,11 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
                         for i,raw in enumerate(raws):
                             if i%32==0:
                                 done.wait(max(0.,began+i/rate-time.perf_counter()))
+                                if rapid and time.time()-case.payload['generated_at_epoch'] >= .5:
+                                    # Keep publishing the same bar while the replay clock advances.
+                                    now = time.time()
+                                    case.payload = dict(case.payload, generated_at_epoch=now, expires_at_epoch=now+30)
+                                    case.trade._desired_reader.revision += 1
                             ingest(i,raw)
                     except Exception as exc:
                         errors.append(repr(exc))
@@ -232,7 +264,7 @@ def owner_case(trade_class, market_class, frames, scenario, profile_path=None, r
             assert not counters['overflow'] and not counters['rejected_backlog']
         assert len(case.trade.tracked)==expected_pending and len(case.batches)==8
         delays.sort()
-        return dict(case=scenario,frames=frames,expected_shocks=expected_shocks,
+        return dict(case=scenario,frames=frames,expected_shocks=expected_shocks,timed_sweeps=timed_sweeps,
             elapsed_s=round(elapsed,4),cpu_s=round(cpu,4),frames_per_second=round(frames/elapsed),
             counters=counters,pending_legs=expected_pending,position_legs=len(case.trade.positions),
             groups=len(case.trade.dual_book.pending_groups()),target_rate=rate,

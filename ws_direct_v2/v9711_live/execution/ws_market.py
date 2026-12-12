@@ -17,6 +17,7 @@ import threading
 import time
 from dataclasses import dataclass, replace, field
 from .ws_load import SocketLoad
+from .rapid_drop import DropWindow
 from types import SimpleNamespace
 from pathlib import Path
 from .. import config as cfg
@@ -52,6 +53,7 @@ class Tick:
     source_age_ms: float | None = None  # Exchange/event clock age at application receive.
     price_value: float | None = None  # Parsed once on ingress; price text remains exact authority.
     probe: list | None = field(default=None, compare=False, repr=False)
+    rapid: tuple | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +199,7 @@ class DirectMarket:
         self._price_run_start = {}
         self._last_tick_wake = {}
         self._entry_recheck_symbols = set()
+        self._drop_windows = {}
         self.coalesce_equal_trades = False
         self.processed = {}  # owner thread only
         self.committed = {}
@@ -319,7 +322,7 @@ class DirectMarket:
 
     def update(self, symbol, price, exchange_time_ms, *, valid=True, quantity=None,
                event_time_ms=None, trade_qty=None, ask=None, ask_quantity=None, relay_timing=None,
-               observation_only=False, numeric_price=None):
+               observation_only=False, numeric_price=None, buyer_maker=None):
         received_ns = self._last_wire_ns or time.monotonic_ns()
         self._last_wire_ns = 0
         if self._subscription_symbols is not None and symbol not in self._subscription_symbols:
@@ -391,6 +394,21 @@ class DirectMarket:
                     self._volume_bars = {k: v for k, v in self._volume_bars.items() if k >= bar-59*180}
                     self._volume_bar, self._volume_bar_base = bar, self.counts['received']
                 self.counts['received'] += 1
+                rapid = None
+                if (self.source == 'tick' and valid and not observation_only and self.entry_opportunities
+                        and (policy := self.entry_opportunities.policies.get(symbol))
+                        and policy.bar <= stamp < policy.bar+cfg.BAR_MS and event_stamp > 0):
+                    delay = max(0., received_epoch_ms-event_stamp)
+                    window = self._drop_windows.get(symbol)
+                    if (window is None or window.token != policy.token or window.group != group
+                            or window.generation != generation or stamp-window.last > 5000):
+                        window = self._drop_windows[symbol] = DropWindow(policy, group, generation, stamp, value, delay)
+                    rapid = window.push(policy, value, stamp, delay, trade_qty, buyer_maker)
+                    # Neither a replay nor an expired burst gets queue priority.
+                    if rapid and (delay > 250 or received_epoch_ms-stamp > 250):
+                        rapid = None
+                    if rapid:
+                        retry_wake = True
                 probe = None
                 if load and (load.parsed_ns or source_age_ms > 30):
                     probe = load.trace(symbol, group, event_stamp, stamp, received_epoch_ms,
@@ -428,7 +446,7 @@ class DirectMarket:
                             None if trade_qty is None else str(trade_qty),
                             None if ask is None else str(ask),
                             None if ask_quantity is None else str(ask_quantity), relay_timing, touch, observation_only,
-                            source_age_ms, value, probe)
+                            source_age_ms, value, probe, rapid)
                 if observation_only:
                     # Preserve the observed crossing without changing any live
                     # cache, receipt, generation, valuation or unchanged-price run.
@@ -791,6 +809,7 @@ class DirectMarket:
                                   feed.rejected_ingress, feed._price_run_start, feed._last_tick_wake):
                         cache.pop(symbol, None)
                     feed._entry_recheck_symbols.discard(symbol)
+                    feed._drop_windows.pop(symbol, None)
                 changed = True
         if changed:
             LOG.info('trade Signal subscriptions eligible_or_managed=%d universe=%d', len(symbols), len(self.symbols))
@@ -1377,6 +1396,8 @@ class DualMarket(DirectMarket):
             not p[2].startswith('touch'), p[0].received_ns))
         seen = set()
         for tick, epoch, kind in ranked:
+            if kind == 'rapid' and not 0 <= claim.attempt_epoch_ms-tick.event_ms <= 250:
+                continue
             identity = tick.source, tick.receive_seq
             if identity in seen:
                 continue

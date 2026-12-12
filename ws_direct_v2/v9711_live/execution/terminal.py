@@ -225,8 +225,12 @@ def entry_timing_lines(timing):
               'far_rejected': '距离换单/远价单二次行情检查拒绝'}
     check = timing.get('entry_send_check')
     check_lines = [f'      发送检查: {checks.get(check, check)}'] if check else []
+    if burst := timing.get('rapid_drop'):
+        quote_lines.append(f'      急跌准入 延迟={burst["delay_ms"]:.2f}ms 同币均值={burst["average_ms"]:.2f}ms '
+                           f'跌幅={burst["drop"]:.4%} 聚合成交={burst["prints"]} 连续主动卖={burst["consecutive_sells"]} '
+                           f'主动卖量/总量={burst["sell_qty"]:g}/{burst["total_qty"]:g}')
     if timing.get('first_range_ms'):
-        kind = '普通' if timing.get('first_range_kind') == 'ordinary' else '换单'
+        kind = {'ordinary':'普通','rapid':'急跌'}.get(timing.get('first_range_kind'), '换单')
         scope = '本bar' if timing.get('first_range_exchange_ms') and kind == '普通' else '本轮'
         quote_lines.append(f'      {scope}首次进入{kind}范围={iso_ms(timing["first_range_ms"])} '
                            f'{timing.get("first_range_source")}={timing.get("first_range_price")} '

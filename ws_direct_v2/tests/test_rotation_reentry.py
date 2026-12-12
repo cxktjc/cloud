@@ -225,7 +225,7 @@ class RotationReentryTests(unittest.TestCase):
             self.h.orders[client_order_id] = result
             return deepcopy(result)
         with patch.object(self.trade.client, '_broker_call', side_effect=broker):
-            self.h.event(price=.995*1.0244)
+            self.h.event(price=.995*1.0229)
             row = self.rows()[0]
             row['rotation_retiring'] = True
             self.trade._cancel_entry(row['client_order_id'], 'replaced_by_closer')

@@ -403,6 +403,9 @@ async def consume_group(
                                     data.get('u'), event_time_ms=event_stamp, ask=data.get('a'),
                                     ask_quantity=data.get('A'))
                                     if stream_kind == 'bookTicker' else state.update(
+                                        symbol, str(data.get('p', '')), stamp, buyer_maker=data.get('m'),
+                                        event_time_ms=event_stamp, trade_qty=data.get('q'))
+                                    if load is not None else state.update(
                                         symbol, str(data.get('p', '')), stamp,
                                         event_time_ms=event_stamp, trade_qty=data.get('q')))
                     except BufferError as exc:
