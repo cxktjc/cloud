@@ -85,7 +85,7 @@ class VacancySendPolicyTests(unittest.TestCase):
         self.assertEqual(result['_entry_send_quote']['entry_send_check'], 'vacancy_preserved')
 
     def test_first_admission_outside_ceiling_does_not_register_or_send(self):
-        self.h.event(price=1.019)
+        self.h.event(price=1.0246)
         self.assertFalse(self.trade.tracked)
         self.assertFalse(self.h.batches)
 

@@ -81,12 +81,12 @@ class DualOpportunityPathTests(unittest.TestCase):
             self.assertEqual(attempt['latest']['entry_send_check'],'vacancy_preserved')
             self.assertFalse(attempt['last_error'])
 
-    def test_near_queue_event_outside_initial_admission_records_both_legs_without_ids(self):
+    def test_first_bar_event_outside_initial_admission_records_both_legs_without_ids(self):
         before = deepcopy(self.trade.ledger.state)
         with patch('v9711_live.execution.dual_trade.LOG.info') as log:
-            self.h.event(price=1.0195)
+            self.h.event(price=1.0246)
             for _ in range(20):
-                self.h.event(price=1.0195)
+                self.h.event(price=1.0246)
             self.assertEqual(log.call_count,1)
         self.assertFalse(self.h.batches)
         self.assertEqual(self.trade.ledger.state,before)
@@ -98,8 +98,8 @@ class DualOpportunityPathTests(unittest.TestCase):
             detail = attempt['last_skip_detail']
             self.assertEqual(detail['stage'],'admission')
             self.assertEqual(detail['pending_groups'],0)
-            self.assertAlmostEqual(detail['selected'],1.0195)
-            self.assertAlmostEqual(detail['rotation']['challenger_gap'],.0195)
+            self.assertAlmostEqual(detail['selected'],1.0246)
+            self.assertAlmostEqual(detail['rotation']['challenger_gap'],.0246)
         stages = self.trade._dual_opportunity_snapshot(self.h.case.now)[self.h.case.bar]
         self.assertEqual(stages['owner_events'], 1)
         self.assertEqual(stages['blocked']['dual_admission_distance_rejected'], 2)

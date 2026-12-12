@@ -367,7 +367,8 @@ class MaintenancePhaseTests(TradeCase):
             self.trade.step(now=self.h.case.now)
         self.assertEqual(self.market.counts['decided']-before, 3)
         self.assertTrue(self.market.events.empty())
-        self.assertFalse(self.h.batches)  # All three prices remain outside ordinary paired admission.
+        self.assertEqual(len(self.h.batches), 1)  # All three qualify, submit the pair once.
+        self.assertEqual(len(self.h.batches[0]), 2)
 
     def test_qualifying_quote_during_presentation_sends_pair_before_later_feedback_stage(self):
         presentation = self.market.presentation_prices

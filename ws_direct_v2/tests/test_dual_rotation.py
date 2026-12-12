@@ -49,7 +49,7 @@ class DualRotationTests(unittest.TestCase):
     def pending(self):
         return self.trade.ledger.state.get('dual_pending_rotation')
 
-    def test_base_only_first_admission_uses_wider_tiered_gaps_but_pair_keeps_new_gate(self):
+    def test_base_and_new_share_245_vacancy_distance(self):
         base = {'BASE': dict(symbol='SOLOUSDT', strategy_leg='BASE', limit_price=1.,
             order_bar_open_ms=self.h.case.bar, exit_due_epoch=self.h.case.now+180)}
         pair = dict(base, NEW=dict(symbol='PAIRUSDT', strategy_leg='NEW', limit_price=1.,
@@ -58,8 +58,43 @@ class DualRotationTests(unittest.TestCase):
         self.assertEqual(self.trade._dual_first_admission_gap(base,4),.0245)
         self.assertEqual(self.trade._dual_first_admission_gap(base,5),.0245)
         self.assertEqual(self.trade._dual_first_admission_gap(base,7),.0245)
-        self.assertEqual(self.trade._dual_first_admission_gap(pair,0),cfg.BOOTSTRAP_PLACE_GAP)
-        self.assertEqual(self.trade._dual_first_admission_gap(pair,5),cfg.SIGNAL_DISCOVERY_GAP)
+        self.assertEqual(self.trade._dual_first_admission_gap(pair,0),.0245)
+        self.assertEqual(self.trade._dual_first_admission_gap(pair,5),.0245)
+
+    def test_new_pair_vacancy_boundary_and_rebound_keep_both_legs(self):
+        self.trade._load_dual_signal(self.h.case.now)
+        self.h.event('N0USDT', price=1.024501)
+        self.assertFalse(self.h.batches)
+        self.h.event('N0USDT', price=1.0245)
+        self.assertEqual(len(self.h.batches), 1)
+        self.assertEqual(len(self.h.batches[0]), 2)
+        self.h.event('N0USDT', price=1.0246)
+        self.assertEqual(len(self.trade.tracked), 2)
+        self.assertFalse(any(r.get('cancel_requested') for r in self.trade.tracked.values()))
+
+    def test_new_only_uses_wider_queue_after_first_event(self):
+        from v9711_live.contracts import atomic_write_json
+        self.h.payload['candidate_templates'] = [r for r in self.h.payload['candidate_templates']
+                                                 if r['strategy_leg'] == 'NEW']
+        atomic_write_json(cfg.DESIRED_FILE, self.h.payload)
+        self.trade._load_dual_signal(self.h.case.now)
+        self.trade.market.events.enable_ingress_screening()
+        self.h.event(price=1.04)
+        self.assertFalse(self.trade.tracked)
+        self.h.event(price=1.0245)
+        self.assertEqual([r['strategy_leg'] for r in self.trade.tracked.values()], ['NEW'])
+
+    def test_pre_drop_quotes_pass_with_vacancies(self):
+        self.h.event('N0USDT', price=.01585/.015483)
+        self.h.event('N1USDT', price=.4748/.463905)
+        self.assertEqual([len(batch) for batch in self.h.batches], [2, 2])
+
+    def test_new_vacancy_range_does_not_expand_full_rotation(self):
+        self.build()
+        self.quote('N0USDT', 1.04)
+        self.h.event('N8USDT', price=1.0235)
+        self.assertEqual(len(self.h.batches), 8)
+        self.assertFalse(self.pending())
 
     def test_base_only_admission_ceiling_allows_245_with_free_slot_but_not_full_book(self):
         self.h.publish(symbols=('N0USDT',))
@@ -186,7 +221,7 @@ class DualRotationTests(unittest.TestCase):
         self.build(1)
         old = set(self.trade.tracked)
         self.quote('N0USDT',1.022935)
-        self.h.event('N8USDT',price=1.019584)
+        self.h.event('N8USDT',price=1.024584)
         self.assertTrue(old <= self.trade.tracked.keys())
         self.assertEqual(len(self.h.batches),1)
         self.assertEqual(len(self.trade.dual_book.pending_groups()),1)
@@ -519,8 +554,8 @@ class DualRotationTests(unittest.TestCase):
         new = next(r for r in self.trade.tracked.values() if r['symbol']=='N8USDT' and r['strategy_leg']=='NEW')
         self.assertAlmostEqual(new['entry_gap_ceiling'],.021)
 
-    def test_new_admission_above_one_point_eight_five_without_rotation_still_rejects(self):
-        self.h.event('N8USDT',price=1.019)
+    def test_new_admission_above_two_point_four_five_without_rotation_still_rejects(self):
+        self.h.event('N8USDT',price=1.0246)
         self.assertFalse(self.h.batches)
         self.assertIsNone(self.pending())
 

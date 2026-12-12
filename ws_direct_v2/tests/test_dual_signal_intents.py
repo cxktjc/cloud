@@ -25,7 +25,7 @@ class DualSignalIntentTests(unittest.TestCase):
     def quote(self, symbol, price, *, age=0):
         return PriceQuote(symbol, price, int((self.now-age)*1000), self.now, 1)
 
-    def test_user_842_candidates_example_keeps_only_near_grvt(self):
+    def test_user_842_candidates_example_includes_new_at_wider_distance(self):
         rows = [self.row('GRVTUSDT', price=.087009), self.row('B2USDT', 'NEW', .3889275),
                 self.row('POWERUSDT', price=.0578896)]
         prices = {'GRVTUSDT':.0886, 'B2USDT':.3969, 'POWERUSDT':.05908}
@@ -35,8 +35,8 @@ class DualSignalIntentTests(unittest.TestCase):
             prices[symbol] = 1.
         desired, stats = select_dual_orders(rows, {s:self.quote(s,p) for s,p in prices.items()}, now=self.now)
         self.assertEqual(len(rows),842)
-        self.assertEqual([(r['symbol'],r['strategy_leg']) for r in desired],[('GRVTUSDT','BASE')])
-        self.assertEqual(stats['near_place_candidates'],1)
+        self.assertEqual([(r['symbol'],r['strategy_leg']) for r in desired],[('B2USDT','NEW'),('GRVTUSDT','BASE')])
+        self.assertEqual(stats['near_place_candidates'],2)
 
     def test_pair_shares_new_anchor_but_base_only_uses_own_limit_and_negative_gap_is_valid(self):
         rows = [self.row('PAIR','NEW',97.5),self.row('PAIR','BASE',97.),

@@ -315,7 +315,7 @@ class EntryOpportunityTests(unittest.TestCase):
         self.assertFalse(self.h.batches)
 
     def test_far_and_invalid_prices_are_not_opportunities(self):
-        for price in (1.2, 1.0211):
+        for price in (1.2, 1.0246):
             self.put(price=price)
         self.market.update('N8USDT', '.99', int(self.h.case.now*1000), valid=False)
         self.assertFalse(self.box.pending_hint)
@@ -324,7 +324,10 @@ class EntryOpportunityTests(unittest.TestCase):
 
     def test_rotation_only_proofs_below_rotation_floor_respect_claim_limit(self):
         for i in range(5):
-            self.put(f'N{i}USDT', 1.02)
+            symbol = f'N{i}USDT'
+            # Isolate the rotation-only route even with wider default vacancy pricing.
+            self.box.policies[symbol] = replace(self.box.policies[symbol], ordinary=1.0185)
+            self.put(symbol, 1.02)
         with patch.object(self.trade, '_admit_symbol', side_effect=AssertionError('no eligible admission route')):
             self.assertEqual(self.trade._service_entry_opportunities(limit=1, budget_seconds=.1), 1)
         self.assertEqual(self.box.pending_hint, 4)

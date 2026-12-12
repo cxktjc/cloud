@@ -15,7 +15,7 @@ class DualRotationMixin:
     @staticmethod
     def _dual_first_admission_gap(plans, active_group_count):
         if 'NEW' in plans or len(plans) != 1 or 'BASE' not in plans:
-            return cfg.SIGNAL_DISCOVERY_GAP
+            return cfg.DUAL_NEW_PLACE_GAP
         return (cfg.DUAL_BASE_BOOTSTRAP_PLACE_GAP
                 if active_group_count < cfg.BOOTSTRAP_PENDING_ORDERS
                 else cfg.DUAL_BASE_FILL_PLACE_GAP)

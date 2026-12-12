@@ -91,7 +91,7 @@ class EntryOpportunities:
                 policies[symbol] = old
                 continue
             anchor = plans.get('NEW') or plans['BASE']
-            gap = cfg.SIGNAL_DISCOVERY_GAP if 'NEW' in plans else cfg.DUAL_BASE_BOOTSTRAP_PLACE_GAP
+            gap = cfg.DUAL_NEW_PLACE_GAP if 'NEW' in plans else cfg.DUAL_BASE_BOOTSTRAP_PLACE_GAP
             ordinary = anchor['limit_price']*(1+gap+1e-12)
             if base_extra and 'BASE' in plans:
                 ordinary = max(ordinary, plans['BASE']['limit_price']*(1+cfg.DUAL_BASE_BOOTSTRAP_PLACE_GAP+1e-12))

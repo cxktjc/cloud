@@ -35,7 +35,8 @@ def select_dual_orders(templates, quotes, *, now, incumbents=(), held_positions=
             continue
         anchor = legs.get('NEW') or legs['BASE']
         anchor_gap = (quote.price-anchor['limit_price'])/anchor['limit_price']
-        within = anchor_gap <= cfg.SIGNAL_DISCOVERY_GAP+1e-12
+        discovery_gap = cfg.DUAL_NEW_PLACE_GAP if 'NEW' in legs else cfg.SIGNAL_DISCOVERY_GAP
+        within = anchor_gap <= discovery_gap+1e-12
         for row in legs.values():
             gap = (quote.price-row['limit_price'])/row['limit_price']
             near += int(within)

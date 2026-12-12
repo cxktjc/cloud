@@ -64,7 +64,7 @@ def pair_diagnostics(trade, payload, status, *, now, prices, limit=8):
         quote = trade.market.admission_quote(symbol,event=remembered)
         price = quote.get('selected')
         anchor = legs.get('NEW') or legs.get('BASE')
-        ordinary_gap = trade._dual_first_admission_gap(legs, ordinary_count) if anchor else cfg.SIGNAL_DISCOVERY_GAP
+        ordinary_gap = trade._dual_first_admission_gap(legs, ordinary_count) if anchor else cfg.DUAL_NEW_PLACE_GAP
         output = dict(symbol=symbol, qv20=feature.get('qv20'), legs={})
         if quote.get('selected') is None:
             output['quote_ages'] = trade.market.quote_diagnostics(symbol)
@@ -239,7 +239,7 @@ def rotation_lines(data):
         return []
     minimum_groups = int(data.get('minimum_groups') or 4)
     retiring_limit = int(data.get('max_retiring_groups') or 8)
-    lines = [f'普通挂单距离换组: 至少{minimum_groups}组才比较；NEW/配对组按{cfg.SIGNAL_DISCOVERY_GAP:.2%}、BASE_ONLY按2.45%补空位，'
+    lines = [f'普通挂单距离换组: 至少{minimum_groups}组才比较；NEW/配对组按{cfg.DUAL_NEW_PLACE_GAP:.2%}、BASE_ONLY按2.45%补空位，'
              '达到门槛后少于5组改善≥0.30个百分点，5组起≥0.22个百分点，'
              '5组起且距离相近时≥0.20个百分点；相对距离上限2.1%。'
              f'换组新组直接batch，旧组单独待撤，不等上一轮撤单确认；最多{retiring_limit}组待撤，满额才暂停新增换组。']

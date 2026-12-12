@@ -93,7 +93,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261212-dual-bounded-rotation-v53'
+        self._runtime_source['build'] = '20261212-dual-new-245-v54'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -248,7 +248,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                 self._dual_admission_gaps = {
                     symbol: max((cfg.DUAL_BASE_BOOTSTRAP_PLACE_GAP
                                  if row.get('strategy_leg') == 'BASE'
-                                 else cfg.CANCEL_GAP) for row in rows.values())
+                                 else cfg.DUAL_NEW_PLACE_GAP) for row in rows.values())
                     for symbol, rows in self._dual_templates.items()}
         follow_templates = self._dual_follow_policy_templates
         if follow_templates is self._dual_policy_follow_source:
