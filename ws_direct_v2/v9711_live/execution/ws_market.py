@@ -407,7 +407,7 @@ class DirectMarket:
                         self._recovered_since.setdefault(group, receipt_time)
                     self.receipts[group] = (receipt_time, now)
                     self.errors.pop(group, None)
-                    if not self._capture_entry_opportunity(tick):
+                    if not self._capture_entry_opportunity(tick, old):
                         self.counts['unchanged'] += 1
                         return True
                     retry_wake = True
@@ -421,7 +421,7 @@ class DirectMarket:
                     # Preserve the observed crossing without changing any live
                     # cache, receipt, generation, valuation or unchanged-price run.
                     self.counts['touch_observations'] = self.counts.get('touch_observations', 0)+1
-                    self._capture_entry_opportunity(tick)
+                    self._capture_entry_opportunity(tick, old)
                 else:
                     if not unchanged:
                         self._price_run_start[symbol] = tick.receive_seq
@@ -447,7 +447,7 @@ class DirectMarket:
                         self._recovered_since.setdefault(group, receipt_time)
                     self.receipts[group] = (receipt_time, now)
                     self.errors.pop(group, None)
-                    self._capture_entry_opportunity(tick)
+                    self._capture_entry_opportunity(tick, old)
                     if protected and group in self._overflow_groups:
                         watermark = min(256, self.events.maxsize//4) if self.events.maxsize else 256
                         if self.events.depth_hint() > watermark:
@@ -515,10 +515,10 @@ class DirectMarket:
         self.counts['enqueued'] += 1
         return True
 
-    def _capture_entry_opportunity(self, tick):
+    def _capture_entry_opportunity(self, tick, previous=None):
         mailbox = self.entry_opportunities
         return bool(mailbox is not None and mailbox.enabled
-                    and mailbox.offer(tick, self.source_epochs[tick.group]))
+                    and mailbox.offer(tick, self.source_epochs[tick.group], previous=previous))
 
     def _record_ingress_stall(self, symbol, received_ns, stage, **segments):
         self._ingress_stalls.append(dict(source=self.source, symbol=symbol, stage=stage,
@@ -1030,6 +1030,7 @@ class DualMarket(DirectMarket):
         for feed in self.quote_feeds:
             with feed._lock:
                 feed._entry_recheck_symbols.add(symbol)
+        self.entry_opportunities.reject_through(symbol, self._entry_reject_cutoffs[symbol])
         self._replay_newer_entry_quote(symbol)
 
     def _replay_newer_entry_quote(self, symbol):

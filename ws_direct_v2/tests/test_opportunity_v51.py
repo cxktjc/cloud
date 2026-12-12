@@ -110,6 +110,86 @@ class WakeTests(unittest.TestCase):
         self.assertAlmostEqual(self.b.evidence(self.s)['range_low'], 1.008)
         self.assertEqual(len(self.b._records), 1)
 
+    def test_reject_watermark_does_not_mask_higher_qualifying_price(self):
+        self.put(1.005)
+        self.m.reject_entry_quotes(self.s)
+        self.put(1.012)
+        self.put(1.09)
+        self.assertEqual(self.t._service_entry_opportunities(budget_seconds=.1), 1)
+        self.assertEqual(len(self.h.batches), 1)
+
+    def test_refresh_before_rejection_callback_survives(self):
+        self.put(1.005)
+        seq = self.m.latest_ingress[self.s].receive_seq
+        self.put(1.012)
+        self.m.reject_entry_quotes(self.s, {'tick': seq})
+        self.put(1.09)
+        self.t._service_entry_opportunities(budget_seconds=.1)
+        self.assertEqual(len(self.h.batches), 1)
+
+    def test_first_entry_survives_invalidation_and_bar_roll_without_registration(self):
+        self.put(1.04)
+        self.put(1.013)
+        self.b.reviewed(self.s)
+        self.b.blocked(self.s, 'slot_limit')
+        self.b.invalidate('tick', 1)
+        self.put(1.002)
+        current = self.b.evidence(self.s)
+        self.assertEqual(current['previous_range_price'], 1.04)
+        self.assertAlmostEqual(current['range_jump'], 1.013/1.04-1)
+        self.assertEqual(current['first_range_price'], 1.013)
+        self.assertEqual(current['range_low'], 1.002)
+        rows = deepcopy(self.t._dual_templates)
+        for row in rows[self.s].values():
+            row['order_bar_open_ms'] += cfg.BAR_MS
+            row['plan_key'] += '-next'
+        self.b.publish(rows, 'dual-test', True)
+        self.assertFalse(self.b.evidence(self.s))
+        entry = dict(symbol=self.s, strategy_leg='NEW', entry_bar_open_ms=self.h.case.bar,
+                     signal_session_id='dual-test', position_id='')
+        trace = self.t.session_entries.timings.attempts_for(entry)['range_evidence']
+        self.assertEqual(trace['first_range_price'], 1.013)
+        self.assertEqual(trace['first_range_block'], 'slot_limit')
+        self.assertTrue(trace['first_review_ms'])
+        entry['signal_session_id'] = 'different'
+        self.assertNotIn('range_evidence', self.t.session_entries.timings.attempts_for(entry))
+
+    def test_late_trade_arrival_compared_by_exchange_time(self):
+        stamp = int(self.now*1000)
+        self.put(1.018)
+        def ack(wires):
+            return [dict(r, updateTime=stamp+10) for r in self.h.batch(wires)]
+        self.t.client._post_batch_orders.side_effect = ack
+        self.t._service_entry_opportunities(budget_seconds=.1)
+        self.m.update(self.s, '.998', stamp, event_time_ms=stamp+7)
+        for cid in list(self.t.tracked):
+            self.t._entry_result(cid, dict(self.h.orders[cid], status='CANCELED', updateTime=stamp+500))
+            detail = self.t.session_entries.timings.order(cid)
+            self.assertEqual(detail['exchange_new_update_ms'], stamp+10)
+            self.assertNotIn('exchange_created_ms', detail)
+            low = detail['execution_minima'][0]
+            self.assertEqual((low['exchange_ms'], low['event_ms']), (stamp, stamp+7))
+            self.assertIn('-10ms', ' '.join(entry_timing_lines(detail)))
+
+    def test_full_queue_rejection_and_rebound_still_reach_owner(self):
+        self.m.events.maxsize = 1
+        self.put(1.005)
+        self.assertTrue(self.m.events.full())
+        self.m.reject_entry_quotes(self.s)
+        self.put(1.012)
+        self.put(1.09)
+        self.assertTrue(self.m.events.full())
+        self.t._service_entry_opportunities(budget_seconds=.1)
+        self.assertEqual(len(self.h.batches), 1)
+        self.assertEqual(len(self.h.batches[0]), 2)
+
+    def test_rejection_without_new_quote_cannot_send(self):
+        self.put(1.005)
+        self.m.reject_entry_quotes(self.s)
+        self.assertFalse(self.b.pending_hint)
+        self.t._service_entry_opportunities(budget_seconds=.1)
+        self.assertFalse(self.h.batches)
+
     def test_bounds_and_panel(self):
         self.put(1.018)
         self.b.blocked(self.s, 'position_slots_full')

@@ -13,6 +13,8 @@ import time
 
 from .. import config as cfg
 
+_INF = float('inf')
+
 
 @dataclass(frozen=True, slots=True)
 class OpportunityPolicy:
@@ -51,6 +53,8 @@ class EntryOpportunities:
         self._lock = threading.Lock()
         self._sequence = itertools.count()
         self._records = {}
+        self._bar_entries = {}
+        self._past_entries = OrderedDict()
         self._ready = OrderedDict()
         self._urgent = OrderedDict()
         self._heap = []
@@ -102,6 +106,14 @@ class EntryOpportunities:
             self._publication = templates, session, ready, base_extra
             previous = self.policies
             self.policies = policies
+            # Diagnostic only. Survives rearm, outcome changes, subscription
+            # invalidation and retries; never grants authority to trade.
+            for symbol, trace in tuple(self._bar_entries.items()):
+                policy = policies.get(symbol)
+                if trace['session'] != session or policy and trace['bar'] != policy.bar:
+                    self._past_entries[symbol, trace['bar'], trace['session']] = self._bar_entries.pop(symbol)
+                    if len(self._past_entries) > 2048:
+                        self._past_entries.popitem(last=False)
             opening, self._opening = self._opening, {}
             self._plan_symbols = plan_symbols
             self._terminal_keys = terminal
@@ -216,26 +228,27 @@ class EntryOpportunities:
             self._refresh_settled()
             self._drop(symbol)
 
-    def observe(self, tick):
-        raw = tick.price if tick.source == 'tick' else tick.ask
+    @staticmethod
+    def observe(tick, probes):
+        raw = (tick.price_value if tick.price_value is not None else tick.price) if tick.source == 'tick' else tick.ask
         if not raw:
             return
         try:
             value = float(raw)
         except (ValueError, TypeError, OverflowError):
             return
-        if not 0 < value < float('inf'):
+        if not 0 < value < _INF:
             return
-        for row, minima in self.watch.get(tick.symbol, ()):
-            ns = tick.received_ns
+        ns = tick.received_ns
+        for row, minima in probes:
             if ns < row.get('_registered_ns', ns):
                 continue
-            phase = ('after' if ns >= row.get('_response_ns', row.get('_owner_ack_ns', ns+1))
-                     else 'wire' if ns >= row.get('_send_ns', ns+1) else 'before')
+            ack = row.get('_response_ns') or row.get('_owner_ack_ns')
+            phase = ('after' if ack and ns >= ack else 'wire' if ns >= row.get('_send_ns', _INF) else 'before')
             key = phase, tick.source
             previous = minima.get(key)
             if previous is None or value < previous[0]:
-                minima[key] = value, tick.received_epoch_ms, tick.exchange_ms
+                minima[key] = value, tick.received_epoch_ms, tick.exchange_ms, tick.event_ms
 
     @property
     def opening_pending(self):
@@ -244,16 +257,17 @@ class EntryOpportunities:
     def opening(self, limit=8):
         return [self._opening_ready.popitem()[1] for _ in range(min(limit, len(self._opening_ready)))]
 
-    def offer(self, tick, source_epoch, *, opening_policy=None):
+    def offer(self, tick, source_epoch, *, opening_policy=None, previous=None):
         policy = self.policies.get(tick.symbol)
-        if self.watch and tick.symbol in self.watch and tick.valid and not tick.observation_only and opening_policy is None:
-            self.observe(tick)
+        if (self.watch and (probes := self.watch.get(tick.symbol)) and tick.valid
+                and not tick.observation_only and opening_policy is None):
+            self.observe(tick, probes)
         if (policy and tick.valid and not tick.observation_only and opening_policy is None
                 and tick.received_epoch_ms >= policy.bar+cfg.BAR_MS):
             # Only a wake hint. Recheck the exact live frame after publication.
             with self._lock:
                 if self.policies.get(tick.symbol) is policy:
-                    self._opening[tick.symbol, tick.source] = tick, source_epoch
+                    self._opening[tick.symbol, tick.source] = tick, source_epoch, previous
                     return False
                 policy = self.policies.get(tick.symbol)
         if (not self.enabled or not self._publication[2] or not policy or not tick.valid
@@ -277,10 +291,16 @@ class EntryOpportunities:
             record = self._records.get(tick.symbol)
             if record is None:
                 record = dict(policy=policy, proofs={}, first_owner={}, attempts=0, version=0, due=0.,
-                              first=tick, ordinary=None, low=price, wake_price=price, blocked=None)
+                              first=tick, ordinary=None, low=price, wake_price=price, blocked=None, latest={})
                 self._records[tick.symbol] = record
             if record['ordinary'] is None and price <= policy.ordinary:
                 record['ordinary'] = tick
+                if tick.symbol not in self._bar_entries:
+                    if (previous is not None and (not previous.valid or previous.generation != tick.generation
+                            or previous.receive_seq >= tick.receive_seq)):
+                        previous = None
+                    self._bar_entries[tick.symbol] = dict(session=policy.signature[0], bar=policy.bar, legs=policy.limits,
+                        tick=tick, previous=previous, blocked=None, review=None)
             added = False
             improved = price < record['low']
             if improved:
@@ -291,7 +311,12 @@ class EntryOpportunities:
                 if old is None:
                     added = True
                 elif price >= (old[0].price_value if old[0].price_value is not None else float(old[0].price)):
+                    # A pending send can reject the minimum while a later,
+                    # higher, still admissible frame has already arrived.
+                    if stage in ('ordinary', 'rotation'):
+                        record['latest'][key] = tick
                     continue
+                record['latest'].pop(key, None)
                 record['proofs'][key] = tick, source_epoch, stage
                 record['first_owner'].pop(key, None)
             if improved and price <= record['wake_price']*.9995:
@@ -304,7 +329,44 @@ class EntryOpportunities:
                 self.pending_hint = len(self._records)
             return added
 
+    def reject_through(self, symbol, cutoffs):
+        """Discard only invalidated ordinary proofs. Keep bar touches fenced separately."""
+        with self._lock:
+            record = self._records.get(symbol)
+            if record is None:
+                return
+            changed = False
+            for key, (tick, epoch, stage) in tuple(record['proofs'].items()):
+                cutoff = cutoffs.get(tick.source, 0)
+                if tick.receive_seq > cutoff or stage.startswith('touch'):
+                    continue
+                changed = True
+                record['first_owner'].pop(key, None)
+                later = record['latest'].pop(key, None)
+                if later is not None and later.receive_seq > cutoff:
+                    record['proofs'][key] = later, epoch, stage
+                else:
+                    del record['proofs'][key]
+            if not record['proofs']:
+                self._drop(symbol)
+            elif changed:
+                self._reset_low(record)
+                held = any(self._owners.get(k) == 'pending' for k in record['policy'].keys)
+                self._schedule(symbol, record, float('inf') if held else 0.)
+
+    @staticmethod
+    def _reset_low(record):
+        record['low'] = record['wake_price'] = min(float(p[0].price) for p in record['proofs'].values())
+
+    def reviewed(self, symbol):
+        trace = self._bar_entries.get(symbol)
+        if trace and trace['review'] is None:
+            trace['review'] = time.time()*1000
+
     def blocked(self, symbol, reason):
+        trace = self._bar_entries.get(symbol)
+        if trace and not trace['blocked']:
+            trace['blocked'] = reason
         record = self._records.get(symbol)
         if not record or record['blocked']:
             return
@@ -312,14 +374,30 @@ class EntryOpportunities:
             if self._records.get(symbol) is record and not record['blocked']:
                 record['blocked'] = reason
 
-    def evidence(self, symbol):
+    def evidence(self, symbol, *, plan=None, leg=None):
         with self._lock:
             record = self._records.get(symbol)
-            if not record:
+            trace = self._bar_entries.get(symbol)
+            if plan is not None:
+                if not trace or (trace['bar'], trace['session']) != plan[1:]:
+                    trace = self._past_entries.get(plan)
+                    record = None
+                if not trace or leg and not any(name == leg for name, _ in trace['legs']):
+                    return {}
+            if not record and not trace:
                 return {}
-            tick = record['ordinary'] or record['first']
-            return dict(first_range_kind='ordinary' if record['ordinary'] else 'rotation', first_range_ms=tick.received_epoch_ms, first_range_price=float(tick.price),
-                        first_range_source=tick.source, range_low=record['low'], first_range_block=record['blocked'])
+            tick = trace['tick'] if trace else record['first']
+            prior = trace and trace['previous']
+            result = dict(first_range_kind='ordinary' if trace else 'rotation',
+                first_range_ms=tick.received_epoch_ms, first_range_price=float(tick.price),
+                first_range_exchange_ms=tick.exchange_ms, first_range_event_ms=tick.event_ms, first_range_source=tick.source,
+                first_review_ms=trace and trace['review'], range_low=record and record['low'],
+                first_range_block=trace['blocked'] if trace else record['blocked'])
+            if prior:
+                result.update(previous_range_price=float(prior.price), previous_range_ms=prior.received_epoch_ms,
+                              previous_range_exchange_ms=prior.exchange_ms, previous_range_event_ms=prior.event_ms,
+                              range_jump=float(tick.price)/float(prior.price)-1)
+            return result
 
     def _promote(self, now):
         for _ in range(16):
@@ -396,11 +474,13 @@ class EntryOpportunities:
                 keys = [k for k, p in proofs.items() if p[0].source == source and p[0].group == group]
                 for key in keys:
                     del proofs[key]
+                    record['latest'].pop(key, None)
                     record['first_owner'].pop(key, None)
                     self.invalidated += 1
                 if not proofs:
                     self._drop(symbol)
                 elif keys:
+                    self._reset_low(record)
                     held = any(self._owners.get(k) == 'pending' for k in record['policy'].keys)
                     self._schedule(symbol, record, float('inf') if held else 0.)
 
@@ -412,9 +492,11 @@ class EntryOpportunities:
             for key in tuple(record['proofs']):
                 if key[0] == source:
                     record['proofs'].pop(key)
+                    record['latest'].pop(key, None)
                     record['first_owner'].pop(key, None)
             if not record['proofs']:
                 self._drop(symbol)
             else:
+                self._reset_low(record)
                 held = any(self._owners.get(k) == 'pending' for k in record['policy'].keys)
                 self._schedule(symbol, record, float('inf') if held else 0.)

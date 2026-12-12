@@ -92,7 +92,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         # for the first ready Signal. Restarted owned orders still need quotes.
         self.market.set_signal_subscriptions(
             r['symbol'] for r in (*self.tracked.values(), *self.positions.values()))
-        self._runtime_source['build'] = '20261212-dual-opportunity-wake-v51'
+        self._runtime_source['build'] = '20261212-dual-entry-evidence-v52'
         self._gap_policy = DUAL_GAP_POLICY
         self._runtime_source['strategy'] = cfg.DUAL_VERSION
         if (self.ledger.state.get('strategy_version') == cfg.DUAL_VERSION
@@ -196,6 +196,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                     continue
                 groups.setdefault(row['symbol'], {})[row['strategy_leg']] = dict(row)
             self._dual_templates = groups
+            self.session_entries.timings.range_evidence = self.market.entry_opportunities.evidence
             self._dual_owned_admission.clear()
             self._dual_capacity_wait = OrderedDict(
                 (symbol, waiter) for symbol, waiter in self._dual_capacity_wait.items()
@@ -495,6 +496,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
             row.update(entry_confirmed_at_epoch=time.time(), entry_ack_observed=True)
             if row.get('cancel_requested') and not row.get('cancel_urgent_reason'):
                 row['cancel_not_before_epoch'] = time.time()+ENTRY_CANCEL_MIN_AGE_SECONDS
+        self.session_entries.timings.exchange_order_times(cid, result, status)
         self.session_entries.timings.mark(cid,'owner_ack')
         self.session_entries.timings.outcome(cid,status=status,executed_qty=qty,order_id=result.get('orderId'))
         if result.get('orderId'):
@@ -572,9 +574,10 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
                 except (TypeError, ValueError, OverflowError):
                     continue
                 if 0 < observed < prior.get(source, (float('inf'),))[0]:
-                    prior[source] = observed, received
+                    prior[source] = observed, received, sample.get('exchange_time_ms'), sample.get('event_time_ms')
             self.session_entries.timings.outcome(cid, quote_history=history,
-                prior_minima=[dict(phase='sample', price=p, received_ms=ms, source=s) for s,(p,ms) in prior.items()])
+                prior_minima=[dict(phase='sample', price=p, received_ms=ms, source=s, exchange_ms=t, event_ms=event)
+                              for s,(p,ms,t,event) in prior.items()])
         if error is None:
             self._entry_result(cid, value)
             LOG.info('dual entry ack symbol=%s leg=%s cid=%s status=%s executed_qty=%s '
@@ -1160,6 +1163,7 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         payload, status = self._io_signal
         if status != 'valid' or not payload.get('signal_ready') or not self._dual_templates.get(symbol):
             return False
+        self.market.entry_opportunities.reviewed(symbol)
         touches = self._dual_touch_events
         if opportunity is None and self.market.touch_quote(symbol,tick) is not None:
             touches[symbol] = tick
@@ -1566,7 +1570,10 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         """
         quote = quote or {}
         self._dual_admission_blocked_this_turn = True
-        self.market.entry_opportunities.blocked(symbol, reason)
+        rotation = getattr(self, '_dual_rotation_last', {})
+        block = (rotation.get('reason') if reason == 'dual_admission_distance_rejected'
+                 and rotation.get('challenger') == symbol else None)
+        self.market.entry_opportunities.blocked(symbol, block or reason)
         owned = {r.get('plan_key') for r in (*self.tracked.values(), *self.positions.values())
                  if r.get('symbol') == symbol}
         for candidate in self._dual_templates.get(symbol,{}).values():
@@ -1747,14 +1754,14 @@ class DualTrade(NewSignalExitMixin, BaseExtraTradeMixin, DualUnsentRetryMixin, D
         started, now = time.perf_counter(), time.time()
         box = self.market.entry_opportunities
         if box.opening_pending:
-            for tick, epoch, policy in box.opening():
+            for tick, epoch, previous, policy in box.opening():
                 feed = self.market.feed_for(tick.source)
                 with feed._lock:
                     if (feed.latest_ingress.get(tick.symbol) is tick
                             and feed.source_epochs.get(tick.group) == epoch
                             and box.policies.get(tick.symbol) is policy
                             and self.market._locked_quote_price(feed, tick, self.market._quote_clock()) is not None):
-                        box.offer(tick, epoch, opening_policy=policy)
+                        box.offer(tick, epoch, opening_policy=policy, previous=previous)
             if not box.pending_hint or time.perf_counter()-started >= budget_seconds:
                 return 0
         if box.next_due() > now:

@@ -212,16 +212,38 @@ def entry_timing_lines(timing):
     check_lines = [f'      发送检查: {checks.get(check, check)}'] if check else []
     if timing.get('first_range_ms'):
         kind = '普通' if timing.get('first_range_kind') == 'ordinary' else '换单'
-        quote_lines.append(f'      本轮首次进入{kind}范围={iso_ms(timing["first_range_ms"])} '
+        scope = '本bar' if timing.get('first_range_exchange_ms') and kind == '普通' else '本轮'
+        quote_lines.append(f'      {scope}首次进入{kind}范围={iso_ms(timing["first_range_ms"])} '
                            f'{timing.get("first_range_source")}={timing.get("first_range_price")} '
                            f'登记前保留最低价={timing.get("range_low")} '
                            f'首次拦截={timing.get("first_range_block") or "未记录"}')
+        if timing.get('first_range_exchange_ms'):
+            quote_lines.append(f'      入围行情 T={iso_ms(timing["first_range_exchange_ms"])} '
+                               f'E={iso_ms(timing.get("first_range_event_ms"))} '
+                               f'入围后首次本币审核={iso_ms(timing.get("first_review_ms"))}')
+            if timing.get('previous_range_price'):
+                quote_lines.append(f'      同源上一有效价={number(timing["previous_range_price"])} '
+                                   f'T={iso_ms(timing.get("previous_range_exchange_ms"))} '
+                                   f'E={iso_ms(timing.get("previous_range_event_ms"))} '
+                                   f'接收={iso_ms(timing.get("previous_range_ms"))} '
+                                   f'变动={number(timing.get("range_jump"), percent=True)}')
+    created = timing.get('exchange_created_ms')
+    updated = timing.get('exchange_new_update_ms')
+    if created or updated:
+        quote_lines.append(f'      交易所订单创建={iso_ms(created)} 首次NEW更新={iso_ms(updated)}')
     minima = [*timing.get('prior_minima', ()), *timing.get('execution_minima', ())]
     for phase, label in (('sample', '登记前留样'), ('before', '登记至发送'),
                          ('wire', '发送至回包'), ('after', '回包至终态')):
-        lows = [f'{r["source"]}{"成交" if r["source"] == "tick" else "卖一"}={r["price"]}'
-                f'@{iso_ms(r["received_ms"])}' for r in minima
-                if r['phase'] == phase]
+        lows = []
+        for r in minima:
+            if r['phase'] != phase:
+                continue
+            stamp = r.get('exchange_ms')
+            line = (f'{r["source"]}{"成交" if r["source"] == "tick" else "卖一"}={r["price"]} '
+                    f'T={iso_ms(stamp)} E={iso_ms(r.get("event_ms"))} 接收={iso_ms(r["received_ms"])}')
+            if stamp and (created or updated):
+                line += f' T距{"创建" if created else "NEW更新"}={stamp-(created or updated):+d}ms'
+            lows.append(line)
         if lows:
             quote_lines.append(f'      {label}最低价（本机收报） ' + ' '.join(lows))
     if check_lines and check != 'follow_skipped' and timing.get('entry_check_signal_limit'):
@@ -682,6 +704,15 @@ class TradeTerminalView:
                         block.append(f'      已到原策略退出期限={iso(row["exit_due_ms"])}；'
                                      'Signal模型仍列持仓不代表可继续挂单，不补挂已过期的腿。')
                     attempts = row.get('order_attempts') or {}
+                    trace = attempts.get('range_evidence')
+                    if trace:
+                        block.append(f'      普通单首次入围={iso_ms(trace["first_range_ms"])} '
+                                     f'{trace["first_range_source"]}={trace["first_range_price"]} '
+                                     f'T={iso_ms(trace["first_range_exchange_ms"])} '
+                                     f'上次同源价={number(trace.get("previous_range_price"))} '
+                                     f'变动={number(trace.get("range_jump"), percent=True)} '
+                                     f'入围后首次本币审核={iso_ms(trace.get("first_review_ms"))} '
+                                     f'首次拦截={trace.get("first_range_block") or "未记录"}')
                     latest = attempts.get('latest') or {}
                     cause = row.get('unfilled_reason') or unfilled_diagnosis(attempts)
                     block.append(f'      未成交归因：{LABELS.get(cause, LABELS["no_evidence"])}')

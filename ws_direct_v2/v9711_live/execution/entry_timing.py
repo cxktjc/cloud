@@ -14,6 +14,7 @@ class EntryTimings:
         self._lock = threading.RLock()
         self._rows = OrderedDict()
         self.market_watch = {}
+        self.range_evidence = None
         self._plans = {}
         self._recent = deque(maxlen=512)
         self._errors = OrderedDict()
@@ -78,6 +79,25 @@ class EntryTimings:
             self.revision += 1
             self._order_revision += 1
 
+    def exchange_order_times(self, cid, result, status):
+        # Never substitute cancellation/fill time for original order acceptance.
+        with self._lock:
+            row = self._rows.get(cid)
+            if row is None:
+                return
+            fields = {}
+            for source, target in (('time', 'exchange_created_ms'), ('updateTime', 'exchange_new_update_ms')):
+                if target in row or (source == 'updateTime' and status != 'NEW'):
+                    continue
+                try:
+                    ms = int(result.get(source) or 0)
+                except (ValueError, TypeError, OverflowError):
+                    continue
+                if 10**12 <= ms < 10**13:
+                    fields[target] = ms
+            if fields:
+                self.outcome(cid, **fields)
+
     def watch_order(self, cid):
         with self._lock:
             row = self._rows.get(cid)
@@ -94,8 +114,8 @@ class EntryTimings:
                     kept.append((row, minima))
                     continue
                 self.outcome(cid, execution_minima=[
-                    dict(phase=phase, source=source, price=value, received_ms=received, exchange_ms=stamp)
-                    for (phase, source), (value, received, stamp) in minima.copy().items()])
+                    dict(phase=phase, source=source, price=value, received_ms=received, exchange_ms=stamp, event_ms=event)
+                    for (phase, source), (value, received, stamp, event) in minima.copy().items()])
             if kept:
                 self.market_watch[symbol] = tuple(kept)
             else:
@@ -233,7 +253,10 @@ class EntryTimings:
             skip_key = next((k for k in skip_keys if k in self._skips),None)
             skip = self._skips.get(skip_key)
             evidence = self._skip_evidence.get(skip_key,{})
+            trace = (self.range_evidence(entry['symbol'], plan=key, leg=entry.get('strategy_leg'))
+                     if self.range_evidence and not kinds[False] else {})
             return copy.deepcopy(dict(registered=summary.get('registered', 0), sent=summary.get('sent', 0),
+                        **({'range_evidence': trace} if trace else {}),
                         last_skip=skip,last_skip_detail=evidence.get(skip),
                         reservation_rejections=list(evidence.values()),
                         latest=self._public(summary['latest']) if summary else {},
