@@ -351,6 +351,21 @@ class QuoteQueue(queue.Queue):
                 and force_epochs is self._force_owner_epochs
                 and admission_gaps is self._admission_gaps and self._enabled):
             return
+        # Single policy writer. Build immutable tables before taking the
+        # receiver mutex; swap and re-rank queued frames atomically below.
+        if templates is not self._templates or admission_gaps is not self._admission_gaps:
+            from .. import config as cfg
+            limits, touch_plans, thresholds = {}, {}, {}
+            for symbol, row in templates.items():
+                limit = float(row.get('limit_price') or 0)
+                if not limit > 0:
+                    continue
+                limits[symbol] = limit
+                gap = max(cfg.CANCEL_GAP, admission_gaps.get(symbol, 0.))
+                thresholds[symbol] = limit*(1+gap+1e-12)
+                if (row.get('strategy_leg') in ('NEW', 'BASE') and row.get('plan_key')
+                        and isinstance(row.get('order_bar_open_ms'), int)):
+                    touch_plans[symbol] = row['order_bar_open_ms'], limit, row['plan_key']
         with self.mutex:
             changed_limits = templates is not self._templates
             changed_watch = watched ^ self._watched
@@ -368,20 +383,7 @@ class QuoteQueue(queue.Queue):
             self._force_owner_epochs = force_epochs
             self._admission_gaps = admission_gaps
             if changed_limits or changed_admission:
-                from .. import config as cfg
-                self._touch_plans = {s: (int(row['order_bar_open_ms']), float(row['limit_price']), row['plan_key'])
-                    for s, row in templates.items() if row.get('strategy_leg') in ('NEW', 'BASE')
-                    and row.get('plan_key') and isinstance(row.get('order_bar_open_ms'), int)
-                    and float(row.get('limit_price') or 0) > 0}
-                self._limits = {s: float(row['limit_price'])
-                    for s, row in templates.items() if float(row.get('limit_price') or 0) > 0}
-                self._thresholds = {}
-                for symbol, row in templates.items():
-                    limit = self._limits.get(symbol)
-                    if limit is None:
-                        continue
-                    gap = max(cfg.CANCEL_GAP, self._admission_gaps.get(symbol, 0.))
-                    self._thresholds[symbol] = limit*(1+gap+1e-12)
+                self._touch_plans, self._limits, self._thresholds = touch_plans, limits, thresholds
                 for key, bucket in self.queue.items():
                     rows = deque((seq, item, self._priority(item)) for seq, item, _ in bucket[0])
                     self.queue[key] = (rows, deque(seq for seq, _, p in rows if p),

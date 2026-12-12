@@ -210,6 +210,20 @@ def entry_timing_lines(timing):
               'far_rejected': '距离换单/远价单二次行情检查拒绝'}
     check = timing.get('entry_send_check')
     check_lines = [f'      发送检查: {checks.get(check, check)}'] if check else []
+    if timing.get('first_range_ms'):
+        kind = '普通' if timing.get('first_range_kind') == 'ordinary' else '换单'
+        quote_lines.append(f'      本轮首次进入{kind}范围={iso_ms(timing["first_range_ms"])} '
+                           f'{timing.get("first_range_source")}={timing.get("first_range_price")} '
+                           f'登记前保留最低价={timing.get("range_low")} '
+                           f'首次拦截={timing.get("first_range_block") or "未记录"}')
+    minima = [*timing.get('prior_minima', ()), *timing.get('execution_minima', ())]
+    for phase, label in (('sample', '登记前留样'), ('before', '登记至发送'),
+                         ('wire', '发送至回包'), ('after', '回包至终态')):
+        lows = [f'{r["source"]}{"成交" if r["source"] == "tick" else "卖一"}={r["price"]}'
+                f'@{iso_ms(r["received_ms"])}' for r in minima
+                if r['phase'] == phase]
+        if lows:
+            quote_lines.append(f'      {label}最低价（本机收报） ' + ' '.join(lows))
     if check_lines and check != 'follow_skipped' and timing.get('entry_check_signal_limit'):
         check_lines[0] += (f'；检查基准=信号限价 {number(timing["entry_check_signal_limit"])}'
                            f'，首次准入距信号价={number(timing.get("entry_recheck_gap"), percent=True)}')

@@ -541,6 +541,8 @@ class DirectMarket:
     def quote_tick(self, symbol, tick):
         """Refresh unchanged book timestamps without publishing a new price."""
         latest = self.latest_ingress.get(symbol)
+        if latest is tick:
+            return tick
         if ((self.dedupe_unchanged or self.coalesce_equal_trades) and latest and tick
                 and latest.generation == tick.generation and latest.valid == tick.valid
                 and (latest.price_value if latest.price_value is not None else float(latest.price))
@@ -1587,7 +1589,8 @@ class DualMarket(DirectMarket):
                     tick = feed.quote_tick(symbol, feed.processed.get(symbol))
                     if tick is None:
                         continue
-                    if entries and tick.receive_seq <= self._entry_reject_cutoffs.get(symbol, {}).get(feed.source, 0):
+                    if (entries and (cutoffs := self._entry_reject_cutoffs.get(symbol))
+                            and tick.receive_seq <= cutoffs.get(feed.source, 0)):
                         continue
                     value = self._locked_quote_price(feed, tick, clock)
                     if value is None:

@@ -13,6 +13,7 @@ class EntryTimings:
     def __init__(self):
         self._lock = threading.RLock()
         self._rows = OrderedDict()
+        self.market_watch = {}
         self._plans = {}
         self._recent = deque(maxlen=512)
         self._errors = OrderedDict()
@@ -76,6 +77,29 @@ class EntryTimings:
                     del self._plans[plan]
             self.revision += 1
             self._order_revision += 1
+
+    def watch_order(self, cid):
+        with self._lock:
+            row = self._rows.get(cid)
+            if row is not None:
+                symbol = row['symbol']
+                self.market_watch[symbol] = (*self.market_watch.get(symbol, ()), (row, {}))
+
+    def finish_watch(self, symbol, cid):
+        with self._lock:
+            probes = self.market_watch.get(symbol, ())
+            kept = []
+            for row, minima in probes:
+                if row['client_order_id'] != cid:
+                    kept.append((row, minima))
+                    continue
+                self.outcome(cid, execution_minima=[
+                    dict(phase=phase, source=source, price=value, received_ms=received, exchange_ms=stamp)
+                    for (phase, source), (value, received, stamp) in minima.copy().items()])
+            if kept:
+                self.market_watch[symbol] = tuple(kept)
+            else:
+                self.market_watch.pop(symbol, None)
 
     def mark(self, cid, stage, *, transport=None):
         self.mark_at(cid, stage, time.monotonic_ns(), time.time()*1000, transport=transport)

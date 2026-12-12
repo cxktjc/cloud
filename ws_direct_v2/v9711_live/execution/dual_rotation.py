@@ -184,8 +184,10 @@ class DualRotationMixin:
             return ordinary_gap if at_most(gap,ordinary_gap) else None
         grouped = {}
         for row in self.tracked.values():
-            if not row.get('signal_follow') and not row.get('base_extra') and pending_group_key(row) in active_groups:
-                grouped.setdefault(pending_group_key(row),[]).append(row)
+            if not row.get('signal_follow') and not row.get('base_extra'):
+                key = pending_group_key(row)
+                if key in active_groups:
+                    grouped.setdefault(key, []).append(row)
         # Necessary, not sufficient: even an unsafe incumbent is an upper
         # bound for possible improvement. If none can beat the smallest
         # policy margin, skip repeated identity/retention/slot-lock scans.
@@ -193,13 +195,18 @@ class DualRotationMixin:
         minimum = policy.minimum_improvement(len(grouped))
         if len(grouped) >= policy.bootstrap_orders:
             minimum = min(minimum, policy.similar_order_improvement)
-        upper = []
+        upper = None
         for key, rows in grouped.items():
-            if key[0] != symbol and prices.get(key[0]) is not None:
-                old_anchor = next((r for r in rows if r['strategy_leg'] == 'NEW'), rows[0])
-                upper.append((prices[key[0]]/old_anchor['limit_price']-1, key))
-        if upper and not at_most(minimum, max(r[0] for r in upper)-gap):
-            old_gap, key = max(upper)
+            incumbent = prices.get(key[0])
+            if key[0] != symbol and incumbent is not None:
+                old_anchor = rows[0]
+                if old_anchor['strategy_leg'] != 'NEW' and len(rows) > 1:
+                    old_anchor = next((r for r in rows if r['strategy_leg'] == 'NEW'), old_anchor)
+                candidate = incumbent/old_anchor['limit_price']-1, key
+                if upper is None or candidate > upper:
+                    upper = candidate
+        if upper and not at_most(minimum, upper[0]-gap):
+            old_gap, key = upper
             self._rotation_note('insufficient_improvement', victim=key[0], challenger=symbol,
                 victim_gap=old_gap, challenger_gap=gap, minimum_improvement=minimum,
                 improvement_upper_bound=True)

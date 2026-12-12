@@ -54,6 +54,11 @@ class EntryOpportunities:
         self._ready = OrderedDict()
         self._urgent = OrderedDict()
         self._heap = []
+        self._waiting = OrderedDict()
+        self._released = OrderedDict()
+        self._opening = {}
+        self._opening_ready = {}
+        self.watch = {}
         self._owners = {}
         self._owner_state = None
         self._terminal_keys = set()
@@ -67,8 +72,8 @@ class EntryOpportunities:
         if publication and publication[0] is templates and publication[1:] == (session, ready, base_extra):
             return
         self.enabled = True
-        self._publication = templates, session, ready, base_extra
         if not ready:
+            self._publication = templates, session, ready, base_extra
             return  # No new capture; owner may retain an original unexpired claim.
         policies, cutoff = {}, time.monotonic_ns()
         for symbol, plans in templates.items():
@@ -89,22 +94,35 @@ class EntryOpportunities:
             policies[symbol] = OpportunityPolicy(next(self._sequence), signature, rows[0][2], cutoff,
                 frozenset(r[1] for r in rows), tuple((r[0], r[3]) for r in rows),
                 ordinary, anchor['limit_price']*(1+cfg.CANCEL_GAP+1e-12))
+        plan_symbols = {key: symbol for symbol, p in policies.items() for key in p.keys}
+        outcomes = outcomes or {}
+        terminal = {k for k in plan_symbols if outcomes.get(k) and not outcomes[k].get('retry')}
         with self._lock:
             self._paused_until = 0.  # A fresh ready publication deserves a prompt guard recheck.
+            self._publication = templates, session, ready, base_extra
+            previous = self.policies
             self.policies = policies
-            self._plan_symbols = {key: symbol for symbol, p in policies.items() for key in p.keys}
-            # Read outcomes only for this publication's current exact keys,
-            # never sweep historical orders on each quote or gate refresh.
-            outcomes = outcomes or {}
-            self._terminal_keys = {k for k in self._plan_symbols
-                if outcomes.get(k) and not outcomes[k].get('retry')}
+            opening, self._opening = self._opening, {}
+            self._plan_symbols = plan_symbols
+            self._terminal_keys = terminal
             self._refresh_settled()
             for symbol, record in tuple(self._records.items()):
                 if policies.get(symbol) is not record['policy'] or symbol in self._settled_symbols:
                     self._drop(symbol)
 
+        # Only the owner consumes opening hints. Do not hold the receiver
+        # lock while inspecting the old bar's per-source latest frames.
+        for key, pair in opening.items():
+            symbol = key[0]
+            old, new = previous.get(symbol), policies.get(symbol)
+            if (old and new and old.signature[0] == session and old.bar < new.bar
+                    and new.bar <= pair[0].exchange_ms < new.bar+cfg.BAR_MS):
+                self._opening_ready[key] = (*pair, new)
+
     def _drop(self, symbol):
         self._records.pop(symbol, None)
+        self._waiting.pop(symbol, None)
+        self._released.pop(symbol, None)
         self._ready.pop(symbol, None)
         self._urgent.pop(symbol, None)
         self.pending_hint = len(self._records)
@@ -117,6 +135,8 @@ class EntryOpportunities:
             heapq.heapify(self._heap)
 
     def _schedule(self, symbol, record, due=0.):
+        self._waiting.pop(symbol, None)
+        self._released.pop(symbol, None)
         record['version'] = next(self._sequence)
         record['due'] = due
         self._ready.pop(symbol, None)
@@ -134,6 +154,17 @@ class EntryOpportunities:
         with self._lock:
             self._paused_until = 0.  # Slot/source ownership changed; do not impose an old 250ms pause.
             changed = {k for k in self._owners.keys() | owners.keys() if self._owners.get(k) != owners.get(k)}
+            prior = self._owner_state
+            if prior and state and self._waiting and (state[0] < prior[0] or state[1] < prior[1]
+                    or state[2] and not prior[2] or state[3] != prior[3]):
+                # Only examine the small order set on changes. Drain deferred
+                # claims lazily, without walking candidates on a slot release.
+                current = {cid: cancel and retiring for cid, cancel, retiring in state[3]}
+                if (state[0] < prior[0] or state[1] < prior[1] or state[2] and not prior[2]
+                        or any(cid not in current or current[cid] and not (cancel and retiring)
+                               for cid, cancel, retiring in prior[3])):
+                    if not self._released:
+                        self._released, self._waiting = self._waiting, self._released
             self._owners = owners
             self._owner_state = state
             self._refresh_settled()
@@ -185,53 +216,123 @@ class EntryOpportunities:
             self._refresh_settled()
             self._drop(symbol)
 
-    def offer(self, tick, source_epoch):
+    def observe(self, tick):
+        raw = tick.price if tick.source == 'tick' else tick.ask
+        if not raw:
+            return
+        try:
+            value = float(raw)
+        except (ValueError, TypeError, OverflowError):
+            return
+        if not 0 < value < float('inf'):
+            return
+        for row, minima in self.watch.get(tick.symbol, ()):
+            ns = tick.received_ns
+            if ns < row.get('_registered_ns', ns):
+                continue
+            phase = ('after' if ns >= row.get('_response_ns', row.get('_owner_ack_ns', ns+1))
+                     else 'wire' if ns >= row.get('_send_ns', ns+1) else 'before')
+            key = phase, tick.source
+            previous = minima.get(key)
+            if previous is None or value < previous[0]:
+                minima[key] = value, tick.received_epoch_ms, tick.exchange_ms
+
+    @property
+    def opening_pending(self):
+        return bool(self._opening_ready)
+
+    def opening(self, limit=8):
+        return [self._opening_ready.popitem()[1] for _ in range(min(limit, len(self._opening_ready)))]
+
+    def offer(self, tick, source_epoch, *, opening_policy=None):
         policy = self.policies.get(tick.symbol)
+        if self.watch and tick.symbol in self.watch and tick.valid and not tick.observation_only and opening_policy is None:
+            self.observe(tick)
+        if (policy and tick.valid and not tick.observation_only and opening_policy is None
+                and tick.received_epoch_ms >= policy.bar+cfg.BAR_MS):
+            # Only a wake hint. Recheck the exact live frame after publication.
+            with self._lock:
+                if self.policies.get(tick.symbol) is policy:
+                    self._opening[tick.symbol, tick.source] = tick, source_epoch
+                    return False
+                policy = self.policies.get(tick.symbol)
         if (not self.enabled or not self._publication[2] or not policy or not tick.valid
-                or tick.received_ns < policy.cutoff_ns
+                or (tick.received_ns < policy.cutoff_ns and opening_policy is not policy)
                 or not policy.bar <= tick.received_epoch_ms < policy.bar+cfg.BAR_MS
                 or tick.symbol in self._settled_symbols):
             return False
         price = tick.price_value if tick.price_value is not None else float(tick.price)
         if not 0 < price <= max(policy.ordinary, policy.rotation):
             return False
-        stages = []
-        if price <= policy.ordinary:
-            stages.append('ordinary')
-        if price <= policy.rotation:
-            stages.append('rotation')
+        stages = (('rotation',) if price > policy.ordinary else
+                  ('ordinary',) if price > policy.rotation else ('ordinary', 'rotation'))
         if policy.bar <= tick.exchange_ms < policy.bar+cfg.BAR_MS:
-            stages.extend('touch_'+leg for leg, limit in policy.limits if price <= limit)
+            for leg, limit in policy.limits:
+                if price <= limit:
+                    stages += ('touch_'+leg,)
         with self._lock:
             if self.policies.get(tick.symbol) is not policy or tick.symbol in self._settled_symbols:
                 return False
-            states = [self._owners.get(k) for k in policy.keys]
-            if 'settled' in states:
-                return False
+            # _settled_symbols already includes all settled owner keys.
             record = self._records.get(tick.symbol)
             if record is None:
-                record = dict(policy=policy, proofs={}, first_owner={}, attempts=0, version=0, due=0.)
+                record = dict(policy=policy, proofs={}, first_owner={}, attempts=0, version=0, due=0.,
+                              first=tick, ordinary=None, low=price, wake_price=price, blocked=None)
                 self._records[tick.symbol] = record
+            if record['ordinary'] is None and price <= policy.ordinary:
+                record['ordinary'] = tick
             added = False
+            improved = price < record['low']
+            if improved:
+                record['low'] = price
             for stage in stages:
                 key = tick.source, stage
-                if key not in record['proofs']:
-                    record['proofs'][key] = tick, source_epoch, stage
+                old = record['proofs'].get(key)
+                if old is None:
                     added = True
+                elif price >= (old[0].price_value if old[0].price_value is not None else float(old[0].price)):
+                    continue
+                record['proofs'][key] = tick, source_epoch, stage
+                record['first_owner'].pop(key, None)
+            if improved and price <= record['wake_price']*.9995:
+                added = True
             if added:
+                record['wake_price'] = record['low']
                 self.captured += 1
-                self._schedule(tick.symbol, record, float('inf') if 'pending' in states else 0.)
+                pending = any(self._owners.get(k) == 'pending' for k in policy.keys)
+                self._schedule(tick.symbol, record, float('inf') if pending else 0.)
                 self.pending_hint = len(self._records)
             return added
 
+    def blocked(self, symbol, reason):
+        record = self._records.get(symbol)
+        if not record or record['blocked']:
+            return
+        with self._lock:
+            if self._records.get(symbol) is record and not record['blocked']:
+                record['blocked'] = reason
+
+    def evidence(self, symbol):
+        with self._lock:
+            record = self._records.get(symbol)
+            if not record:
+                return {}
+            tick = record['ordinary'] or record['first']
+            return dict(first_range_kind='ordinary' if record['ordinary'] else 'rotation', first_range_ms=tick.received_epoch_ms, first_range_price=float(tick.price),
+                        first_range_source=tick.source, range_low=record['low'], first_range_block=record['blocked'])
+
     def _promote(self, now):
-        while self._heap and self._heap[0][0] <= now:
+        for _ in range(16):
+            if not self._heap or self._heap[0][0] > now:
+                break
             due, version, symbol = heapq.heappop(self._heap)
             record = self._records.get(symbol)
             if record and record['version'] == version and record['due'] == due:
                 self._schedule(symbol, record)
 
     def next_due(self):
+        if self._opening_ready:
+            return 0.
         if not self.pending_hint:
             return float('inf')
         with self._lock:
@@ -241,7 +342,7 @@ class EntryOpportunities:
                 if record and record['version'] == version and record['due'] == due:
                     break
                 heapq.heappop(self._heap)
-            due = 0. if self._urgent or self._ready else self._heap[0][0] if self._heap else float('inf')
+            due = 0. if self._urgent or self._ready or self._released else self._heap[0][0] if self._heap else float('inf')
             return max(due, self._paused_until)
 
     def claim(self, now):
@@ -249,7 +350,7 @@ class EntryOpportunities:
             if now < self._paused_until:
                 return None
             self._promote(now)
-            target = self._urgent or self._ready
+            target = self._urgent or self._released or self._ready
             if not target:
                 return None
             symbol, _ = target.popitem(last=False)
@@ -274,6 +375,9 @@ class EntryOpportunities:
                 self._drop(symbol)
             else:
                 self._schedule(symbol, record, retry_at)
+                self._waiting[symbol] = None
+                if any(k[1].startswith('touch') for k in record['proofs']):
+                    self._waiting.move_to_end(symbol, last=False)
 
     def pause(self, until):
         self._paused_until = until
